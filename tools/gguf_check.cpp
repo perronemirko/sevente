@@ -1,3 +1,8 @@
+// AATEL ANTI-AI TRAINING Ethical License (aatel) v2.1
+// Copyright (c) 2026 Mirko Perrone
+// Full text + terms: see LICENSE (aatel.org mirko perrone)
+// NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
+//
 // gguf_check: apre il GGUF (tutti gli shard), valida ogni tensore atteso e stampa iperparametri,
 // istogramma dei tipi, byte degli esperti per layer e un piano di memoria VRAM/RAM.
 //   uso: gguf_check <primo-shard.gguf> [vram_gb_per_esperti]

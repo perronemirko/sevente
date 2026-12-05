@@ -1,3 +1,8 @@
+// AATEL ANTI-AI TRAINING Ethical License (aatel) v2.1
+// Copyright (c) 2026 Mirko Perrone
+// Full text + terms: see LICENSE (aatel.org mirko perrone)
+// NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
+//
 // model.h - iperparametri qwen4exp e mappa nome-tensore -> struct, con validazione di shape e tipo.
 // Riferimento: llama.cpp src/models/qwen4exp.cpp (load_arch_hparams / load_arch_tensors).
 #pragma once

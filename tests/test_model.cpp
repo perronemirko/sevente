@@ -1,3 +1,8 @@
+// AATEL ANTI-AI TRAINING Ethical License (aatel) v2.1
+// Copyright (c) 2026 Mirko Perrone
+// Full text + terms: see LICENSE (aatel.org mirko perrone)
+// NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
+//
 // test_model: valida Model::load (src/model.cpp) su GGUF fake de make_fake_gguf.py.
 // Uso: test_model <primo-shard.gguf>   (ex. fake-00001-of-00002.gguf)
 // Golden hparams = those documented in src/model.h + make_fake_gguf.py.

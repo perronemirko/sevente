@@ -1,3 +1,8 @@
+// AATEL ANTI-AI TRAINING Ethical License (aatel) v2.1
+// Copyright (c) 2026 Mirko Perrone
+// Full text + terms: see LICENSE (aatel.org mirko perrone)
+// NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
+//
 // dequant.h - dequantizzazione CPU di una riga (di n elementi) verso float32.
 // Layout dei blocchi e formule: ggml-common.h / ggml-quants.c (MIT), riscritte qui in forma autonoma.
 #pragma once

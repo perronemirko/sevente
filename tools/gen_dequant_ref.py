@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+# AATEL ANTI-AI TRAINING Ethical License (aatel) v2.1
+# Copyright (c) 2026 Mirko Perrone
+# Full text + terms: see LICENSE (aatel.org mirko perrone)
+# NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
+#
 """Genera blocchi casuali per ogni tipo e il risultato atteso calcolato da gguf-py (oracolo INDIPENDENTE dal C++).
 Uso: gen_dequant_ref.py <cartella>      (pip install gguf numpy)"""
 import os, sys
