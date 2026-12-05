@@ -1,0 +1,166 @@
+#include "dequant.h"
+
+#include <cstring>
+#include <stdexcept>
+
+namespace q4 {
+
+float fp16_to_fp32(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h & 0x8000) << 16;
+    uint32_t exp = (h >> 10) & 0x1F;
+    uint32_t man = h & 0x3FF;
+    uint32_t u;
+    if (exp == 0) {
+        if (man == 0) {
+            u = sign;                       // zero
+        } else {                            // subnormale: normalizzo
+            exp = 127 - 15 + 1;
+            while (!(man & 0x400)) { man <<= 1; --exp; }
+            man &= 0x3FF;
+            u = sign | (exp << 23) | (man << 13);
+        }
+    } else if (exp == 31) {
+        u = sign | 0x7F800000u | (man << 13);   // inf / nan
+    } else {
+        u = sign | ((exp + 127 - 15) << 23) | (man << 13);
+    }
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+namespace {
+inline uint16_t ld16(const uint8_t* p) { uint16_t v; memcpy(&v, p, 2); return v; }
+
+const int8_t kvalues_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+// 6 bit di scala e 6 bit di minimo impacchettati in 12 byte (get_scale_min_k4 di ggml)
+inline void scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
+    if (j < 4) {
+        *d = q[j] & 63;
+        *m = q[j + 4] & 63;
+    } else {
+        *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        *m = (q[j + 4] >> 4) | ((q[j - 0] >> 6) << 4);
+    }
+}
+
+// block_q8_0: half d; int8 qs[32]                                         (34 B)
+void deq_q8_0(const uint8_t* x, float* y, int64_t n) {
+    for (int64_t b = 0; b < n / 32; ++b, x += 34, y += 32) {
+        const float d = fp16_to_fp32(ld16(x));
+        const int8_t* qs = (const int8_t*)(x + 2);
+        for (int j = 0; j < 32; ++j) y[j] = qs[j] * d;
+    }
+}
+
+// block_q4_K: half d, half dmin; uint8 scales[12]; uint8 qs[128]           (144 B)
+void deq_q4_k(const uint8_t* x, float* y, int64_t n) {
+    for (int64_t b = 0; b < n / 256; ++b, x += 144) {
+        const float d = fp16_to_fp32(ld16(x)), mn = fp16_to_fp32(ld16(x + 2));
+        const uint8_t* sc = x + 4;
+        const uint8_t* q = x + 16;
+        int is = 0;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t s, m;
+            scale_min_k4(is + 0, sc, &s, &m);
+            const float d1 = d * s, m1 = mn * m;
+            scale_min_k4(is + 1, sc, &s, &m);
+            const float d2 = d * s, m2 = mn * m;
+            for (int l = 0; l < 32; ++l) *y++ = d1 * (q[l] & 0xF) - m1;
+            for (int l = 0; l < 32; ++l) *y++ = d2 * (q[l] >> 4) - m2;
+            q += 32;
+            is += 2;
+        }
+    }
+}
+
+// block_q5_K: half d, half dmin; uint8 scales[12]; uint8 qh[32]; uint8 qs[128]   (176 B)
+void deq_q5_k(const uint8_t* x, float* y, int64_t n) {
+    for (int64_t b = 0; b < n / 256; ++b, x += 176) {
+        const float d = fp16_to_fp32(ld16(x)), mn = fp16_to_fp32(ld16(x + 2));
+        const uint8_t* sc = x + 4;
+        const uint8_t* qh = x + 16;
+        const uint8_t* ql = x + 48;
+        int is = 0;
+        uint8_t u1 = 1, u2 = 2;
+        for (int j = 0; j < 256; j += 64) {
+            uint8_t s, m;
+            scale_min_k4(is + 0, sc, &s, &m);
+            const float d1 = d * s, m1 = mn * m;
+            scale_min_k4(is + 1, sc, &s, &m);
+            const float d2 = d * s, m2 = mn * m;
+            for (int l = 0; l < 32; ++l) *y++ = d1 * ((ql[l] & 0xF) + ((qh[l] & u1) ? 16 : 0)) - m1;
+            for (int l = 0; l < 32; ++l) *y++ = d2 * ((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) - m2;
+            ql += 32;
+            is += 2;
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+}
+
+// block_q6_K: uint8 ql[128]; uint8 qh[64]; int8 scales[16]; half d (ULTIMO)       (210 B)
+void deq_q6_k(const uint8_t* x, float* y, int64_t n) {
+    for (int64_t b = 0; b < n / 256; ++b, x += 210) {
+        const uint8_t* ql = x;
+        const uint8_t* qh = x + 128;
+        const int8_t* sc = (const int8_t*)(x + 192);
+        const float d = fp16_to_fp32(ld16(x + 208));
+        for (int nn = 0; nn < 256; nn += 128) {
+            for (int l = 0; l < 32; ++l) {
+                const int is = l / 16;
+                const int q1 = (int)((ql[l + 0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                const int q2 = (int)((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                const int q3 = (int)((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                const int q4 = (int)((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                y[l + 0] = d * sc[is + 0] * q1;
+                y[l + 32] = d * sc[is + 2] * q2;
+                y[l + 64] = d * sc[is + 4] * q3;
+                y[l + 96] = d * sc[is + 6] * q4;
+            }
+            y += 128;
+            ql += 64;
+            qh += 32;
+            sc += 8;
+        }
+    }
+}
+
+// block_iq4_nl: half d; uint8 qs[16]                                       (18 B)
+void deq_iq4_nl(const uint8_t* x, float* y, int64_t n) {
+    for (int64_t b = 0; b < n / 32; ++b, x += 18, y += 32) {
+        const float d = fp16_to_fp32(ld16(x));
+        const uint8_t* qs = x + 2;
+        for (int j = 0; j < 16; ++j) {
+            y[j] = d * kvalues_iq4nl[qs[j] & 0xF];
+            y[j + 16] = d * kvalues_iq4nl[qs[j] >> 4];
+        }
+    }
+}
+}  // namespace
+
+void dequant_row(DType t, const void* src, float* dst, int64_t n) {
+    const uint8_t* x = (const uint8_t*)src;
+    const int64_t be = dtype_block_elems(t);
+    if (!be || n % be) throw std::runtime_error("dequant_row: tipo o lunghezza non validi");
+    switch (t) {
+        case DType::F32: memcpy(dst, x, (size_t)n * 4); break;
+        case DType::F16: for (int64_t i = 0; i < n; ++i) dst[i] = fp16_to_fp32(ld16(x + 2 * i)); break;
+        case DType::BF16: for (int64_t i = 0; i < n; ++i) dst[i] = bf16_to_fp32(ld16(x + 2 * i)); break;
+        case DType::Q8_0: deq_q8_0(x, dst, n); break;
+        case DType::Q4_K: deq_q4_k(x, dst, n); break;
+        case DType::Q5_K: deq_q5_k(x, dst, n); break;
+        case DType::Q6_K: deq_q6_k(x, dst, n); break;
+        case DType::IQ4_NL: deq_iq4_nl(x, dst, n); break;
+        default: throw std::runtime_error("dequant_row: tipo non supportato");
+    }
+}
+
+void dequant_tensor_row(const TensorInfo& t, int64_t row, float* dst) {
+    const int64_t rb = dtype_row_bytes(t.type, t.ne[0]);
+    if (row < 0 || row >= t.nelems() / t.ne[0]) throw std::runtime_error("riga fuori range: " + t.name);
+    dequant_row(t.type, t.data + row * rb, dst, t.ne[0]);
+}
+
+}  // namespace q4

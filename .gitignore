@@ -1,0 +1,10 @@
+# build artifacts
+build/
+# stray compiled binary at repo root
+gguf_check
+test_dequant
+test_model
+# model blobs / fixtures (fetched or generated, not source)
+models/
+pool/
+memories/

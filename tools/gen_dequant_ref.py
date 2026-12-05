@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Genera blocchi casuali per ogni tipo e il risultato atteso calcolato da gguf-py (oracolo INDIPENDENTE dal C++).
+Uso: gen_dequant_ref.py <cartella>      (pip install gguf numpy)"""
+import os, sys
+import numpy as np
+from gguf import GGMLQuantizationType as Q
+from gguf.quants import dequantize
+
+# tipo -> (enum, elementi/blocco, byte/blocco, offset dei campi half da rendere finiti)
+TYPES = {"Q8_0": (Q.Q8_0, 32, 34, [0]), "Q4_K": (Q.Q4_K, 256, 144, [0, 2]), "Q5_K": (Q.Q5_K, 256, 176, [0, 2]),
+         "Q6_K": (Q.Q6_K, 256, 210, [208]), "IQ4_NL": (Q.IQ4_NL, 32, 18, [0]),
+         "F16": (Q.F16, 1, 2, []), "BF16": (Q.BF16, 1, 2, [])}
+NB = 64  # blocchi per tipo (le righe F16/BF16 hanno NB*32 elementi)
+
+out = sys.argv[1]
+os.makedirs(out, exist_ok=True)
+rng = np.random.default_rng(1234)
+for name, (qt, be, bb, halfs) in TYPES.items():
+    nb = NB if be > 1 else NB * 32
+    raw = rng.integers(0, 256, size=(nb, bb), dtype=np.uint8)
+    for off in halfs:
+        raw[:, off:off + 2] = rng.normal(0, 0.05, size=(nb, 1)).astype(np.float16).view(np.uint8)
+    if name == "F16":
+        raw = rng.normal(0, 1, size=(nb, 1)).astype(np.float16).view(np.uint8).reshape(nb, 2)
+    if name == "BF16":
+        raw = (rng.normal(0, 1, size=(nb,)).astype(np.float32).view(np.uint32) >> 16).astype(np.uint16).view(np.uint8).reshape(nb, 2)
+    exp = dequantize(raw, qt).astype(np.float32).reshape(-1)
+    assert exp.size == nb * be, (name, exp.size)
+    raw.tofile(os.path.join(out, name + ".bin"))
+    exp.tofile(os.path.join(out, name + ".f32"))
+    print(name, "blocchi:", nb, "elementi:", exp.size)
