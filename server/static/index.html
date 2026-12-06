@@ -31,6 +31,9 @@
   .msg.assistant{border-left:3px solid var(--acc)}
   .msg.err{border-left:3px solid var(--err);color:var(--err)}
   .tag{font-size:11px;letter-spacing:1px;text-transform:uppercase;color:var(--dim)}
+  .stat{font-family:var(--mono);font-size:11px;color:var(--acc2);letter-spacing:.3px}
+  .msg.thought{background:#14181e;border-left:3px solid var(--acc2);color:var(--dim)}
+  .msg.thought .tag{color:var(--acc2)}
   .cursor{display:inline-block;width:7px;height:14px;background:var(--acc);
     animation:blink 1s steps(2) infinite;vertical-align:-2px}
   @keyframes blink{50%{opacity:0}}
@@ -93,14 +96,32 @@ function addMsg(role,text){
   return d;
 }
 
+// Two-box layout: thought box + answer box. Thought box omitted for now.
+function addAnswerBox(){
+  const d=document.createElement('div');
+  d.className='msg assistant';
+  wrap.appendChild(d);
+  return d;
+}
+
+function setStat(el,ntok,ms){
+  const s=document.createElement('span');
+  s.className='stat';
+  const rate=ms>0?(ntok/(ms/1000)):0;
+  s.textContent=ntok+' tok · '+rate.toFixed(1)+' tok/s · '+(ms/1000).toFixed(2)+'s';
+  el.appendChild(s);
+}
+
 async function send(){
   const text=inEl.value.trim();
   if(!text) return;
   inEl.value='';
   addMsg('user',text);
-  const el=addMsg('assistant','');
+  // thought box omitted for now; only answer box rendered
+  const el=addAnswerBox();
   el.innerHTML='<span class="tag">assistant</span>\n<span class="cursor"></span>';
   dot.classList.add('on');
+  const t0=performance.now();
   try{
     const body={
       model:'q4',
@@ -114,10 +135,15 @@ async function send(){
     });
     const j=await r.json();
     const out=(j.choices&&j.choices[0]&&j.choices[0].message)?j.choices[0].message.content:'';
+    const ms=performance.now()-t0;
+    const ntok=(j.usage&&j.usage.completion_tokens)?j.usage.completion_tokens:(out?out.length:0);
     el.innerHTML='<span class="tag">assistant</span>\n'+esc(out);
+    setStat(el,ntok,ms);
   }catch(e){
+    const ms=performance.now()-t0;
     el.className='msg assistant err';
     el.innerHTML='<span class="tag">assistant</span>\n'+esc('ERR: '+e.message);
+    setStat(el,0,ms);
   }
   dot.classList.remove('on');
 }
@@ -128,7 +154,9 @@ function history(){
     const cn=m.className||'';
     const role=cn.includes('user')?'user':(cn.includes('assistant')?'assistant':null);
     if(!role) return;
-    const t=m.textContent.replace(/^(user|assistant)\n?/,'');
+    const c=m.cloneNode(true);
+    c.querySelectorAll('.stat').forEach(s=>s.remove());
+    const t=c.textContent.replace(/^(user|assistant)\n?/,'');
     if(t) h.push({role,content:t});
   });
   return h;
