@@ -1,0 +1,140 @@
+# AATEL ANTI-AI TRAINING Ethical License (aatel) v2.1
+# Copyright (c) 2026 Mirko Perrone
+# Full text + terms: see LICENSE (aatel.org mirko perrone)
+# NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
+#
+# app.py: OpenAI-compatible FastAPI server over the q4_serve engine daemon.
+#   The C++ daemon loads the model ONE time and stays resident; this server
+#   just forwards JSON-lines requests and reads JSON-lines responses.
+#   Run:  uvicorn server.app:app --host 0.0.0.0 --port 8000
+#   Env:  Q4_MODEL=/path/to/shard1.gguf  Q4_SERVE_BIN=./build/q4_serve  Q4_GPU=0
+import os
+import json
+import threading
+import subprocess
+
+_MODEL = os.environ.get("Q4_MODEL", "")
+_BIN = os.environ.get("Q4_SERVE_BIN", "./build/q4_serve")
+_GPU = os.environ.get("Q4_GPU", "0") == "1"
+_CTX = int(os.environ.get("Q4_CTX", "2048"))
+_MODEL_ID = os.environ.get("Q4_MODEL_ID", "q4")
+
+_proc = None
+_lock = threading.Lock()
+
+
+def _start():
+    global _proc
+    with _lock:
+        if _proc is not None and _proc.poll() is None:
+            return
+        args = [_BIN, _MODEL, "--ctx", str(_CTX)]
+        if _GPU:
+            args.append("--gpu")
+        _proc = subprocess.Popen(args, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                bufsize=1, universal_newlines=True)
+        line = _proc.stdout.readline()
+        if not line or not line.startswith("READY"):
+            raise RuntimeError("engine daemon not ready: " + repr(line))
+
+
+def _ask(prompt, max_tokens, temperature):
+    req = json.dumps({"prompt": prompt, "max_tokens": int(max_tokens),
+                      "temperature": float(temperature)}, ensure_ascii=False)
+    _proc.stdin.write(req + "\n")
+    _proc.stdin.flush()
+    resp = _proc.stdout.readline()
+    return json.loads(resp)
+
+
+def _chat_to_prompt(messages):
+    # Qwen4 chat template: control tokens <|im_start|>/<|im_end|>.
+    # Adjust if the GGUF ships an official chat_template.
+    parts = []
+    for m in messages:
+        role = m.get("role", "user")
+        content = m.get("content", "")
+        parts.append("<|im_start|>%s\n%s<|im_end|>\n" % (role, content))
+    parts.append("<|im_start|>assistant\n")
+    return "".join(parts)
+
+
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
+
+app = FastAPI()
+_STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    path = os.path.join(_STATIC, "index.html")
+    return FileResponse(path, media_type="text/html")
+
+
+@app.get("/static/{name:path}")
+def static(name: str):
+    path = os.path.join(_STATIC, name)
+    if not os.path.isfile(path):
+        return JSONResponse({"error": "not found"}, status_code=404)
+    return FileResponse(path)
+
+
+@app.get("/health")
+def health():
+    try:
+        _start()
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": _proc is not None and _proc.poll() is None}
+
+
+@app.get("/v1/models")
+def models():
+    return {"object": "list",
+            "data": [{"id": _MODEL_ID, "object": "model", "owned_by": "q4"}]}
+
+
+@app.post("/v1/completions")
+async def completions(request: Request):
+    body = await request.json()
+    _start()
+    prompt = body.get("prompt", "")
+    if isinstance(prompt, list):
+        prompt = prompt[0]
+    max_tokens = body.get("max_tokens", 256)
+    temperature = body.get("temperature", 0.0)
+    res = _ask(prompt, max_tokens, temperature)
+    text = res.get("text", "")
+    finish = res.get("finish_reason", "max_tokens")
+    ntok = res.get("tokens", 0)
+    return {
+        "id": "cmp-1", "object": "completion", "model": _MODEL_ID,
+        "choices": [{
+            "index": 0, "finish_reason": finish, "text": text,
+        }],
+        "usage": {"prompt_tokens": 0, "completion_tokens": ntok, "total_tokens": ntok},
+    }
+
+
+@app.post("/v1/chat/completions")
+async def chat(request: Request):
+    body = await request.json()
+    _start()
+    messages = body.get("messages", [])
+    max_tokens = body.get("max_tokens", 256)
+    temperature = body.get("temperature", 0.0)
+    prompt = _chat_to_prompt(messages)
+    res = _ask(prompt, max_tokens, temperature)
+    text = res.get("text", "")
+    finish = res.get("finish_reason", "max_tokens")
+    ntok = res.get("tokens", 0)
+    return {
+        "id": "chat-1", "object": "chat.completion", "model": _MODEL_ID,
+        "choices": [{
+            "index": 0, "finish_reason": finish,
+            "message": {"role": "assistant", "content": text},
+        }],
+        "usage": {"prompt_tokens": 0, "completion_tokens": ntok, "total_tokens": ntok},
+    }

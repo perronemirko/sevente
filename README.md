@@ -61,6 +61,38 @@ NOTE: model 36 GB > 23 GB VRAM -> full forward su GPU NO fit. Fase 4 = kerneli c
 validated vs CPU; full GPU forward serve expert streaming (upload 1 expert at a time) ou
 quantizate su GPU.
 
+## Server OpenAI-compatible (FastAPI)
+`tools/q4_serve.cpp` = daemon del motor: loada la modell ONE time, loop su JSON-lines stdin/stdout.
+`server/app.py` = FastAPI proxy OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`).
+
+```bash
+# 1) build engine daemon
+cmake -S . -B build && cmake --build build --target q4_serve -j
+# (GPU variant: cmake -S . -B build_cuda -DQ4_CUDA=ON && cmake --build build_cuda --target q4_serve_cuda -j)
+
+# 2) install deps
+pip install -r server/requirements.txt
+
+# 3) start server (daemon stays resident, model loaded once)
+Q4_MODEL=models/.../Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+Q4_SERVE_BIN=./build/q4_serve Q4_MODEL_ID=qwen4-35b \
+uvicorn server.app:app --host 0.0.0.0 --port 8000
+
+# 4) call like OpenAI
+curl localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b","messages":[{"role":"user","content":"The capital of France is"}],"max_tokens":16,"temperature":0}'
+```
+NOTE: chat template `<|im_start|>role\n...<|im_end|>` is a fallback; if the GGUF ships `tokenizer.chat_template`, use it.
+
+### Chat frontend (pure HTML/CSS/JS, served by FastAPI)
+`server/static/index.html` = zero-dependency chat UI (dark theme, streaming-style cursor, temp/max controls).
+FastAPI serves it at `/` (and `/static/{name}`). Open the browser on the server URL:
+```bash
+# after starting uvicorn as above
+xdg-open http://localhost:8000/    # or any browser
+```
+The page POSTs to `/v1/chat/completions` (same-origin, no CORS needed).
+
 ## Prossimo passo
 Confronto top-5 vs llama.cpp sul modello reale, then integrate matvec_gpu inside forward (expert
 streaming), then rmsnorm/softmax/rope CUDA.

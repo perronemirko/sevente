@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sevente · chat</title>
+<style>
+  :root{
+    --bg:#0e1013; --panel:#161a20; --ink:#e8ecf1; --dim:#9aa4b0;
+    --acc:#5ee0c8; --acc2:#7aa6ff; --line:#232a33; --err:#ff6b6b;
+    --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font:15px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+    display:flex;flex-direction:column;height:100vh}
+  header{position:sticky;top:0;z-index:5;
+    background:linear-gradient(180deg,var(--bg) 70%,transparent);
+    border-bottom:1px solid var(--line);
+    display:flex;align-items:center;gap:10px;padding:10px 16px}
+  .logo{font-weight:800;letter-spacing:.5px;color:var(--acc);
+    display:inline-flex;align-items:center;gap:8px}
+  .logo svg{width:20px;height:20px}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--dim);transition:background .2s}
+  .dot.on{background:var(--acc);box-shadow:0 0 8px var(--acc)}
+  main{flex:1;overflow-y:auto;padding:18px 20px;max-width:100vw}
+  .wrap{max-width:760px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+  .msg{border:1px solid var(--line);background:var(--panel);border-radius:12px;
+    padding:12px 14px;white-space:pre-wrap;word-break:break-word}
+  .msg.user{background:#1b2230;border-color:#2a3550}
+  .msg.assistant{border-left:3px solid var(--acc)}
+  .msg.err{border-left:3px solid var(--err);color:var(--err)}
+  .tag{font-size:11px;letter-spacing:1px;text-transform:uppercase;color:var(--dim)}
+  .cursor{display:inline-block;width:7px;height:14px;background:var(--acc);
+    animation:blink 1s steps(2) infinite;vertical-align:-2px}
+  @keyframes blink{50%{opacity:0}}
+  .composer{display:flex;gap:10px;align-items:center;margin-top:6px}
+  .composer textarea{flex:1;background:var(--panel);color:var(--ink);border:1px solid var(--line);
+    border-radius:10px;padding:10px 12px;font:inherit;min-height:44px;resize:vertical}
+  .send{background:var(--acc);color:#06110d;border:none;border-radius:10px;
+    font-weight:700;padding:9px 16px;cursor:pointer}
+  .send:hover{filter:brightness(1.08)}
+  .clear{background:none;color:var(--dim);border:1px solid var(--line);border-radius:10px;
+    padding:9px 14px;cursor:pointer;font-weight:600}
+  .clear:hover{color:var(--ink)}
+  .ctrl{display:flex;gap:8px;align-items:center;margin-top:10px;color:var(--dim);font-size:12px}
+  .ctrl label{font-size:11px;text-transform:uppercase;letter-spacing:.5px}
+  .ctrl input{width:70px;background:var(--panel);color:var(--ink);border:1px solid var(--line);
+    border-radius:8px;padding:6px 8px;font:var(--mono)}
+  footer{position:fixed;bottom:0;left:0;right:0;z-index:4;pointer-events:none;
+    background:linear-gradient(0deg,var(--bg) 30%,transparent);height:60px}
+  .hint{color:var(--dim);font-size:12px;margin-top:auto}
+</style>
+</head>
+<body>
+<header>
+  <span class="logo">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+      <path d="M4 6 L20 6 M4 12 L20 12 M4 18 L20 18"/></svg>
+    sevente
+  </span>
+  <span class="dot" id="dot"></span>
+</header>
+
+<main><div class="wrap" id="wrap"></div></main>
+
+<div class="composer">
+  <textarea id="in" placeholder="type…"></textarea>
+  <button class="send" id="send">send</button>
+  <button class="clear" id="clear">clear</button>
+</div>
+<div class="ctrl">
+  <label>temp</label>
+  <input id="temp" value="0" type="number" step="0.1" min="0" max="2">
+  <label>max</label>
+  <input id="max" value="256" type="number" step="16" min="1" max="2048">
+</div>
+
+<script>
+const wrap=document.getElementById('wrap');
+const dot=document.getElementById('dot');
+const inEl=document.getElementById('in');
+const tempEl=document.getElementById('temp');
+const maxEl=document.getElementById('max');
+
+function esc(s){return s.replace(/[&<>]/g,c=>({'&':'&','<':'<','>':'>'}[c]));}
+
+function addMsg(role,text){
+  const d=document.createElement('div');
+  d.className='msg '+role;
+  d.innerHTML='<span class="tag">'+role+'</span>\n'+esc(text);
+  wrap.appendChild(d);
+  return d;
+}
+
+async function send(){
+  const text=inEl.value.trim();
+  if(!text) return;
+  inEl.value='';
+  addMsg('user',text);
+  const el=addMsg('assistant','');
+  el.innerHTML='<span class="tag">assistant</span>\n<span class="cursor"></span>';
+  dot.classList.add('on');
+  try{
+    const body={
+      model:'q4',
+      messages:history(),
+      max_tokens:parseInt(maxEl.value)||256,
+      temperature:parseFloat(tempEl.value)||0
+    };
+    const r=await fetch('/v1/chat/completions',{
+      method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(body)
+    });
+    const j=await r.json();
+    const out=(j.choices&&j.choices[0]&&j.choices[0].message)?j.choices[0].message.content:'';
+    el.innerHTML='<span class="tag">assistant</span>\n'+esc(out);
+  }catch(e){
+    el.className='msg assistant err';
+    el.innerHTML='<span class="tag">assistant</span>\n'+esc('ERR: '+e.message);
+  }
+  dot.classList.remove('on');
+}
+
+function history(){
+  const h=[];
+  wrap.querySelectorAll('.msg').forEach(m=>{
+    const role=m.classList.includes('user')?'user':(m.classList.includes('assistant')?'assistant':null);
+    if(!role) return;
+    const t=m.textContent.replace(/^(user|assistant)\n?/,'');
+    if(t) h.push({role,content:t});
+  });
+  return h;
+}
+
+document.getElementById('send').addEventListener('click',send);
+document.getElementById('clear').addEventListener('click',()=>{wrap.innerHTML='';});
+inEl.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.ctrlKey)send();});
+</script>
+</body>
+</html>

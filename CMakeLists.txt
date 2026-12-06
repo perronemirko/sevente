@@ -45,6 +45,10 @@ target_link_libraries(test_forward q4core)
 add_executable(test_tokenizer tests/test_tokenizer.cpp)
 target_link_libraries(test_tokenizer q4core)
 
+# OpenAI-compatible server backend: persistent engine daemon (JSON-lines stdin/stdout).
+add_executable(q4_serve tools/q4_serve.cpp)
+target_link_libraries(q4_serve q4core)
+
 # Fase 4: kernel CUDA (RTX 4090 / CC 8.9). cmake -DQ4_CUDA=ON
 if(Q4_CUDA)
   add_library(q4cuda STATIC src/ops_cuda.cu)
@@ -57,4 +61,7 @@ if(Q4_CUDA)
   add_executable(run_cpu_cuda tools/run_cpu.cpp)
   target_link_libraries(run_cpu_cuda q4core)
   target_link_libraries(run_cpu_cuda "-Wl,--whole-archive" q4cuda "-Wl,--no-whole-archive")
+  add_executable(q4_serve_cuda tools/q4_serve.cpp)
+  target_link_libraries(q4_serve_cuda q4core)
+  target_link_libraries(q4_serve_cuda "-Wl,--whole-archive" q4cuda "-Wl,--no-whole-archive")
 endif()

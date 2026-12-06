@@ -1,0 +1,233 @@
+// AATEL ANTI-AI TRAINING Ethical License (aatel) v2.1
+// Copyright (c) 2026 Mirko Perrone
+// Full text + terms: see LICENSE (aatel.org mirko perrone)
+// NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
+//
+// q4_serve: daemon del motor. Loada la modell ONE time, poi loop su JSON-lines stdin/stdout.
+//   uso: q4_serve <shard1.gguf> [--ctx 2048] [--gpu]
+//   Richa riga: {"prompt":"...","max_tokens":64,"temperature":0.0}
+//   Ritorna riga: {"text":"...","tokens":N,"finish_reason":"eos|max_tokens|stop"}
+//   C++14 only. JSON mini-parser: flat object, keys string, values string|number.
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <random>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "../src/forward_cpu.h"
+#include "../src/tokenizer.h"
+#include "../src/ops.h"
+
+using namespace q4;
+
+// ---------- mini JSON (flat object) ----------
+static void skip_ws(const std::string& s, size_t& i) {
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i;
+}
+
+static bool read_string(const std::string& s, size_t& i, std::string& out) {
+    if (i >= s.size() || s[i] != '"') return false;
+    ++i; out.clear();
+    while (i < s.size()) {
+        char c = s[i];
+        if (c == '"') { ++i; return true; }
+        if (c == '\\' && i + 1 < s.size()) {
+            char e = s[i + 1];
+            switch (e) {
+                case 'n': out.push_back('\n'); break;
+                case 't': out.push_back('\t'); break;
+                case 'r': out.push_back('\r'); break;
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                default: out.push_back(e); break;
+            }
+            i += 2;
+        } else {
+            out.push_back(c); ++i;
+        }
+    }
+    return false;
+}
+
+static bool read_number(const std::string& s, size_t& i, double& out) {
+    skip_ws(s, i);
+    size_t j = i;
+    if (j < s.size() && (s[j] == '-' || s[j] == '+')) ++j;
+    bool any = false;
+    while (j < s.size() && (isdigit((unsigned char)s[j]) || s[j] == '.' || s[j] == 'e' || s[j] == 'E' ||
+                            ((s[j] == '-' || s[j] == '+') && j > i && (s[j - 1] == 'e' || s[j - 1] == 'E')))) {
+        ++j; any = true;
+    }
+    if (!any) return false;
+    out = std::stod(s.substr(i, j - i));
+    i = j;
+    return true;
+}
+
+static bool parse_request(const std::string& line, std::string& prompt, std::vector<int>& ids,
+                          int& max_tokens, double& temperature) {
+    size_t i = 0; skip_ws(line, i);
+    if (i >= line.size() || line[i] != '{') return false;
+    ++i;
+    max_tokens = 64; temperature = 0.0;
+    while (i < line.size()) {
+        skip_ws(line, i);
+        if (i < line.size() && line[i] == '}') { return true; }
+        std::string key;
+        if (!read_string(line, i, key)) return false;
+        skip_ws(line, i);
+        if (i >= line.size() || line[i] != ':') return false;
+        ++i; skip_ws(line, i);
+        if (key == "prompt") { if (!read_string(line, i, prompt)) return false; }
+        else if (key == "max_tokens") { double v; if (!read_number(line, i, v)) return false; max_tokens = (int)v; }
+        else if (key == "temperature") { if (!read_number(line, i, temperature)) return false; }
+        else if (key == "ids") {
+            if (i >= line.size() || line[i] != '[') return false;
+            ++i;
+            while (i < line.size()) {
+                skip_ws(line, i);
+                if (i < line.size() && line[i] == ']') { ++i; break; }
+                double v; if (!read_number(line, i, v)) return false;
+                ids.push_back((int)v);
+                skip_ws(line, i);
+                if (i < line.size() && line[i] == ',') { ++i; continue; }
+            }
+        }
+        else {
+            if (i < line.size() && line[i] == '"') { std::string dummy; if (!read_string(line, i, dummy)) return false; }
+            else if (i < line.size() && line[i] == '[') {
+                ++i;
+                while (i < line.size()) {
+                    skip_ws(line, i);
+                    if (i < line.size() && line[i] == ']') { ++i; break; }
+                    if (i < line.size() && line[i] == '"') { std::string dummy; if (!read_string(line, i, dummy)) return false; }
+                    else { double v; if (!read_number(line, i, v)) return false; }
+                    skip_ws(line, i);
+                    if (i < line.size() && line[i] == ',') { ++i; continue; }
+                }
+            }
+            else { double v; if (!read_number(line, i, v)) return false; }
+        }
+        skip_ws(line, i);
+        if (i < line.size() && line[i] == ',') { ++i; continue; }
+        if (i < line.size() && line[i] == '}') { return true; }
+        return false;
+    }
+    return false;
+}
+
+static void json_escape(const std::string& s, std::string& out) {
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) { char buf[8]; std::snprintf(buf, sizeof(buf), "\\u%04x", c); out += buf; }
+                else out.push_back((char)c);
+        }
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) { fprintf(stderr, "uso: %s <shard1.gguf> [--ctx 2048] [--gpu]\n", argv[0]); return 2; }
+    std::string path = argv[1];
+    int ctx = 2048;
+    bool gpu = false;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--ctx" && i + 1 < argc) ctx = atoi(argv[++i]);
+        else if (a == "--gpu") gpu = true;
+    }
+
+    GGUFFile* g = nullptr;
+    try {
+        g = new GGUFFile(path);
+        Model m = Model::load(*g);
+        const Hparams& h = m.hp;
+        // Vocab optional: mini-models/test GGUF may lack tokenizer.ggml.* keys.
+        Vocab voc;
+        bool has_vocab = false;
+        try { voc = Vocab::load(*g); has_vocab = true; }
+        catch (const std::exception& e) { fprintf(stderr, "WARN vocab absent: %s\n", e.what()); }
+        if (gpu) { register_gpu_matvec(); }
+        CpuForward fw(m, ctx);
+
+        std::random_device rd;
+        std::mt19937 mt(rd());
+        std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+
+        fprintf(stdout, "READY model=%s vocab=%d ctx=%d\n", path.c_str(), h.n_vocab, ctx);
+        fflush(stdout);
+
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            if (line.empty()) continue;
+            std::string prompt; std::vector<int> ids; int max_tokens; double temperature;
+            if (!parse_request(line, prompt, ids, max_tokens, temperature)) {
+                printf("{\"error\":\"bad json\"}\n"); fflush(stdout); continue;
+            }
+            if (max_tokens < 0) max_tokens = 0;
+
+            std::vector<int> seq;
+            if (!ids.empty()) { seq = ids; }
+            else if (!prompt.empty() && has_vocab) { seq = Vocab::encode(voc, prompt, true); }
+            if (seq.empty()) { printf("{\"text\":\"\",\"tokens\":0,\"finish_reason\":\"stop\"}\n"); fflush(stdout); continue; }
+
+            fw.reset();
+            std::vector<int> out;
+            const int total = (int)seq.size() + std::max(max_tokens - 1, 0);
+            const int eos = h.eos_id;
+            int next_tok = -1;
+            std::string finish = "max_tokens";
+            for (int step = 0; step < total; ++step) {
+                const float* lg = fw.step(seq[step]);
+                if (step >= (int)seq.size() - 1) {
+                    int chosen;
+                    if (temperature <= 0.0) {
+                        chosen = (int)(std::max_element(lg, lg + h.n_vocab) - lg);
+                    } else {
+                        double mx = -1e30;
+                        for (int v = 0; v < h.n_vocab; ++v) if (lg[v] > mx) mx = lg[v];
+                        std::vector<float> p(h.n_vocab);
+                        double sum = 0.0;
+                        for (int v = 0; v < h.n_vocab; ++v) { p[v] = (float)std::exp((double)(lg[v] - mx) / temperature); sum += p[v]; }
+                        float r = dist(mt) * (float)sum;
+                        double acc = 0.0; chosen = h.n_vocab - 1;
+                        for (int v = 0; v < h.n_vocab; ++v) { acc += p[v]; if (acc >= r) { chosen = v; break; } }
+                    }
+                    next_tok = chosen;
+                    if (eos >= 0 && chosen == eos) { finish = "eos"; break; }
+                    out.push_back(chosen);
+                    if (step + 1 < total) { seq.push_back(chosen); }
+                }
+            }
+            std::string esc;
+            if (has_vocab) {
+                std::string text = Vocab::decode(voc, out, false);
+                json_escape(text, esc);
+                printf("{\"text\":\"%s\",\"tokens\":%d,\"finish_reason\":\"%s\"}\n", esc.c_str(), (int)out.size(), finish.c_str());
+            } else {
+                std::string ids_s;
+                for (size_t k = 0; k < out.size(); ++k) { if (k) ids_s += ","; ids_s += std::to_string(out[k]); }
+                printf("{\"ids\":[%s],\"tokens\":%d,\"finish_reason\":\"%s\"}\n", ids_s.c_str(), (int)out.size(), finish.c_str());
+            }
+            fflush(stdout);
+        }
+    } catch (const std::exception& e) {
+        fprintf(stderr, "ERRORE: %s\n", e.what());
+        if (g) delete g;
+        return 1;
+    }
+    if (g) delete g;
+    return 0;
+}
