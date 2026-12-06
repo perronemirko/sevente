@@ -70,11 +70,16 @@ int main(int argc, char** argv) {
         std::vector<int> seq = ids;
         const int total = (int)ids.size() + std::max(n_gen - 1, 0);
         std::vector<int> out;
+        double prefill_ms = 0, decode_ms = 0;   // accumulatores for tok/s
+        int prefill_n = 0, decode_n = 0;
         for (int step = 0; step < total; ++step) {
             const bool decode = step >= (int)ids.size();   // il token alimentato e' stato generato dal modello
             auto t0 = std::chrono::steady_clock::now();
             const float* lg = fw.step(seq[step]);
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (decode) { decode_ms += ms; ++decode_n; } else { prefill_ms += ms; ++prefill_n; }
+            const double tps = decode ? (decode_ms > 0 ? 1000.0 * decode_n / decode_ms : 0.0)
+                                      : (prefill_ms > 0 ? 1000.0 * prefill_n / prefill_ms : 0.0);
             if (!trace.empty()) {
                 tr_ids.insert(tr_ids.end(), row.begin(), row.end());
                 tr_dec.push_back(decode ? 1 : 0);
@@ -83,18 +88,21 @@ int main(int argc, char** argv) {
                 std::vector<int> o(h.n_vocab);
                 std::iota(o.begin(), o.end(), 0);
                 std::partial_sort(o.begin(), o.begin() + 5, o.end(), [&](int a, int b) { return lg[a] > lg[b]; });
-                printf("pos %3d (%.0f ms)  top5:", fw.pos() - 1, ms);
+                printf("pos %3d (%.0f ms | %.2f tok/s)  top5:", fw.pos() - 1, ms, tps);
                 for (int i = 0; i < 5; ++i) printf("  %d(%.3f)", o[i], lg[o[i]]);
                 printf("\n");
                 if (step + 1 < total) { seq.push_back(o[0]); out.push_back(o[0]); }
                 else out.push_back(o[0]);
             } else {
-                printf("pos %3d (%.0f ms)  prefill\n", fw.pos() - 1, ms);
+                printf("pos %3d (%.0f ms | %.2f tok/s)  prefill\n", fw.pos() - 1, ms, tps);
             }
         }
         printf("generati:");
         for (int t : out) printf(" %d", t);
         printf("\n");
+        printf("throughput: prefill %d tok @ %.0f ms (%.2f tok/s) | decode %d tok @ %.0f ms (%.2f tok/s)\n",
+               prefill_n, prefill_ms, prefill_ms > 0 ? 1000.0 * prefill_n / prefill_ms : 0.0,
+               decode_n, decode_ms, decode_ms > 0 ? 1000.0 * decode_n / decode_ms : 0.0);
         if (detok) {
             printf("prompt+gen (text): %s\n", Vocab::decode(voc, seq, false).c_str());
             printf("gen (text): %s\n", Vocab::decode(voc, out, false).c_str());
