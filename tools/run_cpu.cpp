@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-#include "../src/forward_cpu.h"
+#include "../src/engine.h"
 #include "../src/tokenizer.h"
 #include "../src/ops.h"
 
@@ -31,7 +31,8 @@ int main(int argc, char** argv) {
     std::string path = argv[1], trace, prompt;
     std::vector<int> ids;
     int n_gen = 0, ctx = 512;
-    bool debug = false, detok = false, gpu = false;
+    bool debug = false, detok = false, gpu = false, gpu_full = false;
+    double evram = -1.0;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--ids" && i + 1 < argc) {
@@ -44,6 +45,8 @@ int main(int argc, char** argv) {
         else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
         else if (a == "--detok") detok = true;
         else if (a == "--gpu") gpu = true;
+        else if (a == "--gpu-full") gpu_full = true;
+        else if (a == "--expert-vram-gb" && i + 1 < argc) evram = atof(argv[++i]);
         else if (a == "--debug") debug = true;
         else { fprintf(stderr, "argomento sconosciuto: %s\n", a.c_str()); return 2; }
     }
@@ -55,8 +58,10 @@ int main(int argc, char** argv) {
         else if (!prompt.empty()) { ids = Vocab::encode(voc, prompt, true); }
         Model m = Model::load(g);
         const Hparams& h = m.hp;
-        if (gpu) { register_gpu_matvec(); printf("matvec -> GPU (CUDA kernel)\n"); }
-        CpuForward fw(m, ctx);
+        if (gpu && !gpu_full) { register_gpu_matvec(); printf("matvec -> GPU (CUDA kernel)\n"); }
+        if (gpu_full) gpu = false;   // il forward residente non usa la matvec offload
+        Engine fw(m, ctx, gpu_full, evram);
+        if (gpu_full) fw.print_gpu_stats(stdout);
 
         std::vector<uint8_t> tr_ids, tr_dec;
         std::vector<uint8_t> row((size_t)h.n_layer * h.n_expert_used);

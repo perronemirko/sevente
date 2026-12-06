@@ -49,6 +49,13 @@ target_link_libraries(test_tokenizer q4core)
 add_executable(q4_serve tools/q4_serve.cpp)
 target_link_libraries(q4_serve q4core)
 
+# Test dei kernel di forward_cuda.cu SENZA GPU: lo stesso sorgente compilato come C++ con l'emulatore src/cuda_emu.h
+find_package(Threads REQUIRED)
+add_executable(test_gpu_forward_emu tests/test_gpu_forward.cpp tests/emu_forward_cuda.cpp)
+set_target_properties(test_gpu_forward_emu PROPERTIES CXX_STANDARD 17)
+target_compile_definitions(test_gpu_forward_emu PRIVATE Q4_CUDA_EMU=1)
+target_link_libraries(test_gpu_forward_emu q4core Threads::Threads)
+
 # Fase 4: kernel CUDA (RTX 4090 / CC 8.9). cmake -DQ4_CUDA=ON
 if(Q4_CUDA)
   add_library(q4cuda STATIC src/ops_cuda.cu)
@@ -64,4 +71,17 @@ if(Q4_CUDA)
   add_executable(q4_serve_cuda tools/q4_serve.cpp)
   target_link_libraries(q4_serve_cuda q4core)
   target_link_libraries(q4_serve_cuda "-Wl,--whole-archive" q4cuda "-Wl,--no-whole-archive")
+
+  # Forward GPU residente (--gpu-full): attivazioni, stati e routing MoE sul device; esperti in VRAM o host pinned
+  add_library(q4gpu STATIC src/forward_cuda.cu)
+  set_property(TARGET q4gpu PROPERTY CUDA_STANDARD 14)
+  set_property(TARGET q4gpu PROPERTY CUDA_ARCHITECTURES 89)
+  target_include_directories(q4gpu PUBLIC src)
+  target_link_libraries(q4gpu PUBLIC q4core)
+  add_executable(test_gpu_forward tests/test_gpu_forward.cpp)
+  target_link_libraries(test_gpu_forward q4gpu)
+  target_compile_definitions(run_cpu_cuda PRIVATE Q4_GPU_FULL)
+  target_link_libraries(run_cpu_cuda q4gpu)
+  target_compile_definitions(q4_serve_cuda PRIVATE Q4_GPU_FULL)
+  target_link_libraries(q4_serve_cuda q4gpu)
 endif()

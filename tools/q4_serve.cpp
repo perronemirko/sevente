@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-#include "../src/forward_cpu.h"
+#include "../src/engine.h"
 #include "../src/tokenizer.h"
 #include "../src/ops.h"
 
@@ -139,16 +139,20 @@ static void json_escape(const std::string& s, std::string& out) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "uso: %s <shard1.gguf> [--ctx 2048] [--gpu]\n", argv[0]); return 2; }
+    if (argc < 2) { fprintf(stderr, "uso: %s <shard1.gguf> [--ctx 2048] [--gpu | --gpu-full [--expert-vram-gb X]] [--mtp]\n", argv[0]); return 2; }
     std::string path = argv[1];
     int ctx = 2048;
     bool gpu = false;
     bool mtp = false;
+    bool gpu_full = false;
+    double evram = -1.0;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--ctx" && i + 1 < argc) ctx = atoi(argv[++i]);
         else if (a == "--gpu") gpu = true;
         else if (a == "--mtp") mtp = true;
+        else if (a == "--gpu-full") gpu_full = true;
+        else if (a == "--expert-vram-gb" && i + 1 < argc) evram = atof(argv[++i]);
     }
 
     GGUFFile* g = nullptr;
@@ -161,11 +165,14 @@ int main(int argc, char** argv) {
         bool has_vocab = false;
         try { voc = Vocab::load(*g); has_vocab = true; }
         catch (const std::exception& e) { fprintf(stderr, "WARN vocab absent: %s\n", e.what()); }
+        if (gpu_full) gpu = false;   // il forward residente non usa la matvec offload
         if (gpu) { register_gpu_matvec(); }
-        CpuForward fw(m, ctx);
+        Engine fw(m, ctx, gpu_full, evram);
+        if (gpu_full) fw.print_gpu_stats(stderr);
         // MTP speculative decoding requires the model to ship the draft block.
         bool use_mtp = mtp && fw.mtp_available();
-        if (mtp && !use_mtp) fprintf(stderr, "WARN: --mtp requested but model has no MTP block; using plain decode\n");
+        if (mtp && !use_mtp) fprintf(stderr, gpu_full ? "WARN: --mtp non supportato con --gpu-full; decode normale\n"
+                                                      : "WARN: --mtp requested but model has no MTP block; using plain decode\n");
 
         std::random_device rd;
         std::mt19937 mt(rd());

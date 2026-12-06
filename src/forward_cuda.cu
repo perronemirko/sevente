@@ -1,0 +1,1063 @@
+// AATEL ANTI-AI TRAINING Ethical License (aatel) v2.1
+// Copyright (c) 2026 Mirko Perrone
+// Full text + terms: see LICENSE (aatel.org mirko perrone)
+// NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
+//
+// forward_cuda.cu - kernel e forward GPU residente. Formule: ref/FORMULE.md, identiche a forward_cpu.cpp (oracolo).
+// Scritto per essere valido sia come CUDA (nvcc/clang, C++14) sia come C++ puro con l'emulatore (-DQ4_CUDA_EMU):
+// tutti i kernel sono indipendenti da blockDim (cicli a passo blockDim), niente shared statica, solo shared dinamica.
+#include "forward_cuda.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "cuda_rt.h"
+#include "dequant.h"
+#include "ops.h"
+
+namespace q4 {
+namespace gk {
+
+constexpr size_t kRed = 32 * sizeof(float);   // scratch per le riduzioni di blocco
+
+// ------------------------------------------------------------------ helper device
+__device__ __forceinline__ float h2f(uint16_t h) {
+    const unsigned sign = (unsigned)(h & 0x8000) << 16;
+    unsigned exp = (h >> 10) & 0x1F, man = h & 0x3FF, u;
+    if (exp == 0) {
+        if (man == 0) {
+            u = sign;
+        } else {
+            exp = 127 - 15 + 1;
+            while (!(man & 0x400)) { man <<= 1; --exp; }
+            man &= 0x3FF;
+            u = sign | (exp << 23) | (man << 13);
+        }
+    } else if (exp == 31) {
+        u = sign | 0x7F800000u | (man << 13);
+    } else {
+        u = sign | ((exp + 127 - 15) << 23) | (man << 13);
+    }
+    float f;
+    __builtin_memcpy(&f, &u, 4);
+    return f;
+}
+__device__ __forceinline__ float bf2f(uint16_t h) {
+    const unsigned u = (unsigned)h << 16;
+    float f;
+    __builtin_memcpy(&f, &u, 4);
+    return f;
+}
+__device__ __forceinline__ uint16_t ld16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+__device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
+
+Q4_CONSTANT int8_t kIq4[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+__device__ __forceinline__ void scale_min(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
+    if (j < 4) {
+        *d = q[j] & 63;
+        *m = q[j + 4] & 63;
+    } else {
+        *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        *m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+__device__ __forceinline__ float warp_sum(float v) {
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+}
+// somma su tutto il blocco; sh: >= 32 float di scratch. Tutti i thread ricevono lo stesso valore.
+__device__ float block_sum(float v, float* sh) {
+    v = warp_sum(v);
+    __syncthreads();
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (blockDim.x + 31) >> 5;
+    if (lane == 0) sh[w] = v;
+    __syncthreads();
+    float r = 0.0f;
+    for (int i = 0; i < nw; ++i) r += sh[i];
+    return r;
+}
+__device__ float block_max(float v, float* sh) {
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+    __syncthreads();
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (blockDim.x + 31) >> 5;
+    if (lane == 0) sh[w] = v;
+    __syncthreads();
+    float r = sh[0];
+    for (int i = 1; i < nw; ++i) r = fmaxf(r, sh[i]);
+    return r;
+}
+// argmax (valore, indice) con spareggio sull'indice piu' basso; shv/shi: 32 slot ciascuno
+__device__ void block_argmax(float& v, int& i, float* shv, int* shi) {
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, v, off);
+        const int oi = __shfl_xor_sync(0xffffffffu, i, off);
+        if (ov > v || (ov == v && oi < i)) { v = ov; i = oi; }
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = (blockDim.x + 31) >> 5;
+    if (lane == 0) { shv[w] = v; shi[w] = i; }
+    __syncthreads();
+    v = shv[0];
+    i = shi[0];
+    for (int k = 1; k < nw; ++k)
+        if (shv[k] > v || (shv[k] == v && shi[k] < i)) { v = shv[k]; i = shi[k]; }
+}
+
+// x sta in shared con 1 float di padding ogni 32 elementi (indice fisico = i + i/32). Senza padding le lane, che
+// leggono un blocco di quantizzazione ciascuna a passo >= 32 float, cadono tutte nello stesso banco (32 vie).
+// xrow: base DEVE essere multiplo di 32; i 32 elementi successivi sono contigui.
+__device__ __forceinline__ const float* xrow(const float* xs, int base) { return xs + base + (base >> 5); }
+
+// ------------------------------------------------------------------ dot di una riga quantizzata con x (in shared)
+// Un gruppo di nl lane (nl = 1,2,4,..,32) per riga; ogni lane copre unita' di lavoro a passo nl. Ritorna la somma PARZIALE.
+// type: id GGUF (0 F32, 1 F16, 30 BF16, 8 Q8_0, 12 Q4_K, 13 Q5_K, 14 Q6_K, 20 IQ4_NL). Layout = dequant.cpp.
+__device__ float row_dot(int type, const uint8_t* row, int K, const float* xs, int lane, int nl) {
+    float s = 0.0f;
+    switch (type) {
+        case 0: {
+            const float* r = (const float*)row;
+            for (int k = lane; k < K; k += nl) s += r[k] * xs[k + (k >> 5)];
+            break;
+        }
+        case 1:
+            for (int k = lane; k < K; k += nl) s += h2f(ld16(row + 2 * k)) * xs[k + (k >> 5)];
+            break;
+        case 30:
+            for (int k = lane; k < K; k += nl) s += bf2f(ld16(row + 2 * k)) * xs[k + (k >> 5)];
+            break;
+        case 8: {
+            const int nb = K / 32;
+            for (int b = lane; b < nb; b += nl) {
+                const uint8_t* p = row + (size_t)b * 34;
+                const float d = h2f(ld16(p));
+                const int8_t* q = (const int8_t*)(p + 2);
+                const float* xb = xrow(xs, b * 32);
+                float a = 0.0f;
+                for (int j = 0; j < 32; ++j) a += (float)q[j] * xb[j];
+                s += d * a;
+            }
+            break;
+        }
+        case 20: {
+            const int nb = K / 32;
+            for (int b = lane; b < nb; b += nl) {
+                const uint8_t* p = row + (size_t)b * 18;
+                const float d = h2f(ld16(p));
+                const uint8_t* qs = p + 2;
+                const float* xb = xrow(xs, b * 32);
+                float a = 0.0f;
+                for (int j = 0; j < 16; ++j) a += (float)kIq4[qs[j] & 0xF] * xb[j] + (float)kIq4[qs[j] >> 4] * xb[j + 16];
+                s += d * a;
+            }
+            break;
+        }
+        case 12: {   // Q4_K: unita' = (blocco, gruppo da 64)
+            const int nu = (K / 256) * 4;
+            for (int u = lane; u < nu; u += nl) {
+                const int b = u >> 2, j = u & 3;
+                const uint8_t* p = row + (size_t)b * 144;
+                const float d = h2f(ld16(p)), mn = h2f(ld16(p + 2));
+                const uint8_t* sc = p + 4;
+                const uint8_t* q = p + 16 + j * 32;
+                uint8_t s1, m1, s2, m2;
+                scale_min(2 * j, sc, &s1, &m1);
+                scale_min(2 * j + 1, sc, &s2, &m2);
+                const float* xb = xrow(xs, b * 256 + j * 64);
+                const float* xc = xrow(xs, b * 256 + j * 64 + 32);
+                float a1 = 0, sx1 = 0, a2 = 0, sx2 = 0;
+                for (int l = 0; l < 32; ++l) {
+                    a1 += (float)(q[l] & 0xF) * xb[l];
+                    sx1 += xb[l];
+                    a2 += (float)(q[l] >> 4) * xc[l];
+                    sx2 += xc[l];
+                }
+                s += d * s1 * a1 - mn * m1 * sx1 + d * s2 * a2 - mn * m2 * sx2;
+            }
+            break;
+        }
+        case 13: {   // Q5_K
+            const int nu = (K / 256) * 4;
+            for (int u = lane; u < nu; u += nl) {
+                const int b = u >> 2, j = u & 3;
+                const uint8_t* p = row + (size_t)b * 176;
+                const float d = h2f(ld16(p)), mn = h2f(ld16(p + 2));
+                const uint8_t* sc = p + 4;
+                const uint8_t* qh = p + 16;
+                const uint8_t* ql = p + 48 + j * 32;
+                const unsigned u1 = 1u << (2 * j), u2 = 2u << (2 * j);
+                uint8_t s1, m1, s2, m2;
+                scale_min(2 * j, sc, &s1, &m1);
+                scale_min(2 * j + 1, sc, &s2, &m2);
+                const float* xb = xrow(xs, b * 256 + j * 64);
+                const float* xc = xrow(xs, b * 256 + j * 64 + 32);
+                float a1 = 0, sx1 = 0, a2 = 0, sx2 = 0;
+                for (int l = 0; l < 32; ++l) {
+                    a1 += (float)((ql[l] & 0xF) + ((qh[l] & u1) ? 16 : 0)) * xb[l];
+                    sx1 += xb[l];
+                    a2 += (float)((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) * xc[l];
+                    sx2 += xc[l];
+                }
+                s += d * s1 * a1 - mn * m1 * sx1 + d * s2 * a2 - mn * m2 * sx2;
+            }
+            break;
+        }
+        case 14: {   // Q6_K: unita' = (blocco, meta' da 128)
+            const int nu = (K / 256) * 2;
+            for (int u = lane; u < nu; u += nl) {
+                const int b = u >> 1, nn = u & 1;
+                const uint8_t* p = row + (size_t)b * 210;
+                const uint8_t* ql = p + nn * 64;
+                const uint8_t* qh = p + 128 + nn * 32;
+                const int8_t* sc = (const int8_t*)(p + 192) + nn * 8;
+                const float d = h2f(ld16(p + 208));
+                const float* x0 = xrow(xs, b * 256 + nn * 128);
+                const float* x1 = xrow(xs, b * 256 + nn * 128 + 32);
+                const float* x2 = xrow(xs, b * 256 + nn * 128 + 64);
+                const float* x3 = xrow(xs, b * 256 + nn * 128 + 96);
+                float a = 0.0f;
+                for (int l = 0; l < 32; ++l) {
+                    const int is = l >> 4;
+                    const int q1 = (int)((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                    const int q2 = (int)((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                    const int q3 = (int)((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                    const int q4 = (int)((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                    a += (float)(sc[is] * q1) * x0[l] + (float)(sc[is + 2] * q2) * x1[l] +
+                         (float)(sc[is + 4] * q3) * x2[l] + (float)(sc[is + 6] * q4) * x3[l];
+                }
+                s += d * a;
+            }
+            break;
+        }
+        default: break;
+    }
+    return s;
+}
+
+// ------------------------------------------------------------------ matvec
+// y[r] = dot(riga r, x) per r < rows. nl lane per riga (32/nl righe per warp, blockDim/32 warp): con K piccolo meno
+// lane per riga => tutte le lane lavorano. smem dinamica: K float (x).
+__global__ void k_matvec(int type, const uint8_t* w, int64_t row_bytes, int K, int rows, const float* x, float* y, int nl) {
+    Q4_DYN_SMEM(float, xs);
+    for (int i = threadIdx.x; i < K; i += blockDim.x) xs[i + (i >> 5)] = x[i];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, rpw = 32 / nl, rpb = (blockDim.x >> 5) * rpw;
+    const int r0 = blockIdx.x * rpb + warp * rpw;
+    if (r0 >= rows) return;
+    const int r = r0 + lane / nl, sub = lane & (nl - 1);
+    float s = 0.0f;
+    if (r < rows) s = row_dot(type, w + (int64_t)r * row_bytes, K, xs, sub, nl);
+    for (int off = nl >> 1; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+    if (sub == 0 && r < rows) y[r] = s;
+}
+
+// esperti: tabelle di puntatori per esperto (device o host mappato). grid = (ceil(FF/rpb), K_sel)
+__global__ void k_moe_gate_up(int tg, int tu, const uint8_t* const* gtab, const uint8_t* const* utab, const int* ids,
+                              int K, int FF, int64_t rbg, int64_t rbu, const float* x, float* h, int nl) {
+    Q4_DYN_SMEM(float, xs);
+    for (int i = threadIdx.x; i < K; i += blockDim.x) xs[i + (i >> 5)] = x[i];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, rpw = 32 / nl, rpb = (blockDim.x >> 5) * rpw;
+    const int r0 = blockIdx.x * rpb + warp * rpw;
+    if (r0 >= FF) return;
+    const int r = r0 + lane / nl, sub = lane & (nl - 1);
+    const int slot = blockIdx.y, e = ids[slot];
+    float g = 0.0f, u = 0.0f;
+    if (r < FF) {
+        g = row_dot(tg, gtab[e] + (int64_t)r * rbg, K, xs, sub, nl);
+        u = row_dot(tu, utab[e] + (int64_t)r * rbu, K, xs, sub, nl);
+    }
+    for (int off = nl >> 1; off > 0; off >>= 1) {
+        g += __shfl_xor_sync(0xffffffffu, g, off);
+        u += __shfl_xor_sync(0xffffffffu, u, off);
+    }
+    if (sub == 0 && r < FF) h[(size_t)slot * FF + r] = silu(g) * u;
+}
+__global__ void k_moe_down(int td, const uint8_t* const* dtab, const int* ids, int FF, int E, int64_t rbd, const float* h,
+                           float* o, int nl) {
+    Q4_DYN_SMEM(float, xs);
+    const int slot = blockIdx.y;
+    for (int i = threadIdx.x; i < FF; i += blockDim.x) xs[i + (i >> 5)] = h[(size_t)slot * FF + i];
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, rpw = 32 / nl, rpb = (blockDim.x >> 5) * rpw;
+    const int r0 = blockIdx.x * rpb + warp * rpw;
+    if (r0 >= E) return;
+    const int r = r0 + lane / nl, sub = lane & (nl - 1);
+    const int e = ids[slot];
+    float s = 0.0f;
+    if (r < E) s = row_dot(td, dtab[e] + (int64_t)r * rbd, FF, xs, sub, nl);
+    for (int off = nl >> 1; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+    if (sub == 0 && r < E) o[(size_t)slot * E + r] = s;
+}
+__global__ void k_moe_combine(const float* o, const float* wts, const float* osh, const float* sg, float* out, int E, int K) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= E) return;
+    float a = 0.0f;
+    for (int i = 0; i < K; ++i) a += wts[i] * o[(size_t)i * E + d];
+    out[d] = a + osh[d] * sigm(sg[0]);
+}
+__global__ void k_silu_mul(float* g, const float* u, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) g[i] = silu(g[i]) * u[i];
+}
+
+// router: softmax su NE logits, top-K (spareggio: indice minore), pesi normalizzati. 1 blocco. smem: NE + 96 float
+__global__ void k_router_topk(const float* logits, int NE, int K, int* ids, float* wts) {
+    Q4_DYN_SMEM(float, sm);
+    float* p = sm;
+    float* shv = sm + NE;
+    int* shi = (int*)(sm + NE + 32);
+    float* red = sm + NE + 64;
+    const int tid = threadIdx.x, bd = blockDim.x;
+    float mx = -1e30f;
+    for (int i = tid; i < NE; i += bd) { p[i] = logits[i]; mx = fmaxf(mx, p[i]); }
+    mx = block_max(mx, red);
+    float sum = 0.0f;
+    for (int i = tid; i < NE; i += bd) { p[i] = expf(p[i] - mx); sum += p[i]; }
+    sum = block_sum(sum, red);
+    const float inv = 1.0f / sum;
+    for (int i = tid; i < NE; i += bd) p[i] *= inv;
+    __syncthreads();
+    for (int k = 0; k < K; ++k) {
+        float bv = -1e30f;
+        int bi = 0x7fffffff;
+        for (int i = tid; i < NE; i += bd)
+            if (p[i] > bv || (p[i] == bv && i < bi)) { bv = p[i]; bi = i; }
+        block_argmax(bv, bi, shv, shi);
+        if (tid == 0) { ids[k] = bi; wts[k] = bv; p[bi] = -1.0f; }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float s = 0.0f;
+        for (int k = 0; k < K; ++k) s += wts[k];
+        s = fmaxf(s, 6.103515625e-5f);
+        for (int k = 0; k < K; ++k) wts[k] /= s;
+    }
+}
+
+// ------------------------------------------------------------------ norme
+// grid = gruppi; y = x / sqrt(mean(x^2) + eps) * w[g * w_stride + i]   (w opzionale). In-place consentito. smem: kRed
+__global__ void k_rmsnorm_g(const float* x, const float* w, float* y, int n, int w_stride, float eps) {
+    Q4_DYN_SMEM(float, sh);
+    const int g = blockIdx.x;
+    const float* xg = x + (size_t)g * n;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) ss += xg[i] * xg[i];
+    ss = block_sum(ss, sh);
+    const float inv = 1.0f / sqrtf(ss / (float)n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        y[(size_t)g * n + i] = xg[i] * inv * (w ? w[(size_t)g * w_stride + i] : 1.0f);
+}
+// y = x / sqrt(sum(x^2) + eps) per gruppo (l2 norm del delta rule)
+__global__ void k_l2norm_g(const float* x, float* y, int n, float eps) {
+    Q4_DYN_SMEM(float, sh);
+    const int g = blockIdx.x;
+    const float* xg = x + (size_t)g * n;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) ss += xg[i] * xg[i];
+    ss = block_sum(ss, sh);
+    const float inv = 1.0f / sqrtf(ss + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) y[(size_t)g * n + i] = xg[i] * inv;
+}
+
+// ------------------------------------------------------------------ hyper-connections
+__global__ void k_bcast(const float* emb, float* res, int E, int hc) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < E * hc) res[i] = emb[i % E];
+}
+// li[0:n_lo] -> lo = silu(li/hc);  li[n_lo:n_lo+n_inj] -> inj = li/hc
+__global__ void k_hc_lo(const float* li, float* lo, float* inj, int n_lo, int n_inj, float inv_hc) {
+    for (int i = threadIdx.x; i < n_lo + n_inj; i += blockDim.x) {
+        const float v = li[i] * inv_hc;
+        if (i < n_lo) lo[i] = silu(v);
+        else inj[i - n_lo] = v;
+    }
+}
+__global__ void k_hc_mix(const float* xn, const float* gate, float* cur, int E, int hc) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= E) return;
+    float a = 0.0f;
+    for (int s = 0; s < hc; ++s) a += xn[(size_t)s * E + d] * sigm(gate[(size_t)s * E + d]);
+    cur[d] = a * (1.0f / (float)hc);
+}
+__global__ void k_hc_combine(float* res, const float* blk, const float* inj, int E, int hc) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= E) return;
+    for (int s = 0; s < hc; ++s) res[(size_t)s * E + d] += 2.0f * sigm(inj[s]) * blk[d];
+}
+
+// ------------------------------------------------------------------ DeltaNet
+__global__ void k_dn_gates(const float* ba, const float* dt_bias, const float* ssm_a, float* beta, float* g, int nv) {
+    for (int i = threadIdx.x; i < nv; i += blockDim.x) {
+        beta[i] = sigm(ba[i]);
+        const float a = ba[nv + i] + dt_bias[i];
+        g[i] = (a > 20.0f ? a : logf(1.0f + expf(a))) * ssm_a[i];
+    }
+}
+// conv causale depthwise + silu; stato = ultime kc-1 colonne PRE-conv, layout [(kc-1)][conv_dim]
+__global__ void k_dn_conv(const float* qkv, const float* cw, float* st, float* out, int conv_dim, int kc) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= conv_dim) return;
+    float a = 0.0f;
+    for (int i = 0; i < kc - 1; ++i) a += cw[(size_t)ch * kc + i] * st[(size_t)i * conv_dim + ch];
+    a += cw[(size_t)ch * kc + (kc - 1)] * qkv[ch];
+    out[ch] = silu(a);
+    for (int i = 0; i + 1 < kc - 1; ++i) st[(size_t)i * conv_dim + ch] = st[(size_t)(i + 1) * conv_dim + ch];
+    st[(size_t)(kc - 2) * conv_dim + ch] = qkv[ch];
+}
+// regola delta. grid = (ceil(S/rpb), nv), rpb = blockDim/32: un WARP per riga j dello stato S[hv][j][:], le lane scorrono i
+// (accessi contigui = coalescenti), kv e output con riduzione di warp. smem: 2*S float
+__global__ void k_dn_recur(float* S_state, const float* conv, const float* g, const float* beta, float* o, int nk, int S,
+                           int key_dim) {
+    Q4_DYN_SMEM(float, sm);
+    float* qs = sm;
+    float* ks = sm + S;
+    const int hv = blockIdx.y, kh = hv % nk;
+    const float* qd = conv + (size_t)kh * S;
+    const float* kd = conv + key_dim + (size_t)kh * S;
+    const float* vd = conv + 2 * key_dim + (size_t)hv * S;
+    for (int i = threadIdx.x; i < S; i += blockDim.x) { qs[i] = qd[i]; ks[i] = kd[i]; }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int j = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (j >= S) return;
+    const float decay = expf(g[hv]), bt = beta[hv], qscale = 1.0f / sqrtf((float)S);
+    float* row = S_state + ((size_t)hv * S + j) * S;
+    float kv = 0.0f;
+    for (int i = lane; i < S; i += 32) {
+        const float r = row[i] * decay;
+        row[i] = r;
+        kv += r * ks[i];
+    }
+    kv = warp_sum(kv);
+    const float d = (vd[j] - kv) * bt;
+    float a = 0.0f;
+    for (int i = lane; i < S; i += 32) {
+        const float r = row[i] + d * ks[i];
+        row[i] = r;
+        a += r * qs[i];
+    }
+    a = warp_sum(a);
+    if (lane == 0) o[(size_t)hv * S + j] = a * qscale;
+}
+// rmsnorm per head * ssm_norm * sigmoid(z)
+__global__ void k_dn_norm(const float* o, const float* z, const float* w, float* fin, int S, float eps) {
+    Q4_DYN_SMEM(float, sh);
+    const int hv = blockIdx.x;
+    const float* oh = o + (size_t)hv * S;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < S; i += blockDim.x) ss += oh[i] * oh[i];
+    ss = block_sum(ss, sh);
+    const float inv = 1.0f / sqrtf(ss / (float)S + eps);
+    for (int j = threadIdx.x; j < S; j += blockDim.x) fin[(size_t)hv * S + j] = oh[j] * inv * w[j] * sigm(z[(size_t)hv * S + j]);
+}
+
+// ------------------------------------------------------------------ full attention
+// grid = nh + nkv. Blocchi < nh: query (norm, rope, copia del gate). Altri: key (norm, rope -> cache) e value (-> cache).
+// smem: (Dh + 32) float
+__global__ void k_attn_prep(const float* qf, const float* kraw, const float* vraw, const float* qnw, const float* knw,
+                            float* q_out, float* gate_out, float* kcache, float* vcache, int nh, int Dh, int kvd, int rd,
+                            int pos, float base, float eps) {
+    Q4_DYN_SMEM(float, sm);
+    float* vec = sm;
+    float* red = sm + Dh;
+    const int b = blockIdx.x;
+    const float* src;
+    const float* w;
+    float* dst;
+    if (b < nh) {
+        src = qf + (size_t)b * 2 * Dh;
+        w = qnw;
+        dst = q_out + (size_t)b * Dh;
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) gate_out[(size_t)b * Dh + d] = src[Dh + d];
+    } else {
+        const int kh = b - nh;
+        src = kraw + (size_t)kh * Dh;
+        w = knw;
+        dst = kcache + (size_t)pos * kvd + (size_t)kh * Dh;
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) vcache[(size_t)pos * kvd + (size_t)kh * Dh + d] = vraw[(size_t)kh * Dh + d];
+    }
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) ss += src[d] * src[d];
+    ss = block_sum(ss, red);
+    const float inv = 1.0f / sqrtf(ss / (float)Dh + eps);
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) vec[d] = src[d] * inv * w[d];
+    __syncthreads();
+    const int half = rd / 2;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+        if (d < half) {
+            const float th = (float)pos * powf(base, -2.0f * (float)d / (float)rd);
+            const float c = cosf(th), s = sinf(th);
+            dst[d] = vec[d] * c - vec[d + half] * s;
+        } else if (d < rd) {
+            const int i = d - half;
+            const float th = (float)pos * powf(base, -2.0f * (float)i / (float)rd);
+            const float c = cosf(th), s = sinf(th);
+            dst[d] = vec[i] * s + vec[d] * c;
+        } else {
+            dst[d] = vec[d];
+        }
+    }
+}
+// decode di un token contro la cache [0..pos]. grid = nh. smem: (pos+1) + Dh + 32 float
+__global__ void k_attn_decode(const float* q, const float* kcache, const float* vcache, const float* gate, float* out,
+                              int nh, int nkv, int Dh, int kvd, int pos, float scale) {
+    Q4_DYN_SMEM(float, sm);
+    float* sc = sm;
+    float* qs = sm + (pos + 1);
+    float* red = qs + Dh;
+    const int h = blockIdx.x, kh = h / (nh / nkv);
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) qs[d] = q[(size_t)h * Dh + d];
+    __syncthreads();
+    float mx = -1e30f;
+    for (int t = threadIdx.x; t <= pos; t += blockDim.x) {
+        const float* kt = kcache + (size_t)t * kvd + (size_t)kh * Dh;
+        float a = 0.0f;
+        for (int d = 0; d < Dh; ++d) a += qs[d] * kt[d];
+        sc[t] = a * scale;
+        mx = fmaxf(mx, sc[t]);
+    }
+    mx = block_max(mx, red);
+    float sum = 0.0f;
+    for (int t = threadIdx.x; t <= pos; t += blockDim.x) { sc[t] = expf(sc[t] - mx); sum += sc[t]; }
+    sum = block_sum(sum, red);
+    const float inv = 1.0f / sum;
+    __syncthreads();
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+        float a = 0.0f;
+        for (int t = 0; t <= pos; ++t) a += sc[t] * vcache[(size_t)t * kvd + (size_t)kh * Dh + d];
+        out[(size_t)h * Dh + d] = a * inv * sigm(gate[(size_t)h * Dh + d]);
+    }
+}
+
+// ------------------------------------------------------------------ PLE
+// grid = hc stream. gated[s] = value * sigmoid(sign(sc) * sqrt(max(|sc|, 1e-6))), sc = <norm(key[s]), norm(res[s])> / sqrt(E)
+__global__ void k_ple_gate(const float* key, const float* value, const float* res, const float* nk, const float* nq,
+                           float* gated, int E, float eps) {
+    Q4_DYN_SMEM(float, sh);
+    const int s = blockIdx.x;
+    const float* kk = key + (size_t)s * E;
+    const float* rr = res + (size_t)s * E;
+    float a = 0.0f, b = 0.0f;
+    for (int d = threadIdx.x; d < E; d += blockDim.x) { a += kk[d] * kk[d]; b += rr[d] * rr[d]; }
+    a = block_sum(a, sh);
+    b = block_sum(b, sh);
+    const float ik = 1.0f / sqrtf(a / (float)E + eps), iq = 1.0f / sqrtf(b / (float)E + eps);
+    float dot = 0.0f;
+    for (int d = threadIdx.x; d < E; d += blockDim.x)
+        dot += (kk[d] * ik * nk[(size_t)s * E + d]) * (rr[d] * iq * nq[(size_t)s * E + d]);
+    dot = block_sum(dot, sh);
+    const float sc = dot / sqrtf((float)E);
+    const float sgn = sc > 0.0f ? 1.0f : (sc < 0.0f ? -1.0f : 0.0f);
+    const float gate = sigm(sgn * sqrtf(fmaxf(fabsf(sc), 1e-6f)));
+    for (int d = threadIdx.x; d < E; d += blockDim.x) gated[(size_t)s * E + d] = value[d] * gate;
+}
+// conv depthwise causale (kernel kern, dilatazione dil) con anello di L = (kern-1)*dil colonne; t = posizione
+__global__ void k_ple_conv(const float* norm, const float* cw, float* ring, float* out, int HC, int kern, int dil, int L, int t) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= HC) return;
+    float a = 0.0f;
+    for (int k = 0; k < kern; ++k) {
+        float x;
+        if (k == kern - 1) {
+            x = norm[ch];
+        } else {
+            const int tt = t - (kern - 1 - k) * dil;
+            x = ring[(size_t)(((tt % L) + L) % L) * HC + ch];
+        }
+        a += cw[(size_t)ch * kern + k] * x;
+    }
+    out[ch] = silu(a);
+    ring[(size_t)(t % L) * HC + ch] = norm[ch];
+}
+__global__ void k_add2(float* r, const float* a, const float* b, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) r[i] += a[i] + b[i];
+}
+
+}  // namespace gk
+
+// ====================================================================== host
+namespace gdet {
+struct Dev {
+    uint8_t* p = nullptr;
+    int type = 0, K = 0;
+    int64_t rows = 0, rb = 0;
+};
+
+inline unsigned cdiv(int64_t a, int64_t b) { return (unsigned)((a + b - 1) / b); }
+// byte di shared per x con padding (1 float ogni 32, piu' margine)
+inline size_t xs_bytes(int K) { return (size_t)(K + (K >> 5) + 4) * sizeof(float); }
+// unita' di lavoro per riga (stessa suddivisione di row_dot) e lane per riga: potenza di 2 <= unita', max 32
+inline int work_units(int type, int K) {
+    switch (type) {
+        case 8: case 20: return K / 32;
+        case 12: case 13: return (K / 256) * 4;
+        case 14: return (K / 256) * 2;
+        default: return K;
+    }
+}
+// Q4_NL_THRESH: con >= soglia unita' per riga si usa il warp intero (comportamento originale); 1<<30 = sempre
+inline int nl_thresh() {
+    static const int t = [] { const char* e = getenv("Q4_NL_THRESH"); return e ? atoi(e) : 16; }();
+    return t;
+}
+inline int pick_nl(int type, int K) {
+    const int u = work_units(type, K);
+    if (u >= nl_thresh()) return 32;
+    int nl = 32;
+    while (nl > 1 && nl > u) nl >>= 1;
+    return nl;
+}
+}  // namespace gdet
+using gdet::Dev;
+using gdet::cdiv;
+using gdet::pick_nl;
+using gdet::xs_bytes;
+
+struct GpuForward::Impl {
+    const Model& m;
+    const Hparams& h;
+    int max_ctx, pos = 0;
+    int E, HC, kc, key_dim, val_dim, conv_dim, qh, kvd;
+
+    // memoria
+    std::vector<void*> dev_allocs;       // da liberare con dfree
+    std::vector<void*> host_allocs;      // da liberare con hostfree
+    size_t dense_bytes = 0, exp_dev_bytes = 0, exp_host_bytes = 0;
+    int n_res = 0, n_spill = 0;
+
+    struct LayerDev {
+        float *hc_attn_norm = nullptr, *hc_ffn_norm = nullptr;
+        Dev hc_attn_di, hc_attn_up, hc_ffn_di, hc_ffn_up;
+        // deltanet
+        Dev qkv_gate, beta_alpha, ssm_out;
+        float *conv1d = nullptr, *dt_bias = nullptr, *ssm_a = nullptr, *ssm_norm = nullptr;
+        // attention
+        Dev attn_q, attn_k, attn_v, attn_o;
+        float *qn = nullptr, *kn = nullptr;
+        // ple
+        Dev ple_key, ple_value;
+        float *ple_nk = nullptr, *ple_nq = nullptr, *ple_nc = nullptr;
+        // moe
+        Dev gate_inp, gate_shexp, up_shexp, down_shexp, gate_inp_shexp;
+        const uint8_t** gtab = nullptr;
+        const uint8_t** utab = nullptr;
+        const uint8_t** dtab = nullptr;
+        int tg = 0, tu = 0, td = 0;
+        int64_t rbg = 0, rbu = 0, rbd = 0;
+    };
+    std::vector<LayerDev> ld;
+    Dev out_down, out_up, out_w;
+    float* out_hc_norm = nullptr;
+
+    // stati
+    std::vector<float*> st_conv, st_ssm, kcache, vcache;
+    float* ple_ring = nullptr;
+    float* ple_cw = nullptr;
+    int ple_L = 0;
+    long long prev1 = -1, prev2 = -1;
+
+    // scratch device
+    float *d_emb, *d_res, *d_xn, *d_li, *d_lo, *d_inj, *d_gate, *d_cur, *d_blk, *d_qkvz, *d_ba, *d_beta, *d_g, *d_conv,
+        *d_o, *d_fin, *d_qf, *d_q, *d_gattn, *d_kraw, *d_vraw, *d_att, *d_rl, *d_hgu, *d_oexp, *d_gs, *d_us, *d_osh,
+        *d_sg, *d_ple_emb, *d_key, *d_value, *d_gated, *d_norm, *d_convp, *d_logits, *d_wts;
+    int* d_ids;
+    std::vector<float> h_emb, h_ple_emb, h_logits, h_wts;
+    std::vector<int32_t> h_ids;
+
+    Impl(const Model& mm, int ctx) : m(mm), h(mm.hp), max_ctx(ctx) {}
+
+    // ---------------------------------------------------------------- upload
+    float* dalloc_f(size_t n) {
+        void* p = dmalloc(n * sizeof(float));
+        dzero(p, n * sizeof(float));
+        dev_allocs.push_back(p);
+        return (float*)p;
+    }
+    Dev up(const TensorInfo* t) {
+        Dev d;
+        void* p = dmalloc(t->nbytes);
+        dev_allocs.push_back(p);
+        h2d(p, t->data, t->nbytes);
+        dense_bytes += t->nbytes;
+        d.p = (uint8_t*)p;
+        d.type = (int)t->type;
+        d.K = (int)t->ne[0];
+        d.rows = t->nelems() / t->ne[0];
+        d.rb = dtype_row_bytes(t->type, t->ne[0]);
+        return d;
+    }
+    float* upvec(const TensorInfo* t) {   // qualsiasi tipo -> float32 sul device
+        std::vector<float> v = load_f32(*t);
+        float* p = dalloc_f(v.size());
+        h2d(p, v.data(), v.size() * sizeof(float));
+        dense_bytes += v.size() * sizeof(float);
+        return p;
+    }
+
+    // ---------------------------------------------------------------- lancio
+    void mv(const Dev& w, const float* x, float* y, int64_t rows, int64_t row0 = 0) {
+        const int nl = pick_nl(w.type, w.K), rpb = (kMvBlock / 32) * (32 / nl);
+        Q4_LAUNCH(gk::k_matvec, cdiv(rows, rpb), kMvBlock, xs_bytes(w.K), w.type, w.p + row0 * w.rb, w.rb, w.K,
+                  (int)rows, x, y, nl);
+    }
+
+    void hc_mix(const float* wn, const Dev* wdi, const Dev* wdown, const Dev& wup, float* cur, float* inj) {
+        Q4_LAUNCH(gk::k_rmsnorm_g, h.hc, kSmBlock, gk::kRed, d_res, wn, d_xn, E, E, h.rms_eps);
+        const int n_inj = wdi ? h.hc : 0;
+        mv(wdi ? *wdi : *wdown, d_xn, d_li, h.hc_low_rank + n_inj);
+        Q4_LAUNCH(gk::k_hc_lo, 1, kSmBlock, 0, d_li, d_lo, inj, h.hc_low_rank, n_inj, 1.0f / (float)h.hc);
+        mv(wup, d_lo, d_gate, HC);
+        Q4_LAUNCH(gk::k_hc_mix, cdiv(E, kSmBlock), kSmBlock, 0, d_xn, d_gate, cur, E, h.hc);
+    }
+    void hc_combine() {
+        Q4_LAUNCH(gk::k_hc_combine, cdiv(E, kSmBlock), kSmBlock, 0, d_res, d_blk, d_inj, E, h.hc);
+    }
+
+    void deltanet(int il) {
+        const LayerDev& L = ld[il];
+        const int S = h.ssm_state, nk = h.ssm_n_group, nv = h.ssm_dt_rank;
+        mv(L.qkv_gate, d_cur, d_qkvz, conv_dim + val_dim);
+        mv(L.beta_alpha, d_cur, d_ba, 2 * nv);
+        Q4_LAUNCH(gk::k_dn_gates, 1, kSmBlock, 0, d_ba, L.dt_bias, L.ssm_a, d_beta, d_g, nv);
+        Q4_LAUNCH(gk::k_dn_conv, cdiv(conv_dim, kSmBlock), kSmBlock, 0, d_qkvz, L.conv1d, st_conv[il], d_conv, conv_dim, kc);
+        Q4_LAUNCH(gk::k_l2norm_g, 2 * nk, kSmBlock, gk::kRed, d_conv, d_conv, S, h.rms_eps);   // q e k sono contigui
+        Q4_LAUNCH(gk::k_dn_recur, dim3(cdiv(S, kSmBlock / 32), nv), kSmBlock, (size_t)2 * S * sizeof(float), st_ssm[il], d_conv,
+                  d_g, d_beta, d_o, nk, S, key_dim);
+        Q4_LAUNCH(gk::k_dn_norm, nv, kSmBlock, gk::kRed, d_o, d_qkvz + conv_dim, L.ssm_norm, d_fin, S, h.rms_eps);
+        mv(L.ssm_out, d_fin, d_blk, E);
+    }
+
+    void full_attn(int il) {
+        const LayerDev& L = ld[il];
+        const int Dh = h.head_dim, nh = h.n_head, nkv = h.n_head_kv;
+        mv(L.attn_q, d_cur, d_qf, 2 * qh);
+        mv(L.attn_k, d_cur, d_kraw, kvd);
+        mv(L.attn_v, d_cur, d_vraw, kvd);
+        Q4_LAUNCH(gk::k_attn_prep, nh + nkv, kSmBlock, (size_t)(Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
+                  d_q, d_gattn, kcache[il], vcache[il], nh, Dh, kvd, h.rope_dim, pos, h.rope_base, h.rms_eps);
+        Q4_LAUNCH(gk::k_attn_decode, nh, kSmBlock, (size_t)(pos + 1 + Dh + 32) * sizeof(float), d_q, kcache[il], vcache[il],
+                  d_gattn, d_att, nh, nkv, Dh, kvd, pos, 1.0f / sqrtf((float)Dh));
+        mv(L.attn_o, d_att, d_blk, E);
+    }
+
+    void moe(int il) {
+        const LayerDev& L = ld[il];
+        const int NE = h.n_expert, K = h.n_expert_used, FF = h.n_ff_exp, FS = h.n_ff_shexp;
+        int* ids = d_ids + (size_t)il * K;
+        float* wts = d_wts + (size_t)il * K;
+        mv(L.gate_inp, d_cur, d_rl, NE);
+        Q4_LAUNCH(gk::k_router_topk, 1, kSmBlock, (size_t)(NE + 96) * sizeof(float), d_rl, NE, K, ids, wts);
+        const int nlg = std::min(pick_nl(L.tg, E), pick_nl(L.tu, E)), nld = pick_nl(L.td, FF);
+        const int rpbg = (kMvBlock / 32) * (32 / nlg), rpbd = (kMvBlock / 32) * (32 / nld);
+        Q4_LAUNCH(gk::k_moe_gate_up, dim3(cdiv(FF, rpbg), K), kMvBlock, xs_bytes(E), L.tg, L.tu, L.gtab, L.utab,
+                  ids, E, FF, L.rbg, L.rbu, d_cur, d_hgu, nlg);
+        Q4_LAUNCH(gk::k_moe_down, dim3(cdiv(E, rpbd), K), kMvBlock, xs_bytes(FF), L.td, L.dtab, ids, FF, E,
+                  L.rbd, d_hgu, d_oexp, nld);
+        mv(L.gate_shexp, d_cur, d_gs, FS);
+        mv(L.up_shexp, d_cur, d_us, FS);
+        Q4_LAUNCH(gk::k_silu_mul, cdiv(FS, kSmBlock), kSmBlock, 0, d_gs, d_us, FS);
+        mv(L.down_shexp, d_gs, d_osh, E);
+        mv(L.gate_inp_shexp, d_cur, d_sg, 1);
+        Q4_LAUNCH(gk::k_moe_combine, cdiv(E, kSmBlock), kSmBlock, 0, d_oexp, wts, d_osh, d_sg, d_blk, E, K);
+    }
+
+    void ple_block(int il) {
+        const LayerDev& L = ld[il];
+        mv(L.ple_key, d_ple_emb, d_key, HC);
+        mv(L.ple_value, d_ple_emb, d_value, E);
+        Q4_LAUNCH(gk::k_ple_gate, h.hc, kSmBlock, gk::kRed, d_key, d_value, d_res, L.ple_nk, L.ple_nq, d_gated, E, h.rms_eps);
+        Q4_LAUNCH(gk::k_rmsnorm_g, h.hc, kSmBlock, gk::kRed, d_gated, L.ple_nc, d_norm, E, E, h.rms_eps);
+        Q4_LAUNCH(gk::k_ple_conv, cdiv(HC, kSmBlock), kSmBlock, 0, d_norm, ple_cw, ple_ring, d_convp, HC, h.ple_conv_kernel,
+                  h.ple_ngram, ple_L, pos);
+        Q4_LAUNCH(gk::k_add2, cdiv(HC, kSmBlock), kSmBlock, 0, d_res, d_gated, d_convp, HC);
+    }
+
+    void reset_states_() {
+        for (float* p : st_conv) if (p) dzero(p, (size_t)(kc - 1) * conv_dim * sizeof(float));
+        for (float* p : st_ssm) if (p) dzero(p, (size_t)h.ssm_dt_rank * h.ssm_state * h.ssm_state * sizeof(float));
+        if (ple_ring) dzero(ple_ring, (size_t)ple_L * HC * sizeof(float));
+        pos = 0;
+        prev1 = prev2 = -1;
+    }
+    ~Impl() {
+        for (void* p : dev_allocs) dfree(p);
+        for (void* p : host_allocs) hostfree(p);
+    }
+
+    // n-gram hashing e lookup della tabella PLE: sull'host (la tabella da 11.5 GB resta nel mmap)
+    void ple_gather(int token) {
+        const int n_gram = h.ple_ngram, per = h.ple_heads_per_ngram;
+        const long long eos = (long long)h.ple_eos;
+        std::vector<long long> ctx(n_gram);
+        ctx[0] = token;
+        const long long prev[2] = {prev1, prev2};
+        bool cut = false;
+        for (int s = 1; s < n_gram; ++s) {
+            const long long t = (cut || s > 2) ? -1 : prev[s - 1];
+            cut = cut || t < 0 || t == eos;
+            ctx[s] = cut ? eos : t;
+        }
+        for (int n = 2; n <= n_gram; ++n) {
+            uint64_t mixed = (uint64_t)ctx[0] * h.ple_mult[0];
+            for (int j = 1; j < n; ++j) mixed ^= (uint64_t)ctx[j] * h.ple_mult[j];
+            for (int gi = 0; gi < per; ++gi) {
+                const int hi = (n - 2) * per + gi;
+                const uint64_t row = mixed % h.ple_vocab[hi] + h.ple_offsets[hi];
+                dequant_tensor_row(*m.ple_table, (int64_t)row, h_ple_emb.data() + (size_t)hi * h.ple_head_dim);
+            }
+        }
+        h2d(d_ple_emb, h_ple_emb.data(), h_ple_emb.size() * sizeof(float));
+    }
+};
+
+// ---------------------------------------------------------------------- costruttore
+GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb) : p_(new Impl(m, max_ctx)) {
+    Impl& I = *p_;
+    const Hparams& h = I.h;
+    try {
+        I.E = h.n_embd;
+        I.HC = h.hc_dim();
+        I.kc = h.ssm_conv;
+        I.key_dim = h.ssm_state * h.ssm_n_group;
+        I.val_dim = h.ssm_state * h.ssm_dt_rank;
+        I.conv_dim = 2 * I.key_dim + I.val_dim;
+        I.qh = h.head_dim * h.n_head;
+        I.kvd = h.head_dim * h.n_head_kv;
+        if (h.ssm_dt_rank % h.ssm_n_group != 0) throw std::runtime_error("v heads non multiplo delle k heads");
+        if (h.ple_layer >= 0 && h.ple_ngram > 3) throw std::runtime_error("PLE con ngram > 3 non supportato");
+        const int E = I.E, HC = I.HC, NV = h.ssm_dt_rank, S = h.ssm_state, K = h.n_expert_used, NL = h.n_layer;
+#ifndef Q4_CUDA_EMU
+        cudaSetDeviceFlags(cudaDeviceMapHost);   // ignorato se il contesto esiste gia'
+#endif
+        // --- pesi densi (non-esperti) del tronco
+        I.ld.resize(NL);
+        for (int il = 0; il < NL; ++il) {
+            const Layer& L = m.layers[il];
+            Impl::LayerDev& D = I.ld[il];
+            D.hc_attn_norm = I.upvec(L.hc_attn_norm);
+            D.hc_ffn_norm = I.upvec(L.hc_ffn_norm);
+            D.hc_attn_di = I.up(L.hc_attn_down_inject);
+            D.hc_attn_up = I.up(L.hc_attn_up);
+            D.hc_ffn_di = I.up(L.hc_ffn_down_inject);
+            D.hc_ffn_up = I.up(L.hc_ffn_up);
+            if (h.recr(il)) {
+                D.qkv_gate = I.up(L.attn_qkv_gate);
+                D.beta_alpha = I.up(L.ssm_beta_alpha);
+                D.ssm_out = I.up(L.ssm_out);
+                D.conv1d = I.upvec(L.ssm_conv1d);
+                D.dt_bias = I.upvec(L.ssm_dt_bias);
+                D.ssm_a = I.upvec(L.ssm_a);
+                D.ssm_norm = I.upvec(L.ssm_norm);
+            } else {
+                D.attn_q = I.up(L.attn_q);
+                D.attn_k = I.up(L.attn_k);
+                D.attn_v = I.up(L.attn_v);
+                D.attn_o = I.up(L.attn_output);
+                D.qn = I.upvec(L.attn_q_norm);
+                D.kn = I.upvec(L.attn_k_norm);
+            }
+            if (il == h.ple_layer) {
+                D.ple_key = I.up(L.ple_key);
+                D.ple_value = I.up(L.ple_value);
+                D.ple_nk = I.upvec(L.ple_norm_key);
+                D.ple_nq = I.upvec(L.ple_norm_query);
+                D.ple_nc = I.upvec(L.ple_norm_conv);
+                I.ple_cw = I.upvec(L.ple_conv1d);
+            }
+            D.gate_inp = I.up(L.ffn_gate_inp);
+            D.gate_shexp = I.up(L.ffn_gate_shexp);
+            D.up_shexp = I.up(L.ffn_up_shexp);
+            D.down_shexp = I.up(L.ffn_down_shexp);
+            D.gate_inp_shexp = I.up(L.ffn_gate_inp_shexp);
+        }
+        I.out_hc_norm = I.upvec(m.out_hc_norm);
+        I.out_down = I.up(m.out_hc_down);
+        I.out_up = I.up(m.out_hc_up);
+        I.out_w = I.up(m.output ? m.output : m.tok_embd);
+
+        // --- stati e scratch
+        I.st_conv.assign(NL, nullptr);
+        I.st_ssm.assign(NL, nullptr);
+        I.kcache.assign(NL, nullptr);
+        I.vcache.assign(NL, nullptr);
+        for (int il = 0; il < NL; ++il) {
+            if (h.recr(il)) {
+                I.st_conv[il] = I.dalloc_f((size_t)(I.kc - 1) * I.conv_dim);
+                I.st_ssm[il] = I.dalloc_f((size_t)NV * S * S);
+            } else {
+                I.kcache[il] = I.dalloc_f((size_t)max_ctx * I.kvd);
+                I.vcache[il] = I.dalloc_f((size_t)max_ctx * I.kvd);
+            }
+        }
+        if (h.ple_layer >= 0) {
+            I.ple_L = (h.ple_conv_kernel - 1) * h.ple_ngram;
+            I.ple_ring = I.dalloc_f((size_t)I.ple_L * HC);
+            I.h_ple_emb.assign((size_t)h.ple_head_dim * h.ple_n_heads, 0.0f);
+        }
+        const int FF = h.n_ff_exp, FS = h.n_ff_shexp, NE = h.n_expert;
+        I.d_emb = I.dalloc_f(E);       I.d_res = I.dalloc_f(HC);      I.d_xn = I.dalloc_f(HC);
+        I.d_li = I.dalloc_f(h.hc_low_rank + h.hc);                      I.d_lo = I.dalloc_f(h.hc_low_rank);
+        I.d_inj = I.dalloc_f(h.hc);    I.d_gate = I.dalloc_f(HC);     I.d_cur = I.dalloc_f(E);
+        I.d_blk = I.dalloc_f(E);       I.d_qkvz = I.dalloc_f(I.conv_dim + I.val_dim);
+        I.d_ba = I.dalloc_f(2 * NV);   I.d_beta = I.dalloc_f(NV);     I.d_g = I.dalloc_f(NV);
+        I.d_conv = I.dalloc_f(I.conv_dim);                              I.d_o = I.dalloc_f(I.val_dim);
+        I.d_fin = I.dalloc_f(I.val_dim);                                I.d_qf = I.dalloc_f(2 * I.qh);
+        I.d_q = I.dalloc_f(I.qh);      I.d_gattn = I.dalloc_f(I.qh);  I.d_kraw = I.dalloc_f(I.kvd);
+        I.d_vraw = I.dalloc_f(I.kvd);  I.d_att = I.dalloc_f(I.qh);    I.d_rl = I.dalloc_f(NE);
+        I.d_hgu = I.dalloc_f((size_t)K * FF);                           I.d_oexp = I.dalloc_f((size_t)K * E);
+        I.d_gs = I.dalloc_f(FS);       I.d_us = I.dalloc_f(FS);       I.d_osh = I.dalloc_f(E);
+        I.d_sg = I.dalloc_f(1);
+        I.d_ple_emb = I.dalloc_f(std::max<size_t>(1, I.h_ple_emb.size()));
+        I.d_key = I.dalloc_f(HC);      I.d_value = I.dalloc_f(E);     I.d_gated = I.dalloc_f(HC);
+        I.d_norm = I.dalloc_f(HC);     I.d_convp = I.dalloc_f(HC);    I.d_logits = I.dalloc_f(h.n_vocab);
+        I.d_wts = I.dalloc_f((size_t)NL * K);
+        I.d_ids = (int*)I.dalloc_f((size_t)NL * K);
+        I.h_emb.assign(E, 0.0f);
+        I.h_logits.assign(h.n_vocab, 0.0f);
+        I.h_wts.assign((size_t)NL * K, 0.0f);
+        I.h_ids.assign((size_t)NL * K, 0);
+
+        // --- esperti: i primi layer in VRAM, gli altri in host pinned+mappato (letti via PCIe)
+        size_t budget;
+        if (expert_vram_gb >= 0) {
+            budget = (size_t)(expert_vram_gb * 1e9);
+        } else {
+            size_t f = 0, t = 0;
+            dfree_info(&f, &t);
+            // margine lasciato libero DOPO gli esperti (contesto, moduli, display); override: Q4_VRAM_MARGIN_MB
+            const char* env = getenv("Q4_VRAM_MARGIN_MB");
+            const size_t margin = (size_t)(env ? atoi(env) : 256) << 20;
+            budget = f > margin ? f - margin : 0;
+        }
+        size_t used = 0;
+        for (int il = 0; il < NL; ++il) {
+            const Layer& L = m.layers[il];
+            Impl::LayerDev& D = I.ld[il];
+            const TensorInfo* tt[3] = {L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps};
+            size_t bytes = 0;
+            for (int k = 0; k < 3; ++k) bytes += tt[k]->nbytes;
+            const bool resident = used + bytes <= budget;
+            std::vector<const uint8_t*> tab[3];
+            for (int k = 0; k < 3; ++k) {
+                uint8_t* dev = nullptr;
+                if (resident) {
+                    dev = (uint8_t*)dmalloc(tt[k]->nbytes);
+                    I.dev_allocs.push_back(dev);
+                    h2d(dev, tt[k]->data, tt[k]->nbytes);
+                } else {
+                    void* dptr = nullptr;
+                    void* hp = hostalloc_mapped(tt[k]->nbytes, &dptr);
+                    I.host_allocs.push_back(hp);
+                    memcpy(hp, tt[k]->data, tt[k]->nbytes);
+                    dev = (uint8_t*)dptr;
+                }
+                const int64_t per_expert = tt[k]->nbytes / tt[k]->ne[2];
+                for (int e = 0; e < NE; ++e) tab[k].push_back(dev + (size_t)e * per_expert);
+                const uint8_t** dt = (const uint8_t**)dmalloc(NE * sizeof(void*));
+                I.dev_allocs.push_back((void*)dt);
+                h2d((void*)dt, tab[k].data(), NE * sizeof(void*));
+                if (k == 0) D.gtab = dt; else if (k == 1) D.utab = dt; else D.dtab = dt;
+            }
+            D.tg = (int)tt[0]->type; D.tu = (int)tt[1]->type; D.td = (int)tt[2]->type;
+            D.rbg = dtype_row_bytes(tt[0]->type, tt[0]->ne[0]);
+            D.rbu = dtype_row_bytes(tt[1]->type, tt[1]->ne[0]);
+            D.rbd = dtype_row_bytes(tt[2]->type, tt[2]->ne[0]);
+            if (resident) { used += bytes; I.exp_dev_bytes += bytes; ++I.n_res; }
+            else { I.exp_host_bytes += bytes; ++I.n_spill; }
+        }
+        I.reset_states_();
+    } catch (...) {
+        delete p_;
+        p_ = nullptr;
+        throw;
+    }
+}
+
+GpuForward::~GpuForward() { delete p_; }
+
+void GpuForward::reset() { p_->reset_states_(); }
+int GpuForward::pos() const { return p_->pos; }
+
+GpuForward::Stats GpuForward::stats() const {
+    Stats st;
+    st.layers_resident = p_->n_res;
+    st.layers_spilled = p_->n_spill;
+    st.expert_vram_gb = p_->exp_dev_bytes / 1e9;
+    st.expert_pinned_gb = p_->exp_host_bytes / 1e9;
+    st.dense_vram_gb = p_->dense_bytes / 1e9;
+    return st;
+}
+
+const float* GpuForward::step(int token) {
+    Impl& I = *p_;
+    const Hparams& h = I.h;
+    if (token < 0 || token >= h.n_vocab) throw std::runtime_error("token fuori vocabolario");
+    if (I.pos >= I.max_ctx) throw std::runtime_error("contesto pieno (max_ctx)");
+    const int K = h.n_expert_used;
+
+    dequant_tensor_row(*I.m.tok_embd, token, I.h_emb.data());
+    h2d(I.d_emb, I.h_emb.data(), (size_t)I.E * sizeof(float));
+    Q4_LAUNCH(gk::k_bcast, cdiv(I.HC, kSmBlock), kSmBlock, 0, I.d_emb, I.d_res, I.E, h.hc);
+    if (h.ple_layer >= 0) I.ple_gather(token);
+
+    std::vector<float> dbg;
+    for (int il = 0; il < h.n_layer; ++il) {
+        Impl::LayerDev& D = I.ld[il];
+        if (il == h.ple_layer) I.ple_block(il);
+
+        I.hc_mix(D.hc_attn_norm, &D.hc_attn_di, nullptr, D.hc_attn_up, I.d_cur, I.d_inj);
+        if (h.recr(il)) I.deltanet(il);
+        else I.full_attn(il);
+        I.hc_combine();
+
+        I.hc_mix(D.hc_ffn_norm, &D.hc_ffn_di, nullptr, D.hc_ffn_up, I.d_cur, I.d_inj);
+        I.moe(il);
+        I.hc_combine();
+
+        if (on_layer) {
+            dbg.resize((size_t)I.HC);
+            dsync();
+            d2h(dbg.data(), I.d_res, (size_t)I.HC * sizeof(float));
+            on_layer(il, dbg.data());
+        }
+    }
+    I.hc_mix(I.out_hc_norm, nullptr, &I.out_down, I.out_up, I.d_cur, nullptr);
+    I.mv(I.out_w, I.d_cur, I.d_logits, h.n_vocab);
+    d2h(I.h_logits.data(), I.d_logits, (size_t)h.n_vocab * sizeof(float));   // unico sync per token
+
+    if (on_route) {
+        d2h(I.h_ids.data(), I.d_ids, I.h_ids.size() * sizeof(int32_t));
+        d2h(I.h_wts.data(), I.d_wts, I.h_wts.size() * sizeof(float));
+        for (int il = 0; il < h.n_layer; ++il) on_route(il, I.h_ids.data() + (size_t)il * K, I.h_wts.data() + (size_t)il * K, K);
+    }
+    I.prev2 = I.prev1;
+    I.prev1 = token;
+    ++I.pos;
+    return I.h_logits.data();
+}
+
+void GpuForward::test_matvec(const TensorInfo& w, int64_t row0, int64_t nrows, const float* x, float* y) {
+    const int64_t K = w.ne[0], rb = dtype_row_bytes(w.type, K);
+    uint8_t* dw = (uint8_t*)dmalloc((size_t)(nrows * rb));
+    float* dx = (float*)dmalloc((size_t)K * sizeof(float));
+    float* dy = (float*)dmalloc((size_t)nrows * sizeof(float));
+    h2d(dw, w.data + row0 * rb, (size_t)(nrows * rb));
+    h2d(dx, x, (size_t)K * sizeof(float));
+    const int nl = pick_nl((int)w.type, (int)K), rpb = (kMvBlock / 32) * (32 / nl);
+    Q4_LAUNCH(gk::k_matvec, cdiv(nrows, rpb), kMvBlock, xs_bytes((int)K), (int)w.type, dw, rb, (int)K, (int)nrows, dx, dy, nl);
+    d2h(y, dy, (size_t)nrows * sizeof(float));
+    dfree(dw);
+    dfree(dx);
+    dfree(dy);
+}
+
+}  // namespace q4

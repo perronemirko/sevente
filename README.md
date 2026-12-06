@@ -12,6 +12,9 @@ Engine C++17/CUDA da zero per Qwen4-35B-A3B (GGUF Unsloth UD-Q4_K_XL). Stato: **
 | `src/forward_cpu.*` | forward FP32 un token alla volta: HC, DeltaNet, full attention, MoE, PLE, logits | = numpy a 1e-6 sul mini-modello |
 | `src/tokenizer.*` | tokenizer + detokenizer da GGUF: BPE GPT-2 byte-level (Ġ=space, byte-fallback sui 256 byte, NO `<0xNN>`), regex pre-tokenizer GPT-2, special `<\|...\|>` | round-trip 0 fails sul GGUF reale; id "hello"=14556 |
 | `src/ops_cuda.*` | kernel CUDA (RTX 4090 / CC 8.9): matvec dequantizate on-the-fly (F32/F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL), block-per-row + warp reduce | = CPU matvec a 1e-7 sul GGUF reale (0 fails, 8 dtype) |
+| `src/forward_cuda.*` + `src/cuda_rt.h` | forward GPU RESIDENTE (`--gpu-full`): 21 kernel, routing MoE sul device, un solo sync per token; esperti in VRAM o host pinned zero-copy | emulato = numpy a 1.8e-6, compila per sm_89 (clang+ptxas); **da provare su GPU vera** |
+| `src/cuda_emu.h` + `tests/test_gpu_forward.cpp` | emulatore CPU dei kernel + test (8 dtype vs CPU, forward vs numpy) | |
+| `src/engine.h` | adattatore CPU / GPU-full per `run_cpu` e `q4_serve` | |
 | `tools/run_cpu.cpp` | inferenza su `--prompt` text (via tokenizer) ou id (`--ids`); `--detok` stampat i generated token su text; `--trace` registra routing | coherent sentence sul GGUF reale |
 | `tests/gen_mini_model.py` + `tests/test_forward.cpp` | mini-modello GGUF casuale + riferimento numpy indipendente | |
 | `ref/FORMULE.md` | formule del forward lette da `qwen4exp.cpp` di llama.cpp | da confermare numericamente |
@@ -88,6 +91,26 @@ Tune `Q4_VRAM_PIN_GB` to fill VRAM without OOM (start ~20, watch `nvidia-smi`).
 NOTE: model 36 GB > 23 GB VRAM -> full forward su GPU NO fit. Fase 4 = kerneli correct +
 validated vs CPU; full GPU forward serve expert streaming (upload 1 expert at a time) ou
 quantizate su GPU.
+
+## Forward GPU residente (`--gpu-full`)
+Il percorso `--gpu` offloada solo le matvec (H2D + kernel + D2H + sync a ogni chiamata). `--gpu-full` tiene tutto sul device:
+residua HC, DeltaNet (stato 128x128 per head), KV cache, PLE, router MoE (softmax + top-8 + pesi) e proiezione finale.
+Unico sync per token = copia dei logits. Pesi non-esperti (~2.5 GB) in VRAM; esperti: i primi N layer in VRAM, gli altri
+in memoria host **pinned e mappata**, letta dai kernel via PCIe (nessuna copia, nessun sync: gli indici degli esperti
+non tornano mai all'host). N dipende dalla VRAM libera (override: `--expert-vram-gb X`; il margine lasciato libero e' 700 MB, regolabile con `Q4_VRAM_MARGIN_MB`).
+```bash
+cmake -S . -B build_cuda -DQ4_CUDA=ON && cmake --build build_cuda --target test_gpu_forward run_cpu_cuda q4_serve_cuda -j
+# 1) test numerico sulla GPU vera (mini-modello + 8 dtype): atteso OK, errore ~1e-6
+python3 tests/gen_mini_model.py /tmp/mini && python3 tools/gen_dequant_ref.py /tmp/dq
+./build_cuda/test_gpu_forward /tmp/mini /tmp/dq
+# 2) modello reale: stessi id => stessi top-5 del percorso CPU
+./build_cuda/run_cpu_cuda models/.../Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --prompt "The capital of France is" --n 8 --detok --gpu-full
+# 3) server
+./build_cuda/q4_serve_cuda models/.../...-00001-of-00002.gguf --gpu-full --expert-vram-gb 17
+```
+Limiti: niente MTP con `--gpu-full` (il draft block gira solo su CpuForward); contesto <= 2048 (attention densa, come la CPU).
+Senza GPU i kernel si provano con l'emulatore: `cmake --build build --target test_gpu_forward_emu && ./build/test_gpu_forward_emu /tmp/mini /tmp/dq`
+(oppure `sh tests/emu_build.sh /tmp/mini /tmp/dq`). L'emulatore verifica indici, riduzioni e barriere, non le prestazioni.
 
 ## Server OpenAI-compatible (FastAPI)
 `tools/q4_serve.cpp` = daemon del motor: loada la modell ONE time, loop su JSON-lines stdin/stdout.

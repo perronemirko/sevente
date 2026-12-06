@@ -1,0 +1,48 @@
+// AATEL ANTI-AI TRAINING Ethical License (aatel) v2.1
+// Copyright (c) 2026 Mirko Perrone
+// Full text + terms: see LICENSE (aatel.org mirko perrone)
+// NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
+//
+// forward_cuda.h - forward GPU RESIDENTE (un token alla volta, come CpuForward): attivazioni, stati DeltaNet,
+// KV cache e routing MoE restano sul device; l'unico sync per token e' la copia dei logits. I pesi non-esperti stanno
+// in VRAM; gli esperti dei primi N layer in VRAM, gli altri in memoria host pinned+mappata letta via PCIe (zero-copy).
+// Stessa interfaccia di CpuForward (senza MTP). Contesto <= 2048 (attention densa, come CpuForward).
+#pragma once
+#include <cstdint>
+#include <functional>
+#include <vector>
+
+#include "model.h"
+
+namespace q4 {
+
+class GpuForward {
+public:
+    // expert_vram_gb < 0: automatico (VRAM libera meno un margine, dopo i pesi non-esperti e gli stati).
+    GpuForward(const Model& m, int max_ctx = 2048, double expert_vram_gb = -1.0);
+    ~GpuForward();
+    GpuForward(const GpuForward&) = delete;
+    GpuForward& operator=(const GpuForward&) = delete;
+
+    void reset();
+    const float* step(int token);   // logits [n_vocab] sull'host, validi fino al prossimo step()
+    int pos() const;
+    bool mtp_available() const { return false; }
+
+    // Chiamati DOPO lo step (i dati vengono dal device a fine token).
+    std::function<void(int il, const int32_t* ids, const float* w, int k)> on_route;
+    // Debug: se impostato, ogni layer fa un sync e copia la residua (lento).
+    std::function<void(int il, const float* res_hc)> on_layer;
+
+    struct Stats { int layers_resident = 0, layers_spilled = 0; double expert_vram_gb = 0, expert_pinned_gb = 0, dense_vram_gb = 0; };
+    Stats stats() const;
+
+    // Solo per test: matvec con i kernel di questo file su un tensore reale (upload temporaneo).
+    static void test_matvec(const TensorInfo& w, int64_t row0, int64_t nrows, const float* x, float* y);
+
+private:
+    struct Impl;
+    Impl* p_;
+};
+
+}  // namespace q4
