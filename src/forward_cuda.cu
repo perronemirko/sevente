@@ -53,7 +53,7 @@ __device__ __forceinline__ float bf2f(uint16_t h) {
     __builtin_memcpy(&f, &u, 4);
     return f;
 }
-__device__ __forceinline__ uint16_t ld16(const uint8_t* p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+__device__ __forceinline__ uint16_t ld16(const uint8_t* p) { return *(const uint16_t*)p; }   // p allineato a 2 byte
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
 
@@ -111,10 +111,41 @@ __device__ void block_argmax(float& v, int& i, float* shv, int* shi) {
         if (shv[k] > v || (shv[k] == v && shi[k] < i)) { v = shv[k]; i = shi[k]; }
 }
 
-// x sta in shared con 1 float di padding ogni 32 elementi (indice fisico = i + i/32). Senza padding le lane, che
-// leggono un blocco di quantizzazione ciascuna a passo >= 32 float, cadono tutte nello stesso banco (32 vie).
-// xrow: base DEVE essere multiplo di 32; i 32 elementi successivi sono contigui.
-__device__ __forceinline__ const float* xrow(const float* xs, int base) { return xs + base + (base >> 5); }
+// x sta in shared con 4 float di padding ogni 32 elementi: indice fisico di i = i + 4*(i/32). Cosi' ogni blocco da 32
+// parte a multiplo di 16 byte (letture a 128 bit) e, per Q8_0, le 8 lane di una fase di LDS.128 cadono su banchi distinti.
+// xrow4: base DEVE essere multiplo di 32; i 32 elementi successivi sono contigui.
+struct alignas(16) F4 { float v[4]; };
+__device__ __forceinline__ int xphys(int i) { return i + ((i >> 5) << 2); }
+__device__ __forceinline__ const F4* xrow4(const float* xs, int base) { return (const F4*)(xs + base + ((base >> 5) << 2)); }
+
+// copia n float da src (globale) in xs con il padding; a 128 bit se src e' allineato a 16 byte (4 elementi
+// consecutivi stanno nello stesso blocco da 32, quindi sono contigui anche in xs), altrimenti scalare
+__device__ __forceinline__ void xload(float* xs, const float* src, int n) {
+    if ((((uintptr_t)src) & 15) == 0) {
+        const F4* s4 = (const F4*)src;
+        for (int i = threadIdx.x; i < (n >> 2); i += blockDim.x) *(F4*)(xs + xphys(4 * i)) = s4[i];
+        for (int i = (n & ~3) + threadIdx.x; i < n; i += blockDim.x) xs[xphys(i)] = src[i];
+    } else {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) xs[xphys(i)] = src[i];
+    }
+}
+
+// Legge N parole da 32 bit a partire da p (allineato a 2 byte, non necessariamente a 4) come se fosse allineato:
+// out[i] = byte p[4i..4i+3] little-endian. Allineato: N load da 32 bit. A 2 mod 4: N load alineate che partono 2 byte prima
+// di p, piu' una load da 16 bit per gli ultimi 2 byte: non legge mai oltre [p-2, p+4N).
+template <int N>
+__device__ __forceinline__ void ldw(const uint8_t* p, uint32_t* out) {
+    const uintptr_t a = (uintptr_t)p;
+    const uint32_t* b = (const uint32_t*)(a & ~(uintptr_t)3);
+    uint32_t w[N + 1];
+#pragma unroll
+    for (int i = 0; i < N; ++i) w[i] = b[i];
+    const bool m = (a & 2) != 0;
+    w[N] = 0;
+    if (m) w[N] = *(const uint16_t*)(b + N);
+#pragma unroll
+    for (int i = 0; i < N; ++i) out[i] = m ? ((w[i] >> 16) | (w[i + 1] << 16)) : w[i];
+}
 
 // ------------------------------------------------------------------ dot di una riga quantizzata con x (in shared)
 // Un gruppo di nl lane (nl = 1,2,4,..,32) per riga; ogni lane copre unita' di lavoro a passo nl. Ritorna la somma PARZIALE.
@@ -124,24 +155,30 @@ __device__ float row_dot(int type, const uint8_t* row, int K, const float* xs, i
     switch (type) {
         case 0: {
             const float* r = (const float*)row;
-            for (int k = lane; k < K; k += nl) s += r[k] * xs[k + (k >> 5)];
+            for (int k = lane; k < K; k += nl) s += r[k] * xs[xphys(k)];
             break;
         }
         case 1:
-            for (int k = lane; k < K; k += nl) s += h2f(ld16(row + 2 * k)) * xs[k + (k >> 5)];
+            for (int k = lane; k < K; k += nl) s += h2f(ld16(row + 2 * k)) * xs[xphys(k)];
             break;
         case 30:
-            for (int k = lane; k < K; k += nl) s += bf2f(ld16(row + 2 * k)) * xs[k + (k >> 5)];
+            for (int k = lane; k < K; k += nl) s += bf2f(ld16(row + 2 * k)) * xs[xphys(k)];
             break;
         case 8: {
             const int nb = K / 32;
             for (int b = lane; b < nb; b += nl) {
                 const uint8_t* p = row + (size_t)b * 34;
                 const float d = h2f(ld16(p));
-                const int8_t* q = (const int8_t*)(p + 2);
-                const float* xb = xrow(xs, b * 32);
+                uint32_t w[8];
+                ldw<8>(p + 2, w);
+                const F4* xb = xrow4(xs, b * 32);
                 float a = 0.0f;
-                for (int j = 0; j < 32; ++j) a += (float)q[j] * xb[j];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const F4 xv = xb[i];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) a += (float)(int8_t)(w[i] >> (8 * k)) * xv.v[k];
+                }
                 s += d * a;
             }
             break;
@@ -151,10 +188,19 @@ __device__ float row_dot(int type, const uint8_t* row, int K, const float* xs, i
             for (int b = lane; b < nb; b += nl) {
                 const uint8_t* p = row + (size_t)b * 18;
                 const float d = h2f(ld16(p));
-                const uint8_t* qs = p + 2;
-                const float* xb = xrow(xs, b * 32);
+                uint32_t w[4];
+                ldw<4>(p + 2, w);
+                const F4* xb = xrow4(xs, b * 32);
                 float a = 0.0f;
-                for (int j = 0; j < 16; ++j) a += (float)kIq4[qs[j] & 0xF] * xb[j] + (float)kIq4[qs[j] >> 4] * xb[j + 16];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const F4 xl = xb[i], xh = xb[i + 4];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t q = (w[i] >> (8 * k)) & 0xFFu;
+                        a += (float)kIq4[q & 0xF] * xl.v[k] + (float)kIq4[q >> 4] * xh.v[k];
+                    }
+                }
                 s += d * a;
             }
             break;
@@ -166,18 +212,25 @@ __device__ float row_dot(int type, const uint8_t* row, int K, const float* xs, i
                 const uint8_t* p = row + (size_t)b * 144;
                 const float d = h2f(ld16(p)), mn = h2f(ld16(p + 2));
                 const uint8_t* sc = p + 4;
-                const uint8_t* q = p + 16 + j * 32;
                 uint8_t s1, m1, s2, m2;
                 scale_min(2 * j, sc, &s1, &m1);
                 scale_min(2 * j + 1, sc, &s2, &m2);
-                const float* xb = xrow(xs, b * 256 + j * 64);
-                const float* xc = xrow(xs, b * 256 + j * 64 + 32);
+                uint32_t w[8];
+                ldw<8>(p + 16 + j * 32, w);
+                const F4* xb = xrow4(xs, b * 256 + j * 64);
+                const F4* xc = xrow4(xs, b * 256 + j * 64 + 32);
                 float a1 = 0, sx1 = 0, a2 = 0, sx2 = 0;
-                for (int l = 0; l < 32; ++l) {
-                    a1 += (float)(q[l] & 0xF) * xb[l];
-                    sx1 += xb[l];
-                    a2 += (float)(q[l] >> 4) * xc[l];
-                    sx2 += xc[l];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const F4 x1 = xb[i], x2 = xc[i];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t q = (w[i] >> (8 * k)) & 0xFFu;
+                        a1 += (float)(q & 0xF) * x1.v[k];
+                        sx1 += x1.v[k];
+                        a2 += (float)(q >> 4) * x2.v[k];
+                        sx2 += x2.v[k];
+                    }
                 }
                 s += d * s1 * a1 - mn * m1 * sx1 + d * s2 * a2 - mn * m2 * sx2;
             }
@@ -190,20 +243,27 @@ __device__ float row_dot(int type, const uint8_t* row, int K, const float* xs, i
                 const uint8_t* p = row + (size_t)b * 176;
                 const float d = h2f(ld16(p)), mn = h2f(ld16(p + 2));
                 const uint8_t* sc = p + 4;
-                const uint8_t* qh = p + 16;
-                const uint8_t* ql = p + 48 + j * 32;
                 const unsigned u1 = 1u << (2 * j), u2 = 2u << (2 * j);
                 uint8_t s1, m1, s2, m2;
                 scale_min(2 * j, sc, &s1, &m1);
                 scale_min(2 * j + 1, sc, &s2, &m2);
-                const float* xb = xrow(xs, b * 256 + j * 64);
-                const float* xc = xrow(xs, b * 256 + j * 64 + 32);
+                uint32_t wl[8], wh[8];
+                ldw<8>(p + 48 + j * 32, wl);
+                ldw<8>(p + 16, wh);
+                const F4* xb = xrow4(xs, b * 256 + j * 64);
+                const F4* xc = xrow4(xs, b * 256 + j * 64 + 32);
                 float a1 = 0, sx1 = 0, a2 = 0, sx2 = 0;
-                for (int l = 0; l < 32; ++l) {
-                    a1 += (float)((ql[l] & 0xF) + ((qh[l] & u1) ? 16 : 0)) * xb[l];
-                    sx1 += xb[l];
-                    a2 += (float)((ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0)) * xc[l];
-                    sx2 += xc[l];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const F4 x1 = xb[i], x2 = xc[i];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t lq = (wl[i] >> (8 * k)) & 0xFFu, hq = (wh[i] >> (8 * k)) & 0xFFu;
+                        a1 += (float)((lq & 0xF) + ((hq & u1) ? 16 : 0)) * x1.v[k];
+                        sx1 += x1.v[k];
+                        a2 += (float)((lq >> 4) + ((hq & u2) ? 16 : 0)) * x2.v[k];
+                        sx2 += x2.v[k];
+                    }
                 }
                 s += d * s1 * a1 - mn * m1 * sx1 + d * s2 * a2 - mn * m2 * sx2;
             }
@@ -214,23 +274,35 @@ __device__ float row_dot(int type, const uint8_t* row, int K, const float* xs, i
             for (int u = lane; u < nu; u += nl) {
                 const int b = u >> 1, nn = u & 1;
                 const uint8_t* p = row + (size_t)b * 210;
-                const uint8_t* ql = p + nn * 64;
-                const uint8_t* qh = p + 128 + nn * 32;
-                const int8_t* sc = (const int8_t*)(p + 192) + nn * 8;
                 const float d = h2f(ld16(p + 208));
-                const float* x0 = xrow(xs, b * 256 + nn * 128);
-                const float* x1 = xrow(xs, b * 256 + nn * 128 + 32);
-                const float* x2 = xrow(xs, b * 256 + nn * 128 + 64);
-                const float* x3 = xrow(xs, b * 256 + nn * 128 + 96);
+                uint32_t wa[8], wb[8], wh[8], ws[2];
+                ldw<8>(p + nn * 64, wa);
+                ldw<8>(p + nn * 64 + 32, wb);
+                ldw<8>(p + 128 + nn * 32, wh);
+                ldw<2>(p + 192 + nn * 8, ws);
+                int scv[8];
+#pragma unroll
+                for (int t = 0; t < 8; ++t) scv[t] = (int)(int8_t)(ws[t >> 2] >> (8 * (t & 3)));
+                const F4* x0 = xrow4(xs, b * 256 + nn * 128);
+                const F4* x1 = xrow4(xs, b * 256 + nn * 128 + 32);
+                const F4* x2 = xrow4(xs, b * 256 + nn * 128 + 64);
+                const F4* x3 = xrow4(xs, b * 256 + nn * 128 + 96);
                 float a = 0.0f;
-                for (int l = 0; l < 32; ++l) {
-                    const int is = l >> 4;
-                    const int q1 = (int)((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
-                    const int q2 = (int)((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
-                    const int q3 = (int)((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
-                    const int q4 = (int)((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
-                    a += (float)(sc[is] * q1) * x0[l] + (float)(sc[is + 2] * q2) * x1[l] +
-                         (float)(sc[is + 4] * q3) * x2[l] + (float)(sc[is + 6] * q4) * x3[l];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const F4 v0 = x0[i], v1 = x1[i], v2 = x2[i], v3 = x3[i];
+                    const int is = i >> 2;   // (4i+k)>>4 con k<4
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t lo = (wa[i] >> (8 * k)) & 0xFFu, lo2 = (wb[i] >> (8 * k)) & 0xFFu;
+                        const uint32_t h = (wh[i] >> (8 * k)) & 0xFFu;
+                        const int q1 = (int)((lo & 0xF) | (((h >> 0) & 3) << 4)) - 32;
+                        const int q2 = (int)((lo2 & 0xF) | (((h >> 2) & 3) << 4)) - 32;
+                        const int q3 = (int)((lo >> 4) | (((h >> 4) & 3) << 4)) - 32;
+                        const int q4 = (int)((lo2 >> 4) | (((h >> 6) & 3) << 4)) - 32;
+                        a += (float)(scv[is] * q1) * v0.v[k] + (float)(scv[is + 2] * q2) * v1.v[k] +
+                             (float)(scv[is + 4] * q3) * v2.v[k] + (float)(scv[is + 6] * q4) * v3.v[k];
+                    }
                 }
                 s += d * a;
             }
@@ -246,7 +318,7 @@ __device__ float row_dot(int type, const uint8_t* row, int K, const float* xs, i
 // lane per riga => tutte le lane lavorano. smem dinamica: K float (x).
 __global__ void k_matvec(int type, const uint8_t* w, int64_t row_bytes, int K, int rows, const float* x, float* y, int nl) {
     Q4_DYN_SMEM(float, xs);
-    for (int i = threadIdx.x; i < K; i += blockDim.x) xs[i + (i >> 5)] = x[i];
+    xload(xs, x, K);
     __syncthreads();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, rpw = 32 / nl, rpb = (blockDim.x >> 5) * rpw;
     const int r0 = blockIdx.x * rpb + warp * rpw;
@@ -262,7 +334,7 @@ __global__ void k_matvec(int type, const uint8_t* w, int64_t row_bytes, int K, i
 __global__ void k_moe_gate_up(int tg, int tu, const uint8_t* const* gtab, const uint8_t* const* utab, const int* ids,
                               int K, int FF, int64_t rbg, int64_t rbu, const float* x, float* h, int nl) {
     Q4_DYN_SMEM(float, xs);
-    for (int i = threadIdx.x; i < K; i += blockDim.x) xs[i + (i >> 5)] = x[i];
+    xload(xs, x, K);
     __syncthreads();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, rpw = 32 / nl, rpb = (blockDim.x >> 5) * rpw;
     const int r0 = blockIdx.x * rpb + warp * rpw;
@@ -284,7 +356,7 @@ __global__ void k_moe_down(int td, const uint8_t* const* dtab, const int* ids, i
                            float* o, int nl) {
     Q4_DYN_SMEM(float, xs);
     const int slot = blockIdx.y;
-    for (int i = threadIdx.x; i < FF; i += blockDim.x) xs[i + (i >> 5)] = h[(size_t)slot * FF + i];
+    xload(xs, h + (size_t)slot * FF, FF);
     __syncthreads();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, rpw = 32 / nl, rpb = (blockDim.x >> 5) * rpw;
     const int r0 = blockIdx.x * rpb + warp * rpw;
@@ -593,8 +665,8 @@ struct Dev {
 };
 
 inline unsigned cdiv(int64_t a, int64_t b) { return (unsigned)((a + b - 1) / b); }
-// byte di shared per x con padding (1 float ogni 32, piu' margine)
-inline size_t xs_bytes(int K) { return (size_t)(K + (K >> 5) + 4) * sizeof(float); }
+// byte di shared per x con padding (4 float ogni 32, piu' margine)
+inline size_t xs_bytes(int K) { return (size_t)(K + ((K >> 5) << 2) + 16) * sizeof(float); }
 // unita' di lavoro per riga (stessa suddivisione di row_dot) e lane per riga: potenza di 2 <= unita', max 32
 inline int work_units(int type, int K) {
     switch (type) {
@@ -616,11 +688,26 @@ inline int pick_nl(int type, int K) {
     while (nl > 1 && nl > u) nl >>= 1;
     return nl;
 }
+// Q4_MV_MINBLK: numero minimo di blocchi per una matvec (default 0 = sempre il blocco massimo: i blocchi piccoli
+// sono risultati PIU' LENTI, 115 -> 97 tok/s con 256).
+// Riduce il blocco (maxblk, maxblk/2, ... fino a 64 thread) finche' la griglia ha almeno MINBLK blocchi.
+inline int mv_minblk() {
+    static const int t = [] { const char* e = getenv("Q4_MV_MINBLK"); return e ? atoi(e) : 0; }();
+    return t;
+}
+inline int mv_block(int64_t rows, int nl, int maxblk) {
+    const int mb = mv_minblk();
+    int blk = maxblk;
+    if (mb > 0)
+        while (blk > 64 && (int64_t)cdiv(rows, (blk / 32) * (32 / nl)) < mb) blk >>= 1;
+    return blk;
+}
 }  // namespace gdet
 using gdet::Dev;
 using gdet::cdiv;
 using gdet::pick_nl;
 using gdet::xs_bytes;
+using gdet::mv_block;
 
 struct GpuForward::Impl {
     const Model& m;
@@ -705,8 +792,8 @@ struct GpuForward::Impl {
 
     // ---------------------------------------------------------------- lancio
     void mv(const Dev& w, const float* x, float* y, int64_t rows, int64_t row0 = 0) {
-        const int nl = pick_nl(w.type, w.K), rpb = (kMvBlock / 32) * (32 / nl);
-        Q4_LAUNCH(gk::k_matvec, cdiv(rows, rpb), kMvBlock, xs_bytes(w.K), w.type, w.p + row0 * w.rb, w.rb, w.K,
+        const int nl = pick_nl(w.type, w.K), blk = mv_block(rows, nl, kMvBlock), rpb = (blk / 32) * (32 / nl);
+        Q4_LAUNCH(gk::k_matvec, cdiv(rows, rpb), blk, xs_bytes(w.K), w.type, w.p + row0 * w.rb, w.rb, w.K,
                   (int)rows, x, y, nl);
     }
 

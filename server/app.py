@@ -20,7 +20,7 @@ _CTX = int(os.environ.get("Q4_CTX", "2048"))
 _MODEL_ID = os.environ.get("Q4_MODEL_ID", "q4")
 _LOG = os.environ.get("Q4_LOG", "")   # optional: daemon stderr -> this file
 _LOGF = None                          # open handle for the log file
-
+_MTP =  os.environ.get("Q4_MTP", True)
 _proc = None
 _lock = threading.Lock()
 
@@ -32,7 +32,9 @@ def _start():
             return
         args = [_BIN, _MODEL, "--ctx", str(_CTX)]
         if _GPU:
-            args.append("--gpu")
+            args.append("--gpu-full")
+        if _MTP:
+            args.append("--mtp")
         # Route daemon stderr to a log file (Q4_LOG) or inherit it into the uvicorn log.
         if _LOG:
             try:
