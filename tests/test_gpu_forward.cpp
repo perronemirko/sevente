@@ -9,6 +9,7 @@
 // Si compila con nvcc/clang (GPU vera) oppure con l'emulatore CPU (-DQ4_CUDA_EMU, vedi tests/emu_build.sh).
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <random>
@@ -86,8 +87,17 @@ int main(int argc, char** argv) {
 
         GGUFFile g(dir + "/mini.gguf");
         Model m = Model::load(g);
-        for (double vr : {-1.0, 0.0}) {   // 2 passate: esperti in VRAM, poi tutti nell'host mappato (percorso zero-copy)
+        std::vector<float> base_lg[2];   // logits del percorso base (fuse=0 graph=0), per vr, per confronto esatto
+        const int modes[4][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};   // {Q4_FUSE, Q4_GRAPH}
+        for (int mi = 0; mi < 4; ++mi)
+        for (int vi = 0; vi < 2; ++vi) {   // 2 passate: esperti in VRAM, poi tutti nell'host mappato (percorso zero-copy)
+            const double vr = vi == 0 ? -1.0 : 0.0;
+            setenv("Q4_FUSE", modes[mi][0] ? "1" : "0", 1);
+            setenv("Q4_GRAPH", modes[mi][1] ? "1" : "0", 1);
+            printf("=== Q4_FUSE=%d Q4_GRAPH=%d ===\n", modes[mi][0], modes[mi][1]);
             GpuForward fw(m, 64, vr);
+            std::vector<float> all_lg;
+            double worst_vs_base = 0;
             const GpuForward::Stats st = fw.stats();
             printf("[expert_vram_gb=%.1f] esperti: %d layer in VRAM (%.4f GB), %d layer host (%.4f GB); pesi densi %.4f GB\n", vr, st.layers_resident,
                    st.expert_vram_gb, st.layers_spilled, st.expert_pinned_gb, st.dense_vram_gb);
@@ -107,11 +117,20 @@ int main(int argc, char** argv) {
                 }
                 printf("token %2d (id %2d): max|diff|=%.3g  max|logit|=%.3f\n", t, tok[t], mx, sc);
                 worst = std::max(worst, mx / std::max(sc, 1e-9));
+                all_lg.insert(all_lg.end(), lg, lg + V);
+            }
+            if (mi == 0) base_lg[vi] = all_lg;
+            else {
+                for (size_t i = 0; i < all_lg.size(); ++i) worst_vs_base = std::max(worst_vs_base, (double)std::fabs(all_lg[i] - base_lg[vi][i]));
+                printf("vs percorso base: max|diff| = %.3g %s\n", worst_vs_base, worst_vs_base == 0 ? "(bit-identico)" : "");
+                bad += !(worst_vs_base < 1e-5);
             }
             printf("errore relativo peggiore: %.3g   scelte esperti diverse: %d/%d\n", worst, bad_route, T * NL);
                 bad += !(worst < 1e-3 && bad_route == 0);
             if (vr == 0.0) bad += !(st.layers_spilled == NL);
         }
+        unsetenv("Q4_FUSE");
+        unsetenv("Q4_GRAPH");
     } catch (const std::exception& e) {
         fprintf(stderr, "ERRORE: %s\n", e.what());
         return 1;

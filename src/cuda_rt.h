@@ -40,8 +40,11 @@ inline void dfree_info(size_t* f, size_t* t) { *f = *t = (size_t)64 << 30; }
 #define Q4_DYN_SMEM(T, name) \
     extern __shared__ __align__(16) unsigned char q4_smem_raw[]; \
     T* name = (T*)q4_smem_raw
-#define Q4_LAUNCH(kernel, grid, block, smem, ...) kernel<<<grid, block, smem>>>(__VA_ARGS__)
+// stream corrente dei lanci: nullptr = stream di default (comportamento originale); durante la cattura di un CUDA graph
+// punta allo stream catturato (lo stream di default legacy non e' catturabile)
+#define Q4_LAUNCH(kernel, grid, block, smem, ...) kernel<<<grid, block, smem, q4::cur_stream()>>>(__VA_ARGS__)
 namespace q4 {
+inline cudaStream_t& cur_stream() { static cudaStream_t s = nullptr; return s; }
 constexpr int kMvBlock = 256;
 constexpr int kSmBlock = 128;
 inline void ck(cudaError_t e, const char* what) {

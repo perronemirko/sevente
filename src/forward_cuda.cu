@@ -330,6 +330,37 @@ __global__ void k_matvec(int type, const uint8_t* w, int64_t row_bytes, int K, i
     if (sub == 0 && r < rows) y[r] = s;
 }
 
+// Matvec FUSA (Q4_FUSE=1): fino a 4 matvec indipendenti con lo stesso x e lo stesso K in un solo lancio. Ogni segmento ha
+// tipo, puntatore, righe e nl propri; i blocchi della griglia sono assegnati ai segmenti in sequenza (b0 = primo blocco).
+// Per ogni riga la somma e' identica a k_matvec (stesso row_dot, stesso nl): risultati bit-identici.
+struct MvSeg {
+    const uint8_t* w;
+    float* y;
+    int64_t rb;
+    int type, rows, nl, b0;
+};
+struct MvMulti {
+    MvSeg s[4];
+    int n;
+};
+__global__ void k_matvec_multi(MvMulti m, int K, const float* x) {
+    Q4_DYN_SMEM(float, xs);
+    xload(xs, x, K);
+    __syncthreads();
+    int si = 0;
+    while (si + 1 < m.n && (int)blockIdx.x >= m.s[si + 1].b0) ++si;
+    const MvSeg& g = m.s[si];
+    const int nl = g.nl;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, rpw = 32 / nl, rpb = (blockDim.x >> 5) * rpw;
+    const int r0 = ((int)blockIdx.x - g.b0) * rpb + warp * rpw;
+    if (r0 >= g.rows) return;
+    const int r = r0 + lane / nl, sub = lane & (nl - 1);
+    float s = 0.0f;
+    if (r < g.rows) s = row_dot(g.type, g.w + (int64_t)r * g.rb, K, xs, sub, nl);
+    for (int off = nl >> 1; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+    if (sub == 0 && r < g.rows) g.y[r] = s;
+}
+
 // esperti: tabelle di puntatori per esperto (device o host mappato). grid = (ceil(FF/rpb), K_sel)
 __global__ void k_moe_gate_up(int tg, int tu, const uint8_t* const* gtab, const uint8_t* const* utab, const int* ids,
                               int K, int FF, int64_t rbg, int64_t rbu, const float* x, float* h, int nl) {
@@ -536,8 +567,9 @@ __global__ void k_dn_norm(const float* o, const float* z, const float* w, float*
 // smem: (Dh + 32) float
 __global__ void k_attn_prep(const float* qf, const float* kraw, const float* vraw, const float* qnw, const float* knw,
                             float* q_out, float* gate_out, float* kcache, float* vcache, int nh, int Dh, int kvd, int rd,
-                            int pos, float base, float eps) {
+                            int pos_arg, const int* dpos, float base, float eps) {
     Q4_DYN_SMEM(float, sm);
+    const int pos = dpos ? *dpos : pos_arg;   // dpos != nullptr: modalita' graph (pos aggiornato in memoria device)
     float* vec = sm;
     float* red = sm + Dh;
     const int b = blockIdx.x;
@@ -578,12 +610,14 @@ __global__ void k_attn_prep(const float* qf, const float* kraw, const float* vra
         }
     }
 }
-// decode di un token contro la cache [0..pos]. grid = nh. smem: (pos+1) + Dh + 32 float
+// decode di un token contro la cache [0..pos]. grid = nh. smem: scap + Dh + 32 float, con scap >= pos+1
+// (senza graph scap = pos+1; con graph scap = limite del bucket di lunghezza, fisso per tutto il graph)
 __global__ void k_attn_decode(const float* q, const float* kcache, const float* vcache, const float* gate, float* out,
-                              int nh, int nkv, int Dh, int kvd, int pos, float scale) {
+                              int nh, int nkv, int Dh, int kvd, int pos_arg, const int* dpos, int scap, float scale) {
     Q4_DYN_SMEM(float, sm);
+    const int pos = dpos ? *dpos : pos_arg;
     float* sc = sm;
-    float* qs = sm + (pos + 1);
+    float* qs = sm + scap;
     float* red = qs + Dh;
     const int h = blockIdx.x, kh = h / (nh / nkv);
     for (int d = threadIdx.x; d < Dh; d += blockDim.x) qs[d] = q[(size_t)h * Dh + d];
@@ -632,9 +666,11 @@ __global__ void k_ple_gate(const float* key, const float* value, const float* re
     for (int d = threadIdx.x; d < E; d += blockDim.x) gated[(size_t)s * E + d] = value[d] * gate;
 }
 // conv depthwise causale (kernel kern, dilatazione dil) con anello di L = (kern-1)*dil colonne; t = posizione
-__global__ void k_ple_conv(const float* norm, const float* cw, float* ring, float* out, int HC, int kern, int dil, int L, int t) {
+__global__ void k_ple_conv(const float* norm, const float* cw, float* ring, float* out, int HC, int kern, int dil, int L, int t_arg,
+                           const int* dpos) {
     const int ch = blockIdx.x * blockDim.x + threadIdx.x;
     if (ch >= HC) return;
+    const int t = dpos ? *dpos : t_arg;
     float a = 0.0f;
     for (int k = 0; k < kern; ++k) {
         float x;
@@ -752,6 +788,17 @@ struct GpuForward::Impl {
     int ple_L = 0;
     long long prev1 = -1, prev2 = -1;
 
+    // opzioni (variabili d'ambiente, lette nel costruttore): Q4_FUSE=1 matvec fuse; Q4_GRAPH=1 CUDA graph per bucket di pos.
+    // Con Q4_GRAPH nell'emulatore non c'e' cattura: si esegue lo stesso codice (pos da memoria, shared a bucket) in modo diretto.
+    bool fuse = false, graph_on = false;
+    int* d_pos = nullptr;     // posizione corrente sul device (usata solo con graph_on)
+    int scap = 0;             // capacita' (in float) della parte "score" della shared di k_attn_decode
+    static constexpr int kBucket = 256;
+#ifndef Q4_CUDA_EMU
+    cudaStream_t gstream = nullptr;
+    std::vector<cudaGraphExec_t> gexec;   // un graph per bucket di lunghezza (pos / kBucket)
+#endif
+
     // scratch device
     float *d_emb, *d_res, *d_xn, *d_li, *d_lo, *d_inj, *d_gate, *d_cur, *d_blk, *d_qkvz, *d_ba, *d_beta, *d_g, *d_conv,
         *d_o, *d_fin, *d_qf, *d_q, *d_gattn, *d_kraw, *d_vraw, *d_att, *d_rl, *d_hgu, *d_oexp, *d_gs, *d_us, *d_osh,
@@ -797,6 +844,28 @@ struct GpuForward::Impl {
                   (int)rows, x, y, nl);
     }
 
+    // Un gruppo di matvec indipendenti sullo stesso x. Fuse (<=4 segmenti, stesso K) o, altrimenti, lanci separati.
+    struct Seg { const Dev* w; float* y; int64_t rows; };
+    void mv_group(const Seg* sg, int n, const float* x) {
+        bool ok = fuse && n >= 2 && n <= 4;
+        for (int i = 1; i < n && ok; ++i) ok = sg[i].w->K == sg[0].w->K;
+        if (!ok) {
+            for (int i = 0; i < n; ++i) mv(*sg[i].w, x, sg[i].y, sg[i].rows);
+            return;
+        }
+        gk::MvMulti mm;
+        memset(&mm, 0, sizeof(mm));
+        mm.n = n;
+        int blocks = 0;
+        for (int i = 0; i < n; ++i) {
+            const int nl = pick_nl(sg[i].w->type, sg[i].w->K), rpb = (kMvBlock / 32) * (32 / nl);
+            mm.s[i] = gk::MvSeg{sg[i].w->p, sg[i].y, sg[i].w->rb, sg[i].w->type, (int)sg[i].rows, nl, blocks};
+            blocks += (int)cdiv(sg[i].rows, rpb);
+        }
+        const int K = sg[0].w->K;
+        Q4_LAUNCH(gk::k_matvec_multi, blocks, kMvBlock, xs_bytes(K), mm, K, x);
+    }
+
     void hc_mix(const float* wn, const Dev* wdi, const Dev* wdown, const Dev& wup, float* cur, float* inj) {
         Q4_LAUNCH(gk::k_rmsnorm_g, h.hc, kSmBlock, gk::kRed, d_res, wn, d_xn, E, E, h.rms_eps);
         const int n_inj = wdi ? h.hc : 0;
@@ -812,8 +881,10 @@ struct GpuForward::Impl {
     void deltanet(int il) {
         const LayerDev& L = ld[il];
         const int S = h.ssm_state, nk = h.ssm_n_group, nv = h.ssm_dt_rank;
-        mv(L.qkv_gate, d_cur, d_qkvz, conv_dim + val_dim);
-        mv(L.beta_alpha, d_cur, d_ba, 2 * nv);
+        {
+            const Seg sg[2] = {{&L.qkv_gate, d_qkvz, conv_dim + val_dim}, {&L.beta_alpha, d_ba, 2 * nv}};
+            mv_group(sg, 2, d_cur);
+        }
         Q4_LAUNCH(gk::k_dn_gates, 1, kSmBlock, 0, d_ba, L.dt_bias, L.ssm_a, d_beta, d_g, nv);
         Q4_LAUNCH(gk::k_dn_conv, cdiv(conv_dim, kSmBlock), kSmBlock, 0, d_qkvz, L.conv1d, st_conv[il], d_conv, conv_dim, kc);
         Q4_LAUNCH(gk::k_l2norm_g, 2 * nk, kSmBlock, gk::kRed, d_conv, d_conv, S, h.rms_eps);   // q e k sono contigui
@@ -826,13 +897,15 @@ struct GpuForward::Impl {
     void full_attn(int il) {
         const LayerDev& L = ld[il];
         const int Dh = h.head_dim, nh = h.n_head, nkv = h.n_head_kv;
-        mv(L.attn_q, d_cur, d_qf, 2 * qh);
-        mv(L.attn_k, d_cur, d_kraw, kvd);
-        mv(L.attn_v, d_cur, d_vraw, kvd);
+        {
+            const Seg sg[3] = {{&L.attn_q, d_qf, 2 * qh}, {&L.attn_k, d_kraw, kvd}, {&L.attn_v, d_vraw, kvd}};
+            mv_group(sg, 3, d_cur);
+        }
+        const int* dp = graph_on ? d_pos : nullptr;
         Q4_LAUNCH(gk::k_attn_prep, nh + nkv, kSmBlock, (size_t)(Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
-                  d_q, d_gattn, kcache[il], vcache[il], nh, Dh, kvd, h.rope_dim, pos, h.rope_base, h.rms_eps);
-        Q4_LAUNCH(gk::k_attn_decode, nh, kSmBlock, (size_t)(pos + 1 + Dh + 32) * sizeof(float), d_q, kcache[il], vcache[il],
-                  d_gattn, d_att, nh, nkv, Dh, kvd, pos, 1.0f / sqrtf((float)Dh));
+                  d_q, d_gattn, kcache[il], vcache[il], nh, Dh, kvd, h.rope_dim, pos, dp, h.rope_base, h.rms_eps);
+        Q4_LAUNCH(gk::k_attn_decode, nh, kSmBlock, (size_t)(scap + Dh + 32) * sizeof(float), d_q, kcache[il], vcache[il],
+                  d_gattn, d_att, nh, nkv, Dh, kvd, pos, dp, scap, 1.0f / sqrtf((float)Dh));
         mv(L.attn_o, d_att, d_blk, E);
     }
 
@@ -841,7 +914,12 @@ struct GpuForward::Impl {
         const int NE = h.n_expert, K = h.n_expert_used, FF = h.n_ff_exp, FS = h.n_ff_shexp;
         int* ids = d_ids + (size_t)il * K;
         float* wts = d_wts + (size_t)il * K;
-        mv(L.gate_inp, d_cur, d_rl, NE);
+        {
+            // gate_inp e i tre pesi shared-expert leggono lo stesso x e sono indipendenti dal router: un solo lancio
+            const Seg sg[4] = {{&L.gate_inp, d_rl, NE}, {&L.gate_shexp, d_gs, FS}, {&L.up_shexp, d_us, FS},
+                               {&L.gate_inp_shexp, d_sg, 1}};
+            mv_group(sg, 4, d_cur);
+        }
         Q4_LAUNCH(gk::k_router_topk, 1, kSmBlock, (size_t)(NE + 96) * sizeof(float), d_rl, NE, K, ids, wts);
         const int nlg = std::min(pick_nl(L.tg, E), pick_nl(L.tu, E)), nld = pick_nl(L.td, FF);
         const int rpbg = (kMvBlock / 32) * (32 / nlg), rpbd = (kMvBlock / 32) * (32 / nld);
@@ -849,24 +927,83 @@ struct GpuForward::Impl {
                   ids, E, FF, L.rbg, L.rbu, d_cur, d_hgu, nlg);
         Q4_LAUNCH(gk::k_moe_down, dim3(cdiv(E, rpbd), K), kMvBlock, xs_bytes(FF), L.td, L.dtab, ids, FF, E,
                   L.rbd, d_hgu, d_oexp, nld);
-        mv(L.gate_shexp, d_cur, d_gs, FS);
-        mv(L.up_shexp, d_cur, d_us, FS);
         Q4_LAUNCH(gk::k_silu_mul, cdiv(FS, kSmBlock), kSmBlock, 0, d_gs, d_us, FS);
         mv(L.down_shexp, d_gs, d_osh, E);
-        mv(L.gate_inp_shexp, d_cur, d_sg, 1);
         Q4_LAUNCH(gk::k_moe_combine, cdiv(E, kSmBlock), kSmBlock, 0, d_oexp, wts, d_osh, d_sg, d_blk, E, K);
     }
 
     void ple_block(int il) {
         const LayerDev& L = ld[il];
-        mv(L.ple_key, d_ple_emb, d_key, HC);
-        mv(L.ple_value, d_ple_emb, d_value, E);
+        {
+            const Seg sg[2] = {{&L.ple_key, d_key, HC}, {&L.ple_value, d_value, E}};
+            mv_group(sg, 2, d_ple_emb);
+        }
         Q4_LAUNCH(gk::k_ple_gate, h.hc, kSmBlock, gk::kRed, d_key, d_value, d_res, L.ple_nk, L.ple_nq, d_gated, E, h.rms_eps);
         Q4_LAUNCH(gk::k_rmsnorm_g, h.hc, kSmBlock, gk::kRed, d_gated, L.ple_nc, d_norm, E, E, h.rms_eps);
         Q4_LAUNCH(gk::k_ple_conv, cdiv(HC, kSmBlock), kSmBlock, 0, d_norm, ple_cw, ple_ring, d_convp, HC, h.ple_conv_kernel,
-                  h.ple_ngram, ple_L, pos);
+                  h.ple_ngram, ple_L, pos, graph_on ? d_pos : nullptr);
         Q4_LAUNCH(gk::k_add2, cdiv(HC, kSmBlock), kSmBlock, 0, d_res, d_gated, d_convp, HC);
     }
+
+    // Tutti i lanci di un token (dal broadcast dell'embedding ai logits). Solo kernel: nessuna copia/sync, quindi
+    // catturabile in un graph. Embedding, ple_gather e upload di d_pos stanno in step(), prima di questo.
+    // on_layer != nullptr (debug) fa sync + copia per layer: mai insieme alla cattura.
+    void body(const std::function<void(int, const float*)>* on_layer) {
+        std::vector<float> dbg;
+        Q4_LAUNCH(gk::k_bcast, cdiv(HC, kSmBlock), kSmBlock, 0, d_emb, d_res, E, h.hc);
+        for (int il = 0; il < h.n_layer; ++il) {
+            LayerDev& D = ld[il];
+            if (il == h.ple_layer) ple_block(il);
+
+            hc_mix(D.hc_attn_norm, &D.hc_attn_di, nullptr, D.hc_attn_up, d_cur, d_inj);
+            if (h.recr(il)) deltanet(il);
+            else full_attn(il);
+            hc_combine();
+
+            hc_mix(D.hc_ffn_norm, &D.hc_ffn_di, nullptr, D.hc_ffn_up, d_cur, d_inj);
+            moe(il);
+            hc_combine();
+
+            if (on_layer && *on_layer) {
+                dbg.resize((size_t)HC);
+                dsync();
+                d2h(dbg.data(), d_res, (size_t)HC * sizeof(float));
+                (*on_layer)(il, dbg.data());
+            }
+        }
+        hc_mix(out_hc_norm, nullptr, &out_down, out_up, d_cur, nullptr);
+        mv(out_w, d_cur, d_logits, h.n_vocab);
+    }
+
+#ifndef Q4_CUDA_EMU
+    // Esegue il token con un CUDA graph del bucket di pos (catturato alla prima volta che il bucket serve).
+    void run_graph() {
+        if (!gstream) ck(cudaStreamCreate(&gstream), "cudaStreamCreate");   // bloccante: ordinato con gli h2d/d2h di default
+        const size_t bi = (size_t)(pos / kBucket);
+        if (gexec.size() <= bi) gexec.resize(bi + 1, nullptr);
+        if (!gexec[bi]) {
+            q4::cur_stream() = gstream;
+            ck(cudaStreamBeginCapture(gstream, cudaStreamCaptureModeThreadLocal), "BeginCapture");
+            try {
+                body(nullptr);
+            } catch (...) {
+                cudaGraph_t gg = nullptr;
+                cudaStreamEndCapture(gstream, &gg);
+                if (gg) cudaGraphDestroy(gg);
+                q4::cur_stream() = nullptr;
+                throw;
+            }
+            cudaGraph_t g = nullptr;
+            const cudaError_t e = cudaStreamEndCapture(gstream, &g);
+            q4::cur_stream() = nullptr;
+            ck(e, "EndCapture");
+            const cudaError_t e2 = cudaGraphInstantiateWithFlags(&gexec[bi], g, 0);
+            cudaGraphDestroy(g);
+            ck(e2, "GraphInstantiate");
+        }
+        ck(cudaGraphLaunch(gexec[bi], gstream), "GraphLaunch");
+    }
+#endif
 
     void reset_states_() {
         for (float* p : st_conv) if (p) dzero(p, (size_t)(kc - 1) * conv_dim * sizeof(float));
@@ -876,6 +1013,10 @@ struct GpuForward::Impl {
         prev1 = prev2 = -1;
     }
     ~Impl() {
+#ifndef Q4_CUDA_EMU
+        for (cudaGraphExec_t e : gexec) if (e) cudaGraphExecDestroy(e);
+        if (gstream) cudaStreamDestroy(gstream);
+#endif
         for (void* p : dev_allocs) dfree(p);
         for (void* p : host_allocs) hostfree(p);
     }
@@ -922,6 +1063,13 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb) : p_(
         if (h.ssm_dt_rank % h.ssm_n_group != 0) throw std::runtime_error("v heads non multiplo delle k heads");
         if (h.ple_layer >= 0 && h.ple_ngram > 3) throw std::runtime_error("PLE con ngram > 3 non supportato");
         const int E = I.E, HC = I.HC, NV = h.ssm_dt_rank, S = h.ssm_state, K = h.n_expert_used, NL = h.n_layer;
+        {
+            const char* ef = getenv("Q4_FUSE");
+            const char* eg = getenv("Q4_GRAPH");
+            I.fuse = ef && atoi(ef) != 0;
+            I.graph_on = eg && atoi(eg) != 0;
+            if (I.fuse || I.graph_on) fprintf(stderr, "[gpu] Q4_FUSE=%d Q4_GRAPH=%d\n", (int)I.fuse, (int)I.graph_on);
+        }
 #ifndef Q4_CUDA_EMU
         cudaSetDeviceFlags(cudaDeviceMapHost);   // ignorato se il contesto esiste gia'
 #endif
@@ -1003,6 +1151,7 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb) : p_(
         I.d_hgu = I.dalloc_f((size_t)K * FF);                           I.d_oexp = I.dalloc_f((size_t)K * E);
         I.d_gs = I.dalloc_f(FS);       I.d_us = I.dalloc_f(FS);       I.d_osh = I.dalloc_f(E);
         I.d_sg = I.dalloc_f(1);
+        I.d_pos = (int*)I.dalloc_f(1);
         I.d_ple_emb = I.dalloc_f(std::max<size_t>(1, I.h_ple_emb.size()));
         I.d_key = I.dalloc_f(HC);      I.d_value = I.dalloc_f(E);     I.d_gated = I.dalloc_f(HC);
         I.d_norm = I.dalloc_f(HC);     I.d_convp = I.dalloc_f(HC);    I.d_logits = I.dalloc_f(h.n_vocab);
@@ -1093,32 +1242,18 @@ const float* GpuForward::step(int token) {
 
     dequant_tensor_row(*I.m.tok_embd, token, I.h_emb.data());
     h2d(I.d_emb, I.h_emb.data(), (size_t)I.E * sizeof(float));
-    Q4_LAUNCH(gk::k_bcast, cdiv(I.HC, kSmBlock), kSmBlock, 0, I.d_emb, I.d_res, I.E, h.hc);
     if (h.ple_layer >= 0) I.ple_gather(token);
 
-    std::vector<float> dbg;
-    for (int il = 0; il < h.n_layer; ++il) {
-        Impl::LayerDev& D = I.ld[il];
-        if (il == h.ple_layer) I.ple_block(il);
+    // capacita' della shared dei punteggi di k_attn_decode: con graph fissa per bucket di 256 posizioni (il graph e'
+    // catturato una volta per bucket), altrimenti esattamente pos+1 come prima
+    I.scap = I.graph_on ? std::min(I.max_ctx, (I.pos / Impl::kBucket + 1) * Impl::kBucket) : I.pos + 1;
+    if (I.graph_on) h2d(I.d_pos, &I.pos, sizeof(int));
 
-        I.hc_mix(D.hc_attn_norm, &D.hc_attn_di, nullptr, D.hc_attn_up, I.d_cur, I.d_inj);
-        if (h.recr(il)) I.deltanet(il);
-        else I.full_attn(il);
-        I.hc_combine();
-
-        I.hc_mix(D.hc_ffn_norm, &D.hc_ffn_di, nullptr, D.hc_ffn_up, I.d_cur, I.d_inj);
-        I.moe(il);
-        I.hc_combine();
-
-        if (on_layer) {
-            dbg.resize((size_t)I.HC);
-            dsync();
-            d2h(dbg.data(), I.d_res, (size_t)I.HC * sizeof(float));
-            on_layer(il, dbg.data());
-        }
-    }
-    I.hc_mix(I.out_hc_norm, nullptr, &I.out_down, I.out_up, I.d_cur, nullptr);
-    I.mv(I.out_w, I.d_cur, I.d_logits, h.n_vocab);
+#ifndef Q4_CUDA_EMU
+    if (I.graph_on && !on_layer) I.run_graph();
+    else
+#endif
+        I.body(on_layer ? &on_layer : nullptr);
     d2h(I.h_logits.data(), I.d_logits, (size_t)h.n_vocab * sizeof(float));   // unico sync per token
 
     if (on_route) {
