@@ -20,7 +20,7 @@ _CTX = int(os.environ.get("Q4_CTX", "2048"))
 _MODEL_ID = os.environ.get("Q4_MODEL_ID", "q4")
 _LOG = os.environ.get("Q4_LOG", "")   # optional: daemon stderr -> this file
 _LOGF = None                          # open handle for the log file
-_MTP =  os.environ.get("Q4_MTP", True)
+_MTP = os.environ.get("Q4_MTP", "1") == "1" and not _GPU
 _proc = None
 _lock = threading.Lock()
 

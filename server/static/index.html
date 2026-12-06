@@ -1,170 +1,950 @@
+
 <!DOCTYPE html>
 <html lang="it">
 <head>
-<meta charset="utf-8">
+<meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sevente · chat</title>
+
 <style>
-  :root{
-    --bg:#0e1013; --panel:#161a20; --ink:#e8ecf1; --dim:#9aa4b0;
-    --acc:#5ee0c8; --acc2:#7aa6ff; --line:#232a33; --err:#ff6b6b;
-    --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
-  }
-  *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--ink);
-    font:15px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
-    display:flex;flex-direction:column;height:100vh}
-  header{position:sticky;top:0;z-index:5;
-    background:linear-gradient(180deg,var(--bg) 70%,transparent);
-    border-bottom:1px solid var(--line);
-    display:flex;align-items:center;gap:10px;padding:10px 16px}
-  .logo{font-weight:800;letter-spacing:.5px;color:var(--acc);
-    display:inline-flex;align-items:center;gap:8px}
-  .logo svg{width:20px;height:20px}
-  .dot{width:8px;height:8px;border-radius:50%;background:var(--dim);transition:background .2s}
-  .dot.on{background:var(--acc);box-shadow:0 0 8px var(--acc)}
-  main{flex:1;overflow-y:auto;padding:18px 20px;max-width:100vw}
-  .wrap{max-width:760px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
-  .msg{border:1px solid var(--line);background:var(--panel);border-radius:12px;
-    padding:12px 14px;white-space:pre-wrap;word-break:break-word}
-  .msg.user{background:#1b2230;border-color:#2a3550}
-  .msg.assistant{border-left:3px solid var(--acc)}
-  .msg.err{border-left:3px solid var(--err);color:var(--err)}
-  .tag{font-size:11px;letter-spacing:1px;text-transform:uppercase;color:var(--dim)}
-  .stat{font-family:var(--mono);font-size:11px;color:var(--acc2);letter-spacing:.3px}
-  .msg.thought{background:#14181e;border-left:3px solid var(--acc2);color:var(--dim)}
-  .msg.thought .tag{color:var(--acc2)}
-  .cursor{display:inline-block;width:7px;height:14px;background:var(--acc);
-    animation:blink 1s steps(2) infinite;vertical-align:-2px}
-  @keyframes blink{50%{opacity:0}}
-  .composer{display:flex;gap:10px;align-items:center;margin-top:6px}
-  .composer textarea{flex:1;background:var(--panel);color:var(--ink);border:1px solid var(--line);
-    border-radius:10px;padding:10px 12px;font:inherit;min-height:44px;resize:vertical}
-  .send{background:var(--acc);color:#06110d;border:none;border-radius:10px;
-    font-weight:700;padding:9px 16px;cursor:pointer}
-  .send:hover{filter:brightness(1.08)}
-  .clear{background:none;color:var(--dim);border:1px solid var(--line);border-radius:10px;
-    padding:9px 14px;cursor:pointer;font-weight:600}
-  .clear:hover{color:var(--ink)}
-  .ctrl{display:flex;gap:8px;align-items:center;margin-top:10px;color:var(--dim);font-size:12px}
-  .ctrl label{font-size:11px;text-transform:uppercase;letter-spacing:.5px}
-  .ctrl input{width:70px;background:var(--panel);color:var(--ink);border:1px solid var(--line);
-    border-radius:8px;padding:6px 8px;font:var(--mono)}
-  footer{position:fixed;bottom:0;left:0;right:0;z-index:4;pointer-events:none;
-    background:linear-gradient(0deg,var(--bg) 30%,transparent);height:60px}
-  .hint{color:var(--dim);font-size:12px;margin-top:auto}
+:root {
+  --bg: #0b0d10;
+  --panel: #14181f;
+  --user-bg: #1a2232;
+  --user-line: #2b3854;
+  --ink: #eef2f6;
+  --dim: #8b96a5;
+  --acc: #5ee0c8;
+  --acc-glow: rgba(94,224,200,.25);
+  --acc2: #7aa6ff;
+  --line: #212832;
+  --err: #ff6b6b;
+  --radius-lg: 14px;
+  --radius-md: 10px;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 15px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  -webkit-font-smoothing: antialiased;
+}
+
+::-webkit-scrollbar { width: 6px; }
+::-webkit-scrollbar-thumb {
+  background: var(--line);
+  border-radius: 4px;
+}
+
+header {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: rgba(11,13,16,.85);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 20px;
+}
+
+.logo {
+  font-weight: 800;
+  letter-spacing: .5px;
+  color: var(--acc);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.logo svg { width: 20px; height: 20px; }
+
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--dim);
+  margin-left: auto;
+  transition: .25s;
+}
+
+.dot.on {
+  background: var(--acc);
+  box-shadow: 0 0 10px var(--acc);
+}
+
+main {
+  flex: 1;
+  overflow-y: auto;
+  padding: 20px 16px 30px;
+  scroll-behavior: smooth;
+}
+
+.wrap {
+  max-width: 760px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+@keyframes fadeSlide {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.msg {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  border-radius: var(--radius-lg);
+  padding: 14px 16px;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  animation: fadeSlide .2s ease-out;
+  box-shadow: 0 2px 8px rgba(0,0,0,.15);
+}
+
+.msg.user {
+  background: var(--user-bg);
+  border-color: var(--user-line);
+}
+
+.msg.assistant {
+  border-left: 3px solid var(--acc);
+}
+
+.msg.err {
+  border-left: 3px solid var(--err);
+  color: var(--err);
+  background: rgba(255,107,107,.06);
+}
+
+.tag {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  color: var(--dim);
+  display: block;
+  margin-bottom: 8px;
+}
+
+.stat {
+  display: block;
+  margin-top: 12px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--acc2);
+}
+
+.cursor {
+  display: inline-block;
+  width: 7px;
+  height: 15px;
+  background: var(--acc);
+  animation: blink 1s steps(2) infinite;
+  vertical-align: -2px;
+}
+
+@keyframes blink {
+  50% { opacity: 0; }
+}
+
+/* THINK COLLASSABILE */
+
+details.thought-box {
+  background: #11151b;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--acc2);
+  border-radius: var(--radius-md);
+  margin-bottom: 14px;
+  overflow: hidden;
+}
+
+details.thought-box summary {
+  padding: 10px 13px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: .6px;
+  color: var(--acc2);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+details.thought-box summary::-webkit-details-marker {
+  display: none;
+}
+
+details.thought-box summary::before {
+  content: "▶";
+  font-size: 9px;
+  transition: transform .2s;
+}
+
+details.thought-box[open] summary::before {
+  transform: rotate(90deg);
+}
+
+details.thought-box summary:hover {
+  background: rgba(122,166,255,.06);
+}
+
+.thought-content {
+  padding: 12px 14px;
+  border-top: 1px solid var(--line);
+  color: var(--dim);
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* MARKDOWN */
+
+.reply-content {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.reply-content > :first-child { margin-top: 0; }
+.reply-content > :last-child { margin-bottom: 0; }
+
+.reply-content p {
+  margin: .7em 0;
+}
+
+.reply-content h1,
+.reply-content h2,
+.reply-content h3,
+.reply-content h4 {
+  line-height: 1.3;
+  margin: 1.1em 0 .5em;
+}
+
+.reply-content h1 { font-size: 1.65em; }
+.reply-content h2 { font-size: 1.4em; }
+.reply-content h3 { font-size: 1.2em; }
+.reply-content h4 { font-size: 1.05em; }
+
+.reply-content ul,
+.reply-content ol {
+  padding-left: 1.6em;
+  margin: .7em 0;
+}
+
+.reply-content li { margin: .25em 0; }
+
+.reply-content blockquote {
+  margin: .8em 0;
+  padding: 5px 14px;
+  border-left: 3px solid var(--acc2);
+  color: var(--dim);
+}
+
+.reply-content pre {
+  overflow-x: auto;
+  padding: 14px;
+  margin: 14px 0;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #090c10;
+  font: 13px/1.6 var(--mono);
+  white-space: pre;
+}
+
+.reply-content code {
+  font-family: var(--mono);
+  font-size: .9em;
+  background: rgba(255,255,255,.07);
+  padding: 2px 5px;
+  border-radius: 4px;
+}
+
+.reply-content pre code {
+  padding: 0;
+  background: none;
+}
+
+.reply-content a {
+  color: var(--acc);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.reply-content hr {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 18px 0;
+}
+
+.reply-content table {
+  border-collapse: collapse;
+  display: block;
+  overflow-x: auto;
+  max-width: 100%;
+  margin: 12px 0;
+}
+
+.reply-content th,
+.reply-content td {
+  border: 1px solid var(--line);
+  padding: 8px 11px;
+  text-align: left;
+}
+
+.reply-content th {
+  background: rgba(255,255,255,.05);
+}
+
+/* COMPOSER */
+
+.composer,
+.ctrl {
+  width: min(100% - 32px, 760px);
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.composer {
+  display: flex;
+  gap: 10px;
+  align-items: flex-end;
+  margin-top: 8px;
+}
+
+.composer textarea {
+  flex: 1;
+  min-width: 0;
+  background: var(--panel);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 11px 14px;
+  font: inherit;
+  min-height: 44px;
+  max-height: 200px;
+  resize: vertical;
+}
+
+.composer textarea:focus,
+.ctrl input:focus {
+  outline: none;
+  border-color: var(--acc);
+  box-shadow: 0 0 0 3px var(--acc-glow);
+}
+
+button {
+  border-radius: var(--radius-md);
+  padding: 11px 16px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 14px;
+  transition: .15s;
+}
+
+.send {
+  background: var(--acc);
+  color: #051410;
+  border: none;
+  font-weight: 700;
+}
+
+.send:hover { filter: brightness(1.08); }
+
+.clear {
+  background: transparent;
+  color: var(--dim);
+  border: 1px solid var(--line);
+  font-weight: 600;
+}
+
+.clear:hover {
+  color: var(--ink);
+  border-color: var(--dim);
+}
+
+button:disabled {
+  opacity: .5;
+  cursor: not-allowed;
+}
+
+.ctrl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-top: 10px;
+  margin-bottom: 12px;
+  color: var(--dim);
+  font-size: 12px;
+}
+
+.ctrl label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+.ctrl input {
+  width: 72px;
+  background: var(--panel);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px 8px;
+  font: 12px var(--mono);
+}
+
+@media(max-width:560px) {
+  header { padding: 12px 14px; }
+  main { padding: 14px 12px 24px; }
+  .msg { padding: 12px; }
+  .composer { gap: 6px; }
+  .send, .clear { padding: 10px 11px; }
+}
 </style>
 </head>
+
 <body>
+
 <header>
   <span class="logo">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-      <path d="M4 6 L20 6 M4 12 L20 12 M4 18 L20 18"/></svg>
+    <svg viewBox="0 0 24 24" fill="none"
+      stroke="currentColor" stroke-width="2"
+      stroke-linecap="round">
+      <path d="M4 6 L20 6 M4 12 L20 12 M4 18 L20 18"/>
+    </svg>
     sevente
   </span>
   <span class="dot" id="dot"></span>
 </header>
 
-<main><div class="wrap" id="wrap"></div></main>
+<main id="main">
+  <div class="wrap" id="wrap"></div>
+</main>
 
 <div class="composer">
-  <textarea id="in" placeholder="type…"></textarea>
-  <button class="send" id="send">send</button>
-  <button class="clear" id="clear">clear</button>
+  <textarea id="in" rows="1"
+    placeholder="Scrivi un messaggio... (Enter = invia, Shift+Enter = nuova riga)"></textarea>
+  <button class="send" id="send">Invia</button>
+  <button class="clear" id="clear">Pulisci</button>
 </div>
+
 <div class="ctrl">
-  <label>temp</label>
+  <label for="temp">Temp</label>
   <input id="temp" value="0" type="number" step="0.1" min="0" max="2">
-  <label>max</label>
+
+  <label for="max">Max tokens</label>
   <input id="max" value="256" type="number" step="16" min="1" max="2048">
 </div>
 
 <script>
-const wrap=document.getElementById('wrap');
-const dot=document.getElementById('dot');
-const inEl=document.getElementById('in');
-const tempEl=document.getElementById('temp');
-const maxEl=document.getElementById('max');
+"use strict";
 
-function esc(s){return s.replace(/[&<>]/g,c=>({'&':'&','<':'<','>':'>'}[c]));}
+const $ = id => document.getElementById(id);
 
-function addMsg(role,text){
-  const d=document.createElement('div');
-  d.className='msg '+role;
-  d.innerHTML='<span class="tag">'+role+'</span>\n'+esc(text);
-  wrap.appendChild(d);
-  return d;
+const wrap = $("wrap");
+const main = $("main");
+const dot = $("dot");
+const inEl = $("in");
+const sendBtn = $("send");
+
+const KEY = "q4chat";
+
+let msgs = [];
+let busy = false;
+
+try {
+  msgs = JSON.parse(localStorage.getItem(KEY) || "[]");
+  if (!Array.isArray(msgs)) msgs = [];
+} catch {
+  msgs = [];
 }
 
-// Two-box layout: thought box + answer box. Thought box omitted for now.
-function addAnswerBox(){
-  const d=document.createElement('div');
-  d.className='msg assistant';
-  wrap.appendChild(d);
-  return d;
-}
-
-function setStat(el,ntok,ms){
-  const s=document.createElement('span');
-  s.className='stat';
-  const rate=ms>0?(ntok/(ms/1000)):0;
-  s.textContent=ntok+' tok · '+rate.toFixed(1)+' tok/s · '+(ms/1000).toFixed(2)+'s';
-  el.appendChild(s);
-}
-
-async function send(){
-  const text=inEl.value.trim();
-  if(!text) return;
-  inEl.value='';
-  addMsg('user',text);
-  // thought box omitted for now; only answer box rendered
-  const el=addAnswerBox();
-  el.innerHTML='<span class="tag">assistant</span>\n<span class="cursor"></span>';
-  dot.classList.add('on');
-  const t0=performance.now();
-  try{
-    const body={
-      model:'q4',
-      messages:history(),
-      max_tokens:parseInt(maxEl.value)||256,
-      temperature:parseFloat(tempEl.value)||0
-    };
-    const r=await fetch('/v1/chat/completions',{
-      method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify(body)
-    });
-    const j=await r.json();
-    const out=(j.choices&&j.choices[0]&&j.choices[0].message)?j.choices[0].message.content:'';
-    const ms=performance.now()-t0;
-    const ntok=(j.usage&&j.usage.completion_tokens)?j.usage.completion_tokens:(out?out.length:0);
-    el.innerHTML='<span class="tag">assistant</span>\n'+esc(out);
-    setStat(el,ntok,ms);
-  }catch(e){
-    const ms=performance.now()-t0;
-    el.className='msg assistant err';
-    el.innerHTML='<span class="tag">assistant</span>\n'+esc('ERR: '+e.message);
-    setStat(el,0,ms);
+const save = () => {
+  try {
+    localStorage.setItem(KEY, JSON.stringify(msgs));
+  } catch (e) {
+    console.warn("Impossibile salvare la cronologia", e);
   }
-  dot.classList.remove('on');
+};
+
+/* SICUREZZA HTML */
+
+function escapeHTML(str) {
+  return String(str).replace(/[&<>"']/g, ch => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  })[ch]);
 }
 
-function history(){
-  const h=[];
-  wrap.querySelectorAll('.msg').forEach(m=>{
-    const cn=m.className||'';
-    const role=cn.includes('user')?'user':(cn.includes('assistant')?'assistant':null);
-    if(!role) return;
-    const c=m.cloneNode(true);
-    c.querySelectorAll('.stat').forEach(s=>s.remove());
-    const t=c.textContent.replace(/^(user|assistant)\n?/,'');
-    if(t) h.push({role,content:t});
+/* MARKDOWN INLINE */
+
+function inlineMarkdown(text) {
+  let s = escapeHTML(text);
+  const placeholders = [];
+
+  function savePlaceholder(html) {
+    const key = `\u0000${placeholders.length}\u0000`;
+    placeholders.push(html);
+    return key;
+  }
+
+  // Codice inline
+  s = s.replace(/`([^`\n]+)`/g, (_, code) =>
+    savePlaceholder(`<code>${code}</code>`)
+  );
+
+  // Link: sono consentiti solo URL HTTP/HTTPS.
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    (_, label, url) =>
+      savePlaceholder(
+        `<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`
+      )
+  );
+
+  // Grassetto
+  s = s.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/__(.+?)__/g, "<strong>$1</strong>");
+
+  // Corsivo
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+  s = s.replace(/(^|[^_])_([^_\n]+)_(?!_)/g, "$1<em>$2</em>");
+
+  // Barrato
+  s = s.replace(/~~(.+?)~~/g, "<del>$1</del>");
+
+  // Ripristina gli elementi protetti
+  s = s.replace(/\u0000(\d+)\u0000/g,
+    (_, i) => placeholders[Number(i)]
+  );
+
+  return s;
+}
+
+/* PARSER MARKDOWN */
+
+function markdownToHTML(source) {
+  const lines = String(source || "")
+    .replace(/\r\n?/g, "\n")
+    .split("\n");
+
+  const output = [];
+
+  let paragraph = [];
+  let listType = null;
+  let codeLines = null;
+  let quoteLines = [];
+
+  function flushParagraph() {
+    if (!paragraph.length) return;
+
+    output.push(
+      `<p>${paragraph.map(inlineMarkdown).join("<br>")}</p>`
+    );
+
+    paragraph = [];
+  }
+
+  function flushList() {
+    if (!listType) return;
+
+    output.push(`</${listType}>`);
+    listType = null;
+  }
+
+  function flushQuote() {
+    if (!quoteLines.length) return;
+
+    output.push(
+      `<blockquote>${markdownToHTML(quoteLines.join("\n"))}</blockquote>`
+    );
+
+    quoteLines = [];
+  }
+
+  for (const line of lines) {
+    // Blocchi di codice
+    if (/^\s*```/.test(line)) {
+      flushParagraph();
+      flushList();
+      flushQuote();
+
+      if (codeLines === null) {
+        codeLines = [];
+      } else {
+        output.push(
+          `<pre><code>${escapeHTML(codeLines.join("\n"))}</code></pre>`
+        );
+        codeLines = null;
+      }
+
+      continue;
+    }
+
+    if (codeLines !== null) {
+      codeLines.push(line);
+      continue;
+    }
+
+    const heading = line.match(/^(#{1,6})\s+(.+)$/);
+    const unordered = line.match(/^\s*[-*+]\s+(.+)$/);
+    const ordered = line.match(/^\s*\d+[.)]\s+(.+)$/);
+    const quote = line.match(/^\s*>\s?(.*)$/);
+
+    if (!line.trim()) {
+      flushParagraph();
+      flushList();
+      flushQuote();
+      continue;
+    }
+
+    if (quote) {
+      flushParagraph();
+      flushList();
+      quoteLines.push(quote[1]);
+      continue;
+    }
+
+    flushQuote();
+
+    // Titoli
+    if (heading) {
+      flushParagraph();
+      flushList();
+
+      const level = heading[1].length;
+
+      output.push(
+        `<h${level}>${inlineMarkdown(heading[2])}</h${level}>`
+      );
+
+      continue;
+    }
+
+    // Separatore
+    if (/^\s*(---+|\*\*\*|___)\s*$/.test(line)) {
+      flushParagraph();
+      flushList();
+      output.push("<hr>");
+      continue;
+    }
+
+    // Liste
+    if (unordered || ordered) {
+      flushParagraph();
+
+      const wanted = unordered ? "ul" : "ol";
+
+      if (listType !== wanted) {
+        flushList();
+        output.push(`<${wanted}>`);
+        listType = wanted;
+      }
+
+      const content = (unordered || ordered)[1];
+
+      output.push(`<li>${inlineMarkdown(content)}</li>`);
+      continue;
+    }
+
+    flushList();
+    paragraph.push(line);
+  }
+
+  if (codeLines !== null) {
+    output.push(
+      `<pre><code>${escapeHTML(codeLines.join("\n"))}</code></pre>`
+    );
+  }
+
+  flushParagraph();
+  flushList();
+  flushQuote();
+
+  return output.join("");
+}
+
+/* RENDER MESSAGGI ASSISTANT E THINK */
+
+function renderAssistant(container, rawText) {
+  container.replaceChildren();
+
+  const openTag = "<think>";
+  const closeTag = "</think>";
+
+  const start = rawText.indexOf(openTag);
+
+  // Nessun blocco think
+  if (start === -1) {
+    const reply = document.createElement("div");
+    reply.className = "reply-content";
+    reply.innerHTML = markdownToHTML(rawText);
+    container.appendChild(reply);
+    return;
+  }
+
+  const end = rawText.indexOf(closeTag, start + openTag.length);
+
+  const thinking = end === -1
+    ? rawText.slice(start + openTag.length)
+    : rawText.slice(start + openTag.length, end);
+
+  const answer = end === -1
+    ? ""
+    : rawText.slice(end + closeTag.length).trim();
+
+  // Riquadro richiudibile
+  const details = document.createElement("details");
+  details.className = "thought-box";
+
+  const summary = document.createElement("summary");
+  summary.textContent = end === -1
+    ? "Contenuto in elaborazione"
+    : "Ragionamento";
+
+  const content = document.createElement("div");
+  content.className = "thought-content";
+
+  // Il contenuto think viene mostrato come testo semplice.
+  content.textContent = thinking.trim();
+
+  details.append(summary, content);
+
+  // Aperto solo mentre il tag non è stato chiuso.
+  if (end === -1) details.open = true;
+
+  container.appendChild(details);
+
+  // Risposta Markdown
+  const reply = document.createElement("div");
+  reply.className = "reply-content";
+  reply.innerHTML = markdownToHTML(answer);
+
+  container.appendChild(reply);
+}
+
+/* CREAZIONE MESSAGGI */
+
+function addMsg(role, text, extra) {
+  const el = document.createElement("div");
+
+  el.className = "msg " + role + (extra ? " " + extra : "");
+
+  const tag = document.createElement("span");
+  tag.className = "tag";
+  tag.textContent = role;
+
+  const body = document.createElement("div");
+  body.className = "message-body";
+
+  el.append(tag, body);
+  wrap.appendChild(el);
+
+  if (role === "assistant") {
+    renderAssistant(body, text || "");
+  } else {
+    body.textContent = text || "";
+  }
+
+  scrollBottom();
+
+  return { el, body };
+}
+
+function scrollBottom() {
+  main.scrollTop = main.scrollHeight;
+}
+
+/* STATISTICHE */
+
+function setStat(el, ntok, ms) {
+  const stat = document.createElement("span");
+  stat.className = "stat";
+
+  const sec = (ms / 1000).toFixed(2) + "s";
+
+  stat.textContent = ntok > 0
+    ? `${ntok} tok · ${(ntok / (ms / 1000)).toFixed(1)} tok/s · ${sec}`
+    : sec;
+
+  el.appendChild(stat);
+}
+
+/* STATO */
+
+function setBusy(value) {
+  busy = value;
+
+  sendBtn.disabled = value;
+  inEl.disabled = value;
+
+  dot.classList.toggle("on", value);
+
+  if (!value) inEl.focus();
+}
+
+/* INVIO */
+
+async function send() {
+  const text = inEl.value.trim();
+
+  if (!text || busy) return;
+
+  inEl.value = "";
+  autosize();
+
+  msgs.push({
+    role: "user",
+    content: text
   });
-  return h;
+
+  addMsg("user", text);
+
+  const a = addMsg("assistant", "");
+
+  const cursor = document.createElement("span");
+  cursor.className = "cursor";
+
+  a.body.appendChild(cursor);
+
+  setBusy(true);
+
+  const t0 = performance.now();
+
+  let out = "";
+  let ntok = 0;
+  let failed = false;
+
+  try {
+    const response = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model: "q4",
+        messages: msgs,
+        max_tokens: parseInt($("max").value, 10) || 256,
+        temperature: parseFloat($("temp").value) || 0
+      })
+    });
+
+    if (!response.ok) {
+      throw new Error("HTTP " + response.status);
+    }
+
+    const data = await response.json();
+
+    const choice = data.choices && data.choices[0];
+
+    out = (choice && choice.message && choice.message.content) || "";
+
+    ntok = (data.usage && data.usage.completion_tokens) || 0;
+
+    if (
+      (choice && choice.finish_reason === "error") ||
+      out.startsWith("ERR:")
+    ) {
+      failed = true;
+    }
+
+  } catch (error) {
+    out = "ERR: " + error.message;
+    failed = true;
+  }
+
+  const ms = performance.now() - t0;
+
+  cursor.remove();
+
+  if (failed) {
+    a.body.textContent = out;
+    a.el.classList.add("err");
+
+    // Rimuove richiesta e risposta fallita dalla cronologia.
+    msgs.pop();
+    msgs.pop();
+
+  } else {
+    renderAssistant(a.body, out);
+
+    msgs.push({
+      role: "assistant",
+      content: out
+    });
+  }
+
+  save();
+
+  setStat(a.el, failed ? 0 : ntok, ms);
+
+  scrollBottom();
+  setBusy(false);
 }
 
-document.getElementById('send').addEventListener('click',send);
-document.getElementById('clear').addEventListener('click',()=>{wrap.innerHTML='';});
-inEl.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.ctrlKey)send();});
+/* TEXTAREA AUTO-RESIZE */
+
+function autosize() {
+  inEl.style.height = "auto";
+
+  inEl.style.height =
+    Math.min(inEl.scrollHeight, 200) + "px";
+}
+
+/* EVENTI */
+
+sendBtn.addEventListener("click", send);
+
+$("clear").addEventListener("click", () => {
+  if (busy) return;
+
+  if (!confirm("Vuoi cancellare tutta la conversazione?")) return;
+
+  msgs = [];
+  save();
+  wrap.replaceChildren();
+});
+
+inEl.addEventListener("input", autosize);
+
+inEl.addEventListener("keydown", event => {
+  if (
+    event.key === "Enter" &&
+    !event.shiftKey &&
+    !event.isComposing
+  ) {
+    event.preventDefault();
+    send();
+  }
+});
+
+/* RIPRISTINO CRONOLOGIA */
+
+msgs.forEach(message => {
+  if (!message || !["user", "assistant"].includes(message.role)) return;
+
+  addMsg(message.role, message.content || "");
+});
+
+inEl.focus();
+
 </script>
+
 </body>
 </html>
