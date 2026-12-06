@@ -11,6 +11,10 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <list>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace q4 {
@@ -143,6 +147,68 @@ static void cuda_check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) { fprintf(stderr, "CUDA %s: %s\n", what, cudaGetErrorString(e)); throw std::runtime_error("cuda error"); }
 }
 
+// ---- Resident weight cache (VRAM-max strategy A) ----
+// Weights stay COMPRESSED on the GPU (kernel dequantizes on the fly), so VRAM holds raw GGUF bytes.
+// Tier 0 = always pinned (shared expert, norms, attention, output projections): never LRU-evicted.
+// Tier 1 = MoE experts: pinned on demand, LRU-evicted under a byte budget.
+// A hit skips the H2D weight copy entirely; only x (small) is uploaded per call.
+struct WEntry { uint8_t* dev; size_t bytes; uint64_t last; int tier; };
+static std::unordered_map<std::string, WEntry> wcache;
+static std::list<std::string> worder;          // LRU order (back = most recent)
+static size_t wcache_bytes = 0;
+static uint64_t wclock = 0;
+
+static size_t vram_pin_budget() {
+    size_t total = 0, freeb = 0;
+    cudaMemGetInfo(&freeb, &total);
+    // Reserve headroom for the per-call working set: x + y + one streamed weight tile (CAP) + slack.
+    // Without this margin the resident cache fills VRAM and the stream fallback cudaMalloc fails.
+    const size_t CAP = 192ull << 20;
+    size_t margin = CAP + (64ull << 20);        // ~256 MB working-set headroom
+    size_t budget = (freeb > margin) ? (freeb - margin) : 0;
+    const char* env = getenv("Q4_VRAM_PIN_GB");
+    if (env) { double g = atof(env); size_t e = (size_t)(g * (1ull << 30)); if (e < budget) budget = e; }
+    return budget;
+}
+
+static int weight_tier(const std::string& name) {
+    // Tier 0: hot, small, always reused. Tier 1: the 256-expert MoE tensors.
+    if (name.find("ffn_gate_exps") != std::string::npos ||
+        name.find("ffn_up_exps")   != std::string::npos ||
+        name.find("ffn_down_exps") != std::string::npos)
+        return 1;
+    return 0;
+}
+
+static void wtouch(const std::string& key) {
+    auto it = wcache.find(key);
+    if (it == wcache.end()) return;
+    for (std::list<std::string>::iterator o = worder.begin(); o != worder.end(); ++o)
+        if (*o == key) { worder.erase(o); break; }
+    worder.push_back(key);
+    it->second.last = ++wclock;
+}
+
+// Free tier-1 entries (oldest first) until `need` bytes fit. Returns true if it can fit.
+static bool wensure(size_t need) {
+    if (wcache_bytes + need <= vram_pin_budget()) return true;
+    for (std::list<std::string>::iterator o = worder.begin(); o != worder.end(); ) {
+        std::string k = *o;
+        auto it = wcache.find(k);
+        if (it == wcache.end()) { o = worder.erase(o); continue; }
+        if (it->second.tier == 1) {
+            cudaFree(it->second.dev);
+            wcache_bytes -= it->second.bytes;
+            wcache.erase(it);
+            o = worder.erase(o);
+            if (wcache_bytes + need <= vram_pin_budget()) return true;
+        } else {
+            ++o;
+        }
+    }
+    return wcache_bytes + need <= vram_pin_budget();
+}
+
 void matvec_gpu(const TensorInfo& w, int64_t row0, int64_t nrows, const float* x, float* y) {
     const int64_t K = w.ne[0];
     const int64_t total = w.nelems() / K;
@@ -152,31 +218,70 @@ void matvec_gpu(const TensorInfo& w, int64_t row0, int64_t nrows, const float* x
     if (type != 0 && type != 1 && type != 30 && type != 8 && type != 12 && type != 13 && type != 14 && type != 20)
         throw std::runtime_error("matvec_gpu: unsupported dtype " + std::to_string(type));
 
-    // Persistent cached buffers (grow-only) + row tiling -> bounded peak GPU memory.
-    // The model is 36 GB > VRAM, so we never hold all weights on GPU: stream rows in batches.
-    static uint8_t* dw = nullptr; static float* dx = nullptr, *dy = nullptr;
-    static size_t cap_w = 0, cap_x = 0, cap_y = 0;
+    // x + y stay in grow-only scratch buffers (small).
+    static float* dx = nullptr, *dy = nullptr;
+    static size_t cap_x = 0, cap_y = 0;
     const size_t rb_sz = (size_t)rb;
 
-    // choose batch so that batch*rb + batch*4 + K*4 stays under a cap
-    const size_t CAP = 192ull << 20;   // 192 MB per-batch working set
+    // Try to keep the whole weight tensor resident on the GPU (compressed bytes).
+    const std::string key = w.name + ":" + std::to_string(w.offset);
+    const size_t full = (size_t)total * rb_sz;
+    const int tier = weight_tier(w.name);
+
+    uint8_t* dW = nullptr;
+    auto hit = wcache.find(key);
+    if (hit != wcache.end()) {
+        dW = hit->second.dev;
+        wtouch(key);
+    } else if (tier == 0 || wensure(full)) {
+        // Pin it: allocate full tensor on device, upload once.
+        if (wensure(full)) {
+            if (cudaMalloc((void**)&dW, full) == cudaSuccess) {
+                cudaMemcpy(dW, w.data, full, cudaMemcpyHostToDevice);
+                WEntry e; e.dev = dW; e.bytes = full; e.last = ++wclock; e.tier = tier;
+                wcache[key] = e;
+                worder.push_back(key);
+                wcache_bytes += full;
+            } else {
+                dW = nullptr;
+            }
+        } else {
+            dW = nullptr;
+        }
+    }
+
+    // Output tile buffer (bounded).
+    const size_t CAP = 192ull << 20;
     size_t batch = (rb_sz > 0) ? (CAP / (rb_sz + 4)) : (size_t)nrows;
     if (batch < 1) batch = 1;
     if ((size_t)nrows < batch) batch = (size_t)nrows;
-
-    if (cap_w < batch * rb_sz) { if (dw) cudaFree(dw); cap_w = batch * rb_sz; cudaMalloc((void**)&dw, cap_w); }
     if (cap_x < (size_t)K * 4) { if (dx) cudaFree(dx); cap_x = (size_t)K * 4; cudaMalloc((void**)&dx, cap_x); }
     if (cap_y < batch * 4) { if (dy) cudaFree(dy); cap_y = batch * 4; cudaMalloc((void**)&dy, cap_y); }
-    if (!dw || !dx || !dy) throw std::runtime_error("matvec_gpu: cudaMalloc failed");
+    if (!dx || !dy) throw std::runtime_error("matvec_gpu: cudaMalloc failed");
 
     cudaMemcpy(dx, x, (size_t)K * 4, cudaMemcpyHostToDevice);
     dim3 block(256);
-    for (int64_t r0 = 0; r0 < nrows; r0 += (int64_t)batch) {
-        int64_t cnt = nrows - r0; if (cnt > (int64_t)batch) cnt = (int64_t)batch;
-        cudaMemcpy(dw, w.data + (row0 + r0) * rb, (size_t)cnt * rb_sz, cudaMemcpyHostToDevice);
-        matvec_kernel<<<dim3((unsigned)cnt), block>>>(dw, rb, (int)K, dx, dy, type);
-        cuda_check(cudaGetLastError(), "launch");
-        cudaMemcpy(y + r0, dy, (size_t)cnt * 4, cudaMemcpyDeviceToHost);
+
+    if (dW) {
+        // Resident weights: no H2D weight copy, kernel reads from device buffer.
+        for (int64_t r0 = 0; r0 < nrows; r0 += (int64_t)batch) {
+            int64_t cnt = nrows - r0; if (cnt > (int64_t)batch) cnt = (int64_t)batch;
+            matvec_kernel<<<dim3((unsigned)cnt), block>>>(dW + (size_t)(row0 + r0) * rb, rb, (int)K, dx, dy, type);
+            cuda_check(cudaGetLastError(), "launch");
+            cudaMemcpy(y + r0, dy, (size_t)cnt * 4, cudaMemcpyDeviceToHost);
+        }
+    } else {
+        // Fallback: stream rows from host (model too big to pin this tensor).
+        static uint8_t* dw = nullptr; static size_t cap_w = 0;
+        if (cap_w < batch * rb_sz) { if (dw) cudaFree(dw); cap_w = batch * rb_sz; cudaMalloc((void**)&dw, cap_w); }
+        if (!dw) throw std::runtime_error("matvec_gpu: cudaMalloc failed (stream)");
+        for (int64_t r0 = 0; r0 < nrows; r0 += (int64_t)batch) {
+            int64_t cnt = nrows - r0; if (cnt > (int64_t)batch) cnt = (int64_t)batch;
+            cudaMemcpy(dw, w.data + (row0 + r0) * rb, (size_t)cnt * rb_sz, cudaMemcpyHostToDevice);
+            matvec_kernel<<<dim3((unsigned)cnt), block>>>(dw, rb, (int)K, dx, dy, type);
+            cuda_check(cudaGetLastError(), "launch");
+            cudaMemcpy(y + r0, dy, (size_t)cnt * 4, cudaMemcpyDeviceToHost);
+        }
     }
 }
 

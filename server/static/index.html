@@ -125,7 +125,8 @@ async function send(){
 function history(){
   const h=[];
   wrap.querySelectorAll('.msg').forEach(m=>{
-    const role=m.classList.includes('user')?'user':(m.classList.includes('assistant')?'assistant':null);
+    const cn=m.className||'';
+    const role=cn.includes('user')?'user':(cn.includes('assistant')?'assistant':null);
     if(!role) return;
     const t=m.textContent.replace(/^(user|assistant)\n?/,'');
     if(t) h.push({role,content:t});

@@ -57,6 +57,18 @@ cmake --build build_cuda --target run_cpu_cuda -j
 ./build_cuda/run_cpu_cuda models/.../Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --prompt "The capital of France is" --n 8 --detok --gpu
 # -> gen (text):  Paris. The capital of France is not   (== CPU, top-5 identical)
 ```
+
+## VRAM-max (resident weight cache, strategy A)
+`ops_cuda.cu` now pins weights **compressed** on the GPU (kernel dequantizes on the fly) under a byte budget,
+so the H2D weight copy is skipped on a cache hit. Tier 0 (shared expert, norms, attention, output proj) = always
+pinned; Tier 1 (the 256 MoE experts) = pinned on demand, LRU-evicted.
+```bash
+Q4_VRAM_PIN_GB=20 ./build_cuda/q4_serve_cuda models/.../...-00001-of-00002.gguf --gpu   # cap pinned bytes
+# unset Q4_VRAM_PIN_GB -> auto: cudaMemGetInfo free minus 1 MB margin
+```
+Model 36 GB > 23 GB VRAM: not all weights fit; tier-0 + as many hot experts as fit stay resident, the rest stream.
+Tune `Q4_VRAM_PIN_GB` to fill VRAM without OOM (start ~20, watch `nvidia-smi`).
+```
 NOTE: model 36 GB > 23 GB VRAM -> full forward su GPU NO fit. Fase 4 = kerneli correct +
 validated vs CPU; full GPU forward serve expert streaming (upload 1 expert at a time) ou
 quantizate su GPU.
@@ -83,6 +95,15 @@ curl localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"qwen4-35b","messages":[{"role":"user","content":"The capital of France is"}],"max_tokens":16,"temperature":0}'
 ```
 NOTE: chat template `<|im_start|>role\n...<|im_end|>` is a fallback; if the GGUF ships `tokenizer.chat_template`, use it.
+
+### Server logs
+The engine daemon's stderr is captured so crashes are visible. Set `Q4_LOG=/tmp/q4.log` to write it to a file;
+otherwise it inherits into the uvicorn log. On any daemon failure the response `content` carries
+`ERR: ... | log tail: <real cause>` (e.g. `architettura strata-ple, atteso qwen4exp` = wrong GGUF arch).
+```bash
+Q4_LOG=/tmp/q4.log Q4_MODEL=... Q4_SERVE_BIN=... uvicorn server.app:app --host 0.0.0.0 --port 8000
+tail -f /tmp/q4.log    # watch the engine
+```
 
 ### Chat frontend (pure HTML/CSS/JS, served by FastAPI)
 `server/static/index.html` = zero-dependency chat UI (dark theme, streaming-style cursor, temp/max controls).

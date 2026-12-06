@@ -18,6 +18,8 @@ _BIN = os.environ.get("Q4_SERVE_BIN", "./build/q4_serve")
 _GPU = os.environ.get("Q4_GPU", "0") == "1"
 _CTX = int(os.environ.get("Q4_CTX", "2048"))
 _MODEL_ID = os.environ.get("Q4_MODEL_ID", "q4")
+_LOG = os.environ.get("Q4_LOG", "")   # optional: daemon stderr -> this file
+_LOGF = None                          # open handle for the log file
 
 _proc = None
 _lock = threading.Lock()
@@ -31,21 +33,55 @@ def _start():
         args = [_BIN, _MODEL, "--ctx", str(_CTX)]
         if _GPU:
             args.append("--gpu")
+        # Route daemon stderr to a log file (Q4_LOG) or inherit it into the uvicorn log.
+        if _LOG:
+            try:
+                _LOGF = open(_LOG, "a", buffering=1)
+            except Exception:
+                _LOGF = None
+        err = _LOGF if _LOGF else None   # None => inherit (goes to uvicorn stderr)
         _proc = subprocess.Popen(args, stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=err,
                                 bufsize=1, universal_newlines=True)
         line = _proc.stdout.readline()
         if not line or not line.startswith("READY"):
-            raise RuntimeError("engine daemon not ready: " + repr(line))
+            rc = _proc.poll()
+            raise RuntimeError("engine daemon not ready (rc=%s) | log tail: %s" % (rc, _tail()))
+
+
+def _tail(n=2000):
+    # Last bytes of the daemon log, to surface the real crash cause.
+    if not _LOG or not os.path.isfile(_LOG):
+        return ""
+    try:
+        with open(_LOG, "rb") as f:
+            f.seek(0, 2)
+            sz = f.tell()
+            f.seek(max(0, sz - n))
+            return f.read().decode("utf-8", "replace")
+    except Exception:
+        return ""
 
 
 def _ask(prompt, max_tokens, temperature):
+    if _proc is None or _proc.poll() is not None:
+        rc = _proc.returncode if _proc else None
+        raise RuntimeError("engine daemon dead (rc=%s) | log tail: %s" % (rc, _tail()))
     req = json.dumps({"prompt": prompt, "max_tokens": int(max_tokens),
                       "temperature": float(temperature)}, ensure_ascii=False)
-    _proc.stdin.write(req + "\n")
-    _proc.stdin.flush()
+    try:
+        _proc.stdin.write(req + "\n")
+        _proc.stdin.flush()
+    except (BrokenPipeError, OSError):
+        raise RuntimeError("engine daemon closed the pipe | log tail: %s" % _tail())
     resp = _proc.stdout.readline()
-    return json.loads(resp)
+    if not resp:
+        rc = _proc.poll()
+        raise RuntimeError("engine daemon produced no output (rc=%s) | log tail: %s" % (rc, _tail()))
+    try:
+        return json.loads(resp)
+    except ValueError:
+        raise RuntimeError("bad engine response: %r" % resp[:200])
 
 
 def _chat_to_prompt(messages):
@@ -99,16 +135,21 @@ def models():
 @app.post("/v1/completions")
 async def completions(request: Request):
     body = await request.json()
-    _start()
     prompt = body.get("prompt", "")
     if isinstance(prompt, list):
         prompt = prompt[0]
     max_tokens = body.get("max_tokens", 256)
     temperature = body.get("temperature", 0.0)
-    res = _ask(prompt, max_tokens, temperature)
-    text = res.get("text", "")
-    finish = res.get("finish_reason", "max_tokens")
-    ntok = res.get("tokens", 0)
+    try:
+        _start()
+        res = _ask(prompt, max_tokens, temperature)
+        text = res.get("text", "")
+        finish = res.get("finish_reason", "max_tokens")
+        ntok = res.get("tokens", 0)
+    except Exception as e:
+        text = "ERR: " + str(e)
+        finish = "error"
+        ntok = 0
     return {
         "id": "cmp-1", "object": "completion", "model": _MODEL_ID,
         "choices": [{
@@ -121,15 +162,20 @@ async def completions(request: Request):
 @app.post("/v1/chat/completions")
 async def chat(request: Request):
     body = await request.json()
-    _start()
     messages = body.get("messages", [])
     max_tokens = body.get("max_tokens", 256)
     temperature = body.get("temperature", 0.0)
     prompt = _chat_to_prompt(messages)
-    res = _ask(prompt, max_tokens, temperature)
-    text = res.get("text", "")
-    finish = res.get("finish_reason", "max_tokens")
-    ntok = res.get("tokens", 0)
+    try:
+        _start()
+        res = _ask(prompt, max_tokens, temperature)
+        text = res.get("text", "")
+        finish = res.get("finish_reason", "max_tokens")
+        ntok = res.get("tokens", 0)
+    except Exception as e:
+        text = "ERR: " + str(e)
+        finish = "error"
+        ntok = 0
     return {
         "id": "chat-1", "object": "chat.completion", "model": _MODEL_ID,
         "choices": [{
