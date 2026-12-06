@@ -1,9 +1,13 @@
 # build artifacts
 build/
-# stray compiled binary at repo root
+# stray compiled binaries at repo root
 gguf_check
 test_dequant
 test_model
+run_cpu
+test_forward
+# generated diff/patch artifacts
+*.patch
 # model blobs / fixtures (fetched or generated, not source)
 # models is a symlink, so match it without the dir-only trailing slash
 models

@@ -1,0 +1,106 @@
+// AATEL ANTI-AI TRAINING Ethical License (aatel) v2.1
+// Copyright (c) 2026 Mirko Perrone
+// Full text + terms: see LICENSE (aatel.org mirko perrone)
+// NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
+//
+// run_cpu: forward FP32 di riferimento sul modello reale. Per ora lavora su id di token (niente tokenizer).
+//   uso: run_cpu <shard1.gguf> --ids 1,2,3 [--n 16] [--ctx 512] [--trace prefisso] [--debug]
+//   --n      token da generare in greedy (0 = solo i top-5 dopo il prompt)
+//   --trace  scrive <prefisso>.ids.bin (uint8 [T][layer][8]) e <prefisso>.dec.bin (uint8 [T], 1 = decode);
+//            poi: python3 tools/trace_to_npz.py <prefisso> 40 8   ->   <prefisso>.npz per expert_policy_sim.py
+//   --debug  stampa per ogni layer la norma della stream 0 (da confrontare con llama.cpp)
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "../src/forward_cpu.h"
+
+using namespace q4;
+
+int main(int argc, char** argv) {
+    if (argc < 3) { fprintf(stderr, "uso: %s <shard1.gguf> --ids a,b,c [--n N] [--ctx C] [--trace pref] [--debug]\n", argv[0]); return 2; }
+    std::string path = argv[1], trace;
+    std::vector<int> ids;
+    int n_gen = 0, ctx = 512;
+    bool debug = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--ids" && i + 1 < argc) {
+            std::stringstream ss(argv[++i]);
+            std::string t;
+            while (std::getline(ss, t, ',')) if (!t.empty()) ids.push_back(atoi(t.c_str()));
+        } else if (a == "--n" && i + 1 < argc) n_gen = atoi(argv[++i]);
+        else if (a == "--ctx" && i + 1 < argc) ctx = atoi(argv[++i]);
+        else if (a == "--trace" && i + 1 < argc) trace = argv[++i];
+        else if (a == "--debug") debug = true;
+        else { fprintf(stderr, "argomento sconosciuto: %s\n", a.c_str()); return 2; }
+    }
+    if (ids.empty()) { fprintf(stderr, "serve --ids\n"); return 2; }
+    try {
+        GGUFFile g(path);
+        Model m = Model::load(g);
+        const Hparams& h = m.hp;
+        CpuForward fw(m, ctx);
+
+        std::vector<uint8_t> tr_ids, tr_dec;
+        std::vector<uint8_t> row((size_t)h.n_layer * h.n_expert_used);
+        fw.on_route = [&](int il, const int32_t* e, const float*, int k) {
+            for (int i = 0; i < k; ++i) row[(size_t)il * h.n_expert_used + i] = (uint8_t)e[i];
+        };
+        if (debug)
+            fw.on_layer = [&](int il, const float* res) {
+                double s = 0;
+                for (int d = 0; d < h.n_embd; ++d) s += (double)res[d] * res[d];
+                printf("  layer %2d  |res[0]| = %.5f   res[0][0..3] = %.5f %.5f %.5f %.5f\n", il, std::sqrt(s), res[0], res[1], res[2], res[3]);
+            };
+
+        std::vector<int> seq = ids;
+        const int total = (int)ids.size() + std::max(n_gen - 1, 0);
+        std::vector<int> out;
+        for (int step = 0; step < total; ++step) {
+            const bool decode = step >= (int)ids.size();   // il token alimentato e' stato generato dal modello
+            auto t0 = std::chrono::steady_clock::now();
+            const float* lg = fw.step(seq[step]);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (!trace.empty()) {
+                tr_ids.insert(tr_ids.end(), row.begin(), row.end());
+                tr_dec.push_back(decode ? 1 : 0);
+            }
+            if (step >= (int)ids.size() - 1) {
+                std::vector<int> o(h.n_vocab);
+                std::iota(o.begin(), o.end(), 0);
+                std::partial_sort(o.begin(), o.begin() + 5, o.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+                printf("pos %3d (%.0f ms)  top5:", fw.pos() - 1, ms);
+                for (int i = 0; i < 5; ++i) printf("  %d(%.3f)", o[i], lg[o[i]]);
+                printf("\n");
+                if (step + 1 < total) { seq.push_back(o[0]); out.push_back(o[0]); }
+                else out.push_back(o[0]);
+            } else {
+                printf("pos %3d (%.0f ms)  prefill\n", fw.pos() - 1, ms);
+            }
+        }
+        printf("generati:");
+        for (int t : out) printf(" %d", t);
+        printf("\n");
+        if (!trace.empty()) {
+            FILE* a = fopen((trace + ".ids.bin").c_str(), "wb");
+            FILE* b = fopen((trace + ".dec.bin").c_str(), "wb");
+            if (!a || !b) { fprintf(stderr, "impossibile scrivere il trace\n"); return 1; }
+            fwrite(tr_ids.data(), 1, tr_ids.size(), a);
+            fwrite(tr_dec.data(), 1, tr_dec.size(), b);
+            fclose(a); fclose(b);
+            printf("trace: %zu token x %d layer x %d -> %s.{ids,dec}.bin\n", tr_dec.size(), h.n_layer, h.n_expert_used, trace.c_str());
+        }
+    } catch (const std::exception& e) {
+        fprintf(stderr, "ERRORE: %s\n", e.what());
+        return 1;
+    }
+    return 0;
+}

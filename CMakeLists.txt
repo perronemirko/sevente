@@ -19,7 +19,11 @@ if(Q4_CUDA)
   set(CMAKE_CUDA_ARCHITECTURES 89)   # RTX 4090, Ada Lovelace / CC 8.9
 endif()
 
-add_library(q4core STATIC src/gguf.cpp src/model.cpp src/dequant.cpp)
+find_package(OpenMP)
+add_library(q4core STATIC src/gguf.cpp src/model.cpp src/dequant.cpp src/ops.cpp src/forward_cpu.cpp)
+if(OpenMP_CXX_FOUND)
+  target_link_libraries(q4core PUBLIC OpenMP::OpenMP_CXX)
+endif()
 target_include_directories(q4core PUBLIC src)
 target_compile_options(q4core PRIVATE -Wall -Wextra)
 
@@ -31,3 +35,9 @@ target_link_libraries(test_dequant q4core)
 
 add_executable(test_model tests/test_model.cpp)
 target_link_libraries(test_model q4core)
+
+add_executable(run_cpu tools/run_cpu.cpp)
+target_link_libraries(run_cpu q4core)
+
+add_executable(test_forward tests/test_forward.cpp)
+target_link_libraries(test_forward q4core)

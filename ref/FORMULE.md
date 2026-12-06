@@ -60,7 +60,8 @@ qf = attn_q . cur       8192 = per head (16): [q(256) | gate(256)] interleaved
 q  = rmsnorm_head(q) * attn_q_norm[256]
 k  = attn_k . cur (2 head x 256), rmsnorm_head * attn_k_norm ;  v = attn_v . cur
 RoPE su q,k: IMRoPE, 64 dim ruotate, base 1e7, sezioni [11,11,10,0]
-    [I] con solo testo le posizioni delle sezioni sono uguali: dovrebbe coincidere con un RoPE NEOX standard su 64 dim
+    [V] ggml-cpu ops.cpp: IMROPE ruota le coppie (i, i+32) come NEOX; con sezioni [11,11,10,0] e testo puro i settori usano solo t/h/w
+        (tutti uguali), mai la posizione extra: coincide con RoPE NEOX su 64 dim, theta_i = pos * base^(-2i/64)
 attn = softmax(q.k / sqrt(256)) v        GQA 16/2, causale
 out  = attn * sigmoid(gate) ;  y = attn_output . out    4096 -> 2048
 ```
@@ -86,7 +87,7 @@ Gli `idx` di `ffn_moe_topk` sono i dati da registrare per `expert_policy_sim.py`
 ## 6. PLE / n-gram (solo blk.1) [V]
 ```
 ctx[0] = tok ; ctx[1], ctx[2] = i due token precedenti.
-   un predecessore mancante o == ple.eos_token_id (248044) azzera quel posto e tutti i precedenti: valgono eos
+   un predecessore mancante (inizio sequenza) o == ple.eos_token_id (248044) fa 'tagliare': quel posto e i successivi valgono eos
 per n = 2, 3:
     mixed = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) [^ (ctx[2]*m[2])]            uint64 con wraparound, m = ple.layer_multipliers
     per g = 0..7, h = (n-2)*8 + g:   riga = mixed % vocab[h] + offset[h]
