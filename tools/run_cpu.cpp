@@ -21,15 +21,16 @@
 #include <vector>
 
 #include "../src/forward_cpu.h"
+#include "../src/tokenizer.h"
 
 using namespace q4;
 
 int main(int argc, char** argv) {
     if (argc < 3) { fprintf(stderr, "uso: %s <shard1.gguf> --ids a,b,c [--n N] [--ctx C] [--trace pref] [--debug]\n", argv[0]); return 2; }
-    std::string path = argv[1], trace;
+    std::string path = argv[1], trace, prompt;
     std::vector<int> ids;
     int n_gen = 0, ctx = 512;
-    bool debug = false;
+    bool debug = false, detok = false;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--ids" && i + 1 < argc) {
@@ -39,12 +40,17 @@ int main(int argc, char** argv) {
         } else if (a == "--n" && i + 1 < argc) n_gen = atoi(argv[++i]);
         else if (a == "--ctx" && i + 1 < argc) ctx = atoi(argv[++i]);
         else if (a == "--trace" && i + 1 < argc) trace = argv[++i];
+        else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
+        else if (a == "--detok") detok = true;
         else if (a == "--debug") debug = true;
         else { fprintf(stderr, "argomento sconosciuto: %s\n", a.c_str()); return 2; }
     }
-    if (ids.empty()) { fprintf(stderr, "serve --ids\n"); return 2; }
+    if (ids.empty() && prompt.empty()) { fprintf(stderr, "serve --prompt ou --ids\n"); return 2; }
     try {
         GGUFFile g(path);
+        Vocab voc = Vocab::load(g);
+        if (!ids.empty() && prompt.empty()) { /* ids path: vocab optional */ }
+        else if (!prompt.empty()) { ids = Vocab::encode(voc, prompt, true); }
         Model m = Model::load(g);
         const Hparams& h = m.hp;
         CpuForward fw(m, ctx);
@@ -89,6 +95,10 @@ int main(int argc, char** argv) {
         printf("generati:");
         for (int t : out) printf(" %d", t);
         printf("\n");
+        if (detok) {
+            printf("prompt+gen (text): %s\n", Vocab::decode(voc, seq, false).c_str());
+            printf("gen (text): %s\n", Vocab::decode(voc, out, false).c_str());
+        }
         if (!trace.empty()) {
             FILE* a = fopen((trace + ".ids.bin").c_str(), "wb");
             FILE* b = fopen((trace + ".dec.bin").c_str(), "wb");

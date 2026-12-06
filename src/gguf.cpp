@@ -105,7 +105,8 @@ void read_kv_value(Reader& r, uint32_t t, KV& v, const std::string& key) {
     v.type = et;
     v.arr_len = n;
     if (et == 8) {  // array di stringhe (tokens, merges): non servono al loader, le salto
-        for (uint64_t k = 0; k < n; ++k) { uint64_t l = r.rd<uint64_t>(); r.skip(l); }
+        v.as.reserve((size_t)n);
+        for (uint64_t k = 0; k < n; ++k) v.as.push_back(r.str());
         return;
     }
     if (et == 9) throw std::runtime_error("array annidato non supportato: " + key);

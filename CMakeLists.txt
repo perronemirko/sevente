@@ -20,7 +20,7 @@ if(Q4_CUDA)
 endif()
 
 find_package(OpenMP)
-add_library(q4core STATIC src/gguf.cpp src/model.cpp src/dequant.cpp src/ops.cpp src/forward_cpu.cpp)
+add_library(q4core STATIC src/gguf.cpp src/model.cpp src/dequant.cpp src/ops.cpp src/forward_cpu.cpp src/tokenizer.cpp)
 if(OpenMP_CXX_FOUND)
   target_link_libraries(q4core PUBLIC OpenMP::OpenMP_CXX)
 endif()
@@ -41,3 +41,6 @@ target_link_libraries(run_cpu q4core)
 
 add_executable(test_forward tests/test_forward.cpp)
 target_link_libraries(test_forward q4core)
+
+add_executable(test_tokenizer tests/test_tokenizer.cpp)
+target_link_libraries(test_tokenizer q4core)

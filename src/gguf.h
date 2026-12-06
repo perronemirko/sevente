@@ -46,6 +46,7 @@ struct KV {
     std::vector<uint64_t> au;         // array di interi senza segno / bool
     std::vector<int64_t>  ai;         // array di interi con segno
     std::vector<double>   af;         // array di float
+    std::vector<std::string> as;      // array di stringhe (tokenizer.ggml.tokens / merges)
     uint64_t arr_len = 0;
 };
 
