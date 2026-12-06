@@ -773,15 +773,17 @@ function scrollBottom() {
 
 /* STATISTICHE */
 
-function setStat(el, ntok, ms) {
+function setStat(el, ntok, ms, prefillMs, decodeMs) {
   const stat = document.createElement("span");
   stat.className = "stat";
 
-  const sec = (ms / 1000).toFixed(2) + "s";
+  const hasDecode = decodeMs > 0 && ntok > 0;
+  const tps = hasDecode ? ntok / (decodeMs / 1000) : 0;
+  const pre = prefillMs > 0 ? ` · prefill ${prefillMs.toFixed(0)}ms` : "";
 
-  stat.textContent = ntok > 0
-    ? `${ntok} tok · ${(ntok / (ms / 1000)).toFixed(1)} tok/s · ${sec}`
-    : sec;
+  stat.textContent = hasDecode
+    ? `${ntok} tok · ${tps.toFixed(1)} tok/s (decode) · ${(ms / 1000).toFixed(2)}s total${pre}`
+    : `${ntok} tok · ${(ms / 1000).toFixed(2)}s total`;
 
   el.appendChild(stat);
 }
@@ -830,6 +832,8 @@ async function send() {
   let out = "";
   let ntok = 0;
   let failed = false;
+  let prefillMs = 0;
+  let decodeMs = 0;
 
   try {
     const response = await fetch("/v1/chat/completions", {
@@ -841,7 +845,8 @@ async function send() {
         model: "q4",
         messages: msgs,
         max_tokens: parseInt($("max").value, 10) || 256,
-        temperature: parseFloat($("temp").value) || 0
+        temperature: parseFloat($("temp").value) || 0,
+        stream: true
       })
     });
 
@@ -849,21 +854,48 @@ async function send() {
       throw new Error("HTTP " + response.status);
     }
 
-    const data = await response.json();
+    // SSE: read the byte stream, split on blank lines, parse each "data:" frame.
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
 
-    const choice = data.choices && data.choices[0];
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
 
-    out = (choice && choice.message && choice.message.content) || "";
+      let sep;
+      while ((sep = buf.indexOf("\n\n")) !== -1) {
+        const raw = buf.slice(0, sep);
+        buf = buf.slice(sep + 2);
 
-    ntok = (data.usage && data.usage.completion_tokens) || 0;
+        if (!raw.startsWith("data:")) continue;
+        const payload = raw.slice(5).trim();
+        if (payload === "[DONE]") continue;
 
-    if (
-      (choice && choice.finish_reason === "error") ||
-      out.startsWith("ERR:")
-    ) {
-      failed = true;
+        const data = JSON.parse(payload);
+
+        if (data.finish_reason === "error") {
+          failed = true;
+          out = "ERR: " + (data.error || "engine error");
+          continue;
+        }
+
+        const usage = data.usage || {};
+        if (usage.prefill_ms) prefillMs = usage.prefill_ms;
+        if (usage.decode_ms) decodeMs = usage.decode_ms;
+        if (usage.completion_tokens) ntok = usage.completion_tokens;
+
+        const ch = data.choices && data.choices[0];
+        if (ch && typeof ch.delta === "string") {
+          out += ch.delta;
+          // Progressive render: rebuild the assistant body with the partial text,
+          // then re-attach the live cursor (renderAssistant clears children).
+          renderAssistant(a.body, out);
+          a.body.appendChild(cursor);
+        }
+      }
     }
-
   } catch (error) {
     out = "ERR: " + error.message;
     failed = true;
@@ -892,7 +924,7 @@ async function send() {
 
   save();
 
-  setStat(a.el, failed ? 0 : ntok, ms);
+  setStat(a.el, failed ? 0 : ntok, ms, failed ? 0 : prefillMs, failed ? 0 : decodeMs);
 
   scrollBottom();
   setBusy(false);

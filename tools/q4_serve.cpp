@@ -72,11 +72,11 @@ static bool read_number(const std::string& s, size_t& i, double& out) {
 }
 
 static bool parse_request(const std::string& line, std::string& prompt, std::vector<int>& ids,
-                          int& max_tokens, double& temperature) {
+                          int& max_tokens, double& temperature, bool& stream) {
     size_t i = 0; skip_ws(line, i);
     if (i >= line.size() || line[i] != '{') return false;
     ++i;
-    max_tokens = 64; temperature = 0.0;
+    max_tokens = 64; temperature = 0.0; stream = false;
     while (i < line.size()) {
         skip_ws(line, i);
         if (i < line.size() && line[i] == '}') { return true; }
@@ -88,6 +88,12 @@ static bool parse_request(const std::string& line, std::string& prompt, std::vec
         if (key == "prompt") { if (!read_string(line, i, prompt)) return false; }
         else if (key == "max_tokens") { double v; if (!read_number(line, i, v)) return false; max_tokens = (int)v; }
         else if (key == "temperature") { if (!read_number(line, i, temperature)) return false; }
+        else if (key == "stream") {
+            skip_ws(line, i);
+            if (i < line.size() && (line[i] == 't' || line[i] == 'T')) { stream = true; i += 4; }
+            else if (i < line.size() && (line[i] == 'f' || line[i] == 'F')) { stream = false; i += 5; }
+            else return false;
+        }
         else if (key == "ids") {
             if (i >= line.size() || line[i] != '[') return false;
             ++i;
@@ -184,8 +190,8 @@ int main(int argc, char** argv) {
         std::string line;
         while (std::getline(std::cin, line)) {
             if (line.empty()) continue;
-            std::string prompt; std::vector<int> ids; int max_tokens; double temperature;
-            if (!parse_request(line, prompt, ids, max_tokens, temperature)) {
+            std::string prompt; std::vector<int> ids; int max_tokens; double temperature; bool stream = false;
+            if (!parse_request(line, prompt, ids, max_tokens, temperature, stream)) {
                 printf("{\"error\":\"bad json\"}\n"); fflush(stdout); continue;
             }
             if (max_tokens < 0) max_tokens = 0;
@@ -193,7 +199,11 @@ int main(int argc, char** argv) {
             std::vector<int> seq;
             if (!ids.empty()) { seq = ids; }
             else if (!prompt.empty() && has_vocab) { seq = Vocab::encode(voc, prompt, true); }
-            if (seq.empty()) { printf("{\"text\":\"\",\"tokens\":0,\"finish_reason\":\"stop\"}\n"); fflush(stdout); continue; }
+            if (seq.empty()) {
+                if (stream) { printf("{\"done\":true,\"finish_reason\":\"stop\",\"tokens\":0,\"prefill_ms\":0.0,\"decode_ms\":0.0}\n"); fflush(stdout); }
+                else { printf("{\"text\":\"\",\"tokens\":0,\"finish_reason\":\"stop\"}\n"); fflush(stdout); }
+                continue;
+            }
 
             fw.reset();
             std::vector<int> out;
@@ -203,10 +213,33 @@ int main(int argc, char** argv) {
 
             // ---- Prefill: trunk + (if MTP) warm the draft KV over the SAME accepted prefix ----
             const float* lg = nullptr;
+            const auto t_prefill0 = std::chrono::steady_clock::now();
             for (int i = 0; i < n_prompt; ++i) {
                 lg = fw.step(seq[i]);
                 if (use_mtp) fw.mtp_step(seq[i], fw.trunk_res());  // discard draft logits; keeps mtp_pos_ == pos_
             }
+            const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_prefill0).count();
+            const auto t_decode0 = std::chrono::steady_clock::now();
+
+            // ---- Streaming: emit only the new byte-tail of the decoded text after each accepted token.
+            // Decoding the accumulated sequence keeps multi-byte UTF-8 boundaries correct. ----
+            std::string sent_prefix;
+            auto emit_delta = [&](void) {
+                if (!stream || !has_vocab) return;
+                const std::string full = Vocab::decode(voc, out, false);
+                std::string delta;
+                if (full.size() > sent_prefix.size() &&
+                    full.compare(0, sent_prefix.size(), sent_prefix) == 0) {
+                    delta = full.substr(sent_prefix.size());
+                } else {
+                    delta = full;
+                }
+                sent_prefix = full;
+                if (delta.empty()) return;
+                std::string d; json_escape(delta, d);
+                printf("{\"delta\":\"%s\",\"tokens\":1}\n", d.c_str());
+                fflush(stdout);
+            };
 
             if (use_mtp && temperature <= 0.0) {
                 // ---- MTP-1 speculative decode (greedy). Invariant: pos_ == mtp_pos_ == accepted length,
@@ -220,12 +253,14 @@ int main(int argc, char** argv) {
                     // verify position of t0 with the trunk
                     lg = fw.step(t0);
                     out.push_back(t0);
+                    emit_delta();
                     if ((int)out.size() >= max_tokens) break;
                     const int t0v = (int)(std::max_element(lg, lg + h.n_vocab) - lg);
                     if (t0v == t1) {
                         // accept the draft token too, then feed t1 to BOTH to restore the invariant
-                        if (eos >= 0 && t1 == eos) { finish = "eos"; out.push_back(t1); break; }
+                        if (eos >= 0 && t1 == eos) { finish = "eos"; out.push_back(t1); emit_delta(); break; }
                         out.push_back(t1);
+                        emit_delta();
                         lg = fw.step(t1);
                         fw.mtp_step(t1, fw.trunk_res());  // warm draft KV with accepted t1 (discard logits)
                     }
@@ -252,19 +287,27 @@ int main(int argc, char** argv) {
                         }
                         if (eos >= 0 && chosen == eos) { finish = "eos"; break; }
                         out.push_back(chosen);
+                        emit_delta();
                         if (step + 1 < total) seq.push_back(chosen);
                     }
                 }
             }
-            std::string esc;
-            if (has_vocab) {
-                std::string text = Vocab::decode(voc, out, false);
-                json_escape(text, esc);
-                printf("{\"text\":\"%s\",\"tokens\":%d,\"finish_reason\":\"%s\"}\n", esc.c_str(), (int)out.size(), finish.c_str());
+            const double decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_decode0).count();
+            if (stream && has_vocab) {
+                // Deltas already flushed per token; close the stream with the final usage line.
+                printf("{\"done\":true,\"finish_reason\":\"%s\",\"tokens\":%d,\"prefill_ms\":%.1f,\"decode_ms\":%.1f}\n",
+                       finish.c_str(), (int)out.size(), prefill_ms, decode_ms);
             } else {
-                std::string ids_s;
-                for (size_t k = 0; k < out.size(); ++k) { if (k) ids_s += ","; ids_s += std::to_string(out[k]); }
-                printf("{\"ids\":[%s],\"tokens\":%d,\"finish_reason\":\"%s\"}\n", ids_s.c_str(), (int)out.size(), finish.c_str());
+                std::string esc;
+                if (has_vocab) {
+                    std::string text = Vocab::decode(voc, out, false);
+                    json_escape(text, esc);
+                    printf("{\"text\":\"%s\",\"tokens\":%d,\"finish_reason\":\"%s\",\"prefill_ms\":%.1f,\"decode_ms\":%.1f}\n", esc.c_str(), (int)out.size(), finish.c_str(), prefill_ms, decode_ms);
+                } else {
+                    std::string ids_s;
+                    for (size_t k = 0; k < out.size(); ++k) { if (k) ids_s += ","; ids_s += std::to_string(out[k]); }
+                    printf("{\"ids\":[%s],\"tokens\":%d,\"finish_reason\":\"%s\",\"prefill_ms\":%.1f,\"decode_ms\":%.1f}\n", ids_s.c_str(), (int)out.size(), finish.c_str(), prefill_ms, decode_ms);
+                }
             }
             fflush(stdout);
             // GPU/VRAM usage after this request -> stderr (routed to Q4_LOG by app.py).

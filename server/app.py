@@ -86,6 +86,34 @@ def _ask(prompt, max_tokens, temperature):
         raise RuntimeError("bad engine response: %r" % resp[:200])
 
 
+def _ask_stream(prompt, max_tokens, temperature):
+    # Generator: yields parsed JSON objects from the daemon, one per emitted line.
+    # The daemon prints {"delta":...,"tokens":1} per token, then a final
+    # {"done":true,...} line carrying finish_reason + timings.
+    if _proc is None or _proc.poll() is not None:
+        rc = _proc.returncode if _proc else None
+        raise RuntimeError("engine daemon dead (rc=%s) | log tail: %s" % (rc, _tail()))
+    req = json.dumps({"prompt": prompt, "max_tokens": int(max_tokens),
+                      "temperature": float(temperature), "stream": True}, ensure_ascii=False)
+    try:
+        _proc.stdin.write(req + "\n")
+        _proc.stdin.flush()
+    except (BrokenPipeError, OSError):
+        raise RuntimeError("engine daemon closed the pipe | log tail: %s" % _tail())
+    while True:
+        resp = _proc.stdout.readline()
+        if not resp:
+            rc = _proc.poll()
+            raise RuntimeError("engine daemon produced no output (rc=%s) | log tail: %s" % (rc, _tail()))
+        try:
+            obj = json.loads(resp)
+        except ValueError:
+            raise RuntimeError("bad engine response: %r" % resp[:200])
+        yield obj
+        if obj.get("done"):
+            return
+
+
 def _chat_to_prompt(messages):
     # Qwen4 chat template: control tokens <|im_start|>/<|im_end|>.
     # Adjust if the GGUF ships an official chat_template.
@@ -99,7 +127,7 @@ def _chat_to_prompt(messages):
 
 
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, StreamingResponse
 
 app = FastAPI()
 _STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -148,16 +176,21 @@ async def completions(request: Request):
         text = res.get("text", "")
         finish = res.get("finish_reason", "max_tokens")
         ntok = res.get("tokens", 0)
+        prefill_ms = res.get("prefill_ms", 0.0)
+        decode_ms = res.get("decode_ms", 0.0)
     except Exception as e:
         text = "ERR: " + str(e)
         finish = "error"
         ntok = 0
+        prefill_ms = 0.0
+        decode_ms = 0.0
     return {
         "id": "cmp-1", "object": "completion", "model": _MODEL_ID,
         "choices": [{
             "index": 0, "finish_reason": finish, "text": text,
         }],
-        "usage": {"prompt_tokens": 0, "completion_tokens": ntok, "total_tokens": ntok},
+        "usage": {"prompt_tokens": 0, "completion_tokens": ntok, "total_tokens": ntok,
+                  "prefill_ms": prefill_ms, "decode_ms": decode_ms},
     }
 
 
@@ -167,22 +200,61 @@ async def chat(request: Request):
     messages = body.get("messages", [])
     max_tokens = body.get("max_tokens", 256)
     temperature = body.get("temperature", 0.0)
+    stream = bool(body.get("stream", False))
     prompt = _chat_to_prompt(messages)
+
+    if stream:
+        def _sse():
+            # OpenAI-style SSE chunks: delta content per token, then a final
+            # usage chunk carrying finish_reason + prefill/decode timings.
+            try:
+                _start()
+                for obj in _ask_stream(prompt, max_tokens, temperature):
+                    if obj.get("done"):
+                        payload = {
+                            "id": "chat-1", "object": "chat.completion", "model": _MODEL_ID,
+                            "choices": [],
+                            "usage": {"completion_tokens": obj.get("tokens", 0),
+                                      "prefill_ms": obj.get("prefill_ms", 0.0),
+                                      "decode_ms": obj.get("decode_ms", 0.0)},
+                            "finish_reason": obj.get("finish_reason", "max_tokens"),
+                        }
+                        yield "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+                        yield "data: [DONE]\n\n"
+                        return
+                    delta = obj.get("delta", "")
+                    chunk = {
+                        "id": "chat-1", "object": "chat.completion", "model": _MODEL_ID,
+                        "choices": [{"index": 0, "delta": delta}],
+                    }
+                    yield "data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n"
+            except Exception as e:
+                err = {"id": "chat-1", "object": "chat.completion", "model": _MODEL_ID,
+                       "choices": [], "finish_reason": "error", "error": str(e)}
+                yield "data: " + json.dumps(err, ensure_ascii=False) + "\n\n"
+                yield "data: [DONE]\n\n"
+        return StreamingResponse(_sse(), media_type="text/event-stream")
+
     try:
         _start()
         res = _ask(prompt, max_tokens, temperature)
         text = res.get("text", "")
         finish = res.get("finish_reason", "max_tokens")
         ntok = res.get("tokens", 0)
+        prefill_ms = res.get("prefill_ms", 0.0)
+        decode_ms = res.get("decode_ms", 0.0)
     except Exception as e:
         text = "ERR: " + str(e)
         finish = "error"
         ntok = 0
+        prefill_ms = 0.0
+        decode_ms = 0.0
     return {
         "id": "chat-1", "object": "chat.completion", "model": _MODEL_ID,
         "choices": [{
             "index": 0, "finish_reason": finish,
             "message": {"role": "assistant", "content": text},
         }],
-        "usage": {"prompt_tokens": 0, "completion_tokens": ntok, "total_tokens": ntok},
+        "usage": {"prompt_tokens": 0, "completion_tokens": ntok, "total_tokens": ntok,
+                  "prefill_ms": prefill_ms, "decode_ms": decode_ms},
     }
