@@ -14,7 +14,7 @@ import threading
 import subprocess
 
 _MODEL = os.environ.get("Q4_MODEL", "")
-_BIN = os.environ.get("Q4_SERVE_BIN", "./build/q4_serve")
+_BIN = os.environ.get("Q4_SERVE_BIN", "./build/q4_serve_cuda")
 _GPU = os.environ.get("Q4_GPU", "0") == "1"
 _CTX = int(os.environ.get("Q4_CTX", "2048"))
 _MODEL_ID = os.environ.get("Q4_MODEL_ID", "q4")
