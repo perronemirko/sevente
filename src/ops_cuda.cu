@@ -7,6 +7,7 @@
 // One block per output row; threads stride over K, warp+block reduce. Device dequant mirrors
 // dequant.cpp (CPU) exactly -> serve da oracolo numerico. C++14 / CUDA 12.8.
 #include "ops_cuda.h"
+#include "ops.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -151,20 +152,38 @@ void matvec_gpu(const TensorInfo& w, int64_t row0, int64_t nrows, const float* x
     if (type != 0 && type != 1 && type != 30 && type != 8 && type != 12 && type != 13 && type != 14 && type != 20)
         throw std::runtime_error("matvec_gpu: unsupported dtype " + std::to_string(type));
 
-    uint8_t* dw = nullptr; float* dx = nullptr, *dy = nullptr;
-    cuda_check(cudaMalloc((void**)&dw, (size_t)nrows * rb), "dw");
-    cuda_check(cudaMalloc((void**)&dx, (size_t)K * 4), "dx");
-    cuda_check(cudaMalloc((void**)&dy, (size_t)nrows * 4), "dy");
-    cudaMemcpy(dw, w.data + row0 * rb, (size_t)nrows * rb, cudaMemcpyHostToDevice);
+    // Persistent cached buffers (grow-only) + row tiling -> bounded peak GPU memory.
+    // The model is 36 GB > VRAM, so we never hold all weights on GPU: stream rows in batches.
+    static uint8_t* dw = nullptr; static float* dx = nullptr, *dy = nullptr;
+    static size_t cap_w = 0, cap_x = 0, cap_y = 0;
+    const size_t rb_sz = (size_t)rb;
+
+    // choose batch so that batch*rb + batch*4 + K*4 stays under a cap
+    const size_t CAP = 192ull << 20;   // 192 MB per-batch working set
+    size_t batch = (rb_sz > 0) ? (CAP / (rb_sz + 4)) : (size_t)nrows;
+    if (batch < 1) batch = 1;
+    if ((size_t)nrows < batch) batch = (size_t)nrows;
+
+    if (cap_w < batch * rb_sz) { if (dw) cudaFree(dw); cap_w = batch * rb_sz; cudaMalloc((void**)&dw, cap_w); }
+    if (cap_x < (size_t)K * 4) { if (dx) cudaFree(dx); cap_x = (size_t)K * 4; cudaMalloc((void**)&dx, cap_x); }
+    if (cap_y < batch * 4) { if (dy) cudaFree(dy); cap_y = batch * 4; cudaMalloc((void**)&dy, cap_y); }
+    if (!dw || !dx || !dy) throw std::runtime_error("matvec_gpu: cudaMalloc failed");
+
     cudaMemcpy(dx, x, (size_t)K * 4, cudaMemcpyHostToDevice);
-
     dim3 block(256);
-    dim3 grid((unsigned)nrows);
-    matvec_kernel<<<grid, block>>>(dw, rb, (int)K, dx, dy, type);
-    cuda_check(cudaGetLastError(), "launch");
-    cudaMemcpy(y, dy, (size_t)nrows * 4, cudaMemcpyDeviceToHost);
+    for (int64_t r0 = 0; r0 < nrows; r0 += (int64_t)batch) {
+        int64_t cnt = nrows - r0; if (cnt > (int64_t)batch) cnt = (int64_t)batch;
+        cudaMemcpy(dw, w.data + (row0 + r0) * rb, (size_t)cnt * rb_sz, cudaMemcpyHostToDevice);
+        matvec_kernel<<<dim3((unsigned)cnt), block>>>(dw, rb, (int)K, dx, dy, type);
+        cuda_check(cudaGetLastError(), "launch");
+        cudaMemcpy(y + r0, dy, (size_t)cnt * 4, cudaMemcpyDeviceToHost);
+    }
+}
 
-    cudaFree(dw); cudaFree(dx); cudaFree(dy);
+// Register the GPU impl so the SAME forward (ops.cpp matvec) dispatches to it.
+void register_gpu_matvec() {
+    g_use_gpu_matvec = true;
+    g_matvec_gpu_impl = &matvec_gpu;
 }
 
 }  // namespace q4

@@ -12,6 +12,12 @@
 
 namespace q4 {
 
+// Defaults for the runtime GPU switch (overridden by ops_cuda.cu when CUDA is linked).
+bool g_use_gpu_matvec = false;
+void (*g_matvec_gpu_impl)(const TensorInfo&, int64_t, int64_t, const float*, float*) = nullptr;
+// Weak no-op so CPU-only builds link; ops_cuda.cu provides the strong definition.
+__attribute__((weak)) void register_gpu_matvec() {}
+
 void rmsnorm(const float* x, const float* w, float* y, int n, float eps) {
     double ss = 0;
     for (int i = 0; i < n; ++i) ss += (double)x[i] * x[i];
@@ -48,6 +54,7 @@ std::vector<float> load_f32(const TensorInfo& t) {
 }
 
 void matvec(const TensorInfo& w, int64_t row0, int64_t nrows, const float* x, float* y) {
+    if (g_use_gpu_matvec && g_matvec_gpu_impl) { g_matvec_gpu_impl(w, row0, nrows, x, y); return; }
     const int64_t K = w.ne[0];
     const int64_t total = w.nelems() / K;
     if (row0 < 0 || nrows < 0 || row0 + nrows > total) throw std::runtime_error("matvec fuori range: " + w.name);
