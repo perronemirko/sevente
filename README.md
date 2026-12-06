@@ -51,6 +51,11 @@ python3 tools/trace_to_npz.py /tmp/tr 40 8     # -> /tmp/tr.npz per expert_polic
 cmake -S . -B build_cuda -DQ4_CUDA=ON && cmake --build build_cuda --target test_cuda_matvec -j
 ./build_cuda/test_cuda_matvec models/.../Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 # -> 8 dtype GPU matvec == CPU a 1e-7 (0 fails)
+
+# full inference with matvec on GPU (--gpu): SAME forward, weights streamed from mmap
+cmake --build build_cuda --target run_cpu_cuda -j
+./build_cuda/run_cpu_cuda models/.../Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --prompt "The capital of France is" --n 8 --detok --gpu
+# -> gen (text):  Paris. The capital of France is not   (== CPU, top-5 identical)
 ```
 NOTE: model 36 GB > 23 GB VRAM -> full forward su GPU NO fit. Fase 4 = kerneli correct +
 validated vs CPU; full GPU forward serve expert streaming (upload 1 expert at a time) ou
