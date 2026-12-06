@@ -11,6 +11,7 @@ Engine C++17/CUDA da zero per Qwen4-35B-A3B (GGUF Unsloth UD-Q4_K_XL). Stato: **
 | `src/ops.*` | rmsnorm, l2norm, softmax, matvec quantizzato (OpenMP), RoPE | |
 | `src/forward_cpu.*` | forward FP32 un token alla volta: HC, DeltaNet, full attention, MoE, PLE, logits | = numpy a 1e-6 sul mini-modello |
 | `src/tokenizer.*` | tokenizer + detokenizer da GGUF: BPE GPT-2 byte-level (Ġ=space, byte-fallback sui 256 byte, NO `<0xNN>`), regex pre-tokenizer GPT-2, special `<\|...\|>` | round-trip 0 fails sul GGUF reale; id "hello"=14556 |
+| `src/ops_cuda.*` | kernel CUDA (RTX 4090 / CC 8.9): matvec dequantizate on-the-fly (F32/F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL), block-per-row + warp reduce | = CPU matvec a 1e-7 sul GGUF reale (0 fails, 8 dtype) |
 | `tools/run_cpu.cpp` | inferenza su `--prompt` text (via tokenizer) ou id (`--ids`); `--detok` stampat i generated token su text; `--trace` registra routing | coherent sentence sul GGUF reale |
 | `tests/gen_mini_model.py` + `tests/test_forward.cpp` | mini-modello GGUF casuale + riferimento numpy indipendente | |
 | `ref/FORMULE.md` | formule del forward lette da `qwen4exp.cpp` di llama.cpp | da confermare numericamente |
@@ -45,5 +46,16 @@ python3 tools/trace_to_npz.py /tmp/tr 40 8     # -> /tmp/tr.npz per expert_polic
 ./build/test_tokenizer models/.../Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf   # round-trip, 0 fails
 ```
 
+## Build CUDA (Fase 4: kernel RTX 4090 / CC 8.9)
+```bash
+cmake -S . -B build_cuda -DQ4_CUDA=ON && cmake --build build_cuda --target test_cuda_matvec -j
+./build_cuda/test_cuda_matvec models/.../Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+# -> 8 dtype GPU matvec == CPU a 1e-7 (0 fails)
+```
+NOTE: model 36 GB > 23 GB VRAM -> full forward su GPU NO fit. Fase 4 = kerneli correct +
+validated vs CPU; full GPU forward serve expert streaming (upload 1 expert at a time) ou
+quantizate su GPU.
+
 ## Prossimo passo
-Confronto con llama.cpp sul modello reale (stessi id, stessi top-5), poi Fase 4: kernel CUDA.
+Confronto top-5 vs llama.cpp sul modello reale, then integrate matvec_gpu inside forward (expert
+streaming), then rmsnorm/softmax/rope CUDA.

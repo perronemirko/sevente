@@ -11,7 +11,7 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# CUDA si abilita dalla Fase 1 dei kernel: cmake -DQ4_CUDA=ON
+# CUDA si abilita dalla Fase 4 dei kernel: cmake -DQ4_CUDA=ON
 option(Q4_CUDA "Abilita i kernel CUDA" OFF)
 if(Q4_CUDA)
   enable_language(CUDA)
@@ -44,3 +44,13 @@ target_link_libraries(test_forward q4core)
 
 add_executable(test_tokenizer tests/test_tokenizer.cpp)
 target_link_libraries(test_tokenizer q4core)
+
+# Fase 4: kernel CUDA (RTX 4090 / CC 8.9). cmake -DQ4_CUDA=ON
+if(Q4_CUDA)
+  add_library(q4cuda STATIC src/ops_cuda.cu)
+  set_property(TARGET q4cuda PROPERTY CUDA_STANDARD 14)
+  set_property(TARGET q4cuda PROPERTY CUDA_ARCHITECTURES 89)
+  target_include_directories(q4cuda PUBLIC src)
+  add_executable(test_cuda_matvec tests/test_cuda_matvec.cpp)
+  target_link_libraries(test_cuda_matvec q4core q4cuda)
+endif()

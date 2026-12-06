@@ -1,0 +1,170 @@
+// AATEL ANTI-AI TRAINING Ethical License (aatel) v2.1
+// Copyright (c) 2026 Mirko Perrone
+// Full text + terms: see LICENSE (aatel.org mirko perrone)
+// NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
+//
+// ops_cuda.cu - kernel CUDA (RTX 4090 / CC 8.9) per la matvec dequantizate on-the-fly.
+// One block per output row; threads stride over K, warp+block reduce. Device dequant mirrors
+// dequant.cpp (CPU) exactly -> serve da oracolo numerico. C++14 / CUDA 12.8.
+#include "ops_cuda.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+namespace q4 {
+
+__host__ __device__ static inline float fp16d(unsigned short h) {
+    const unsigned sign = (unsigned)(h & 0x8000) << 16;
+    unsigned exp = (h >> 10) & 0x1F;
+    unsigned man = h & 0x3FF;
+    unsigned u;
+    if (exp == 0) {
+        if (man == 0) u = sign;
+        else {
+            exp = 127 - 15 + 1;
+            while (!(man & 0x400)) { man <<= 1; --exp; }
+            man &= 0x3FF;
+            u = sign | (exp << 23) | (man << 13);
+        }
+    } else if (exp == 31) {
+        u = sign | 0x7F800000u | (man << 13);
+    } else {
+        u = sign | ((exp + 127 - 15) << 23) | (man << 13);
+    }
+    float f;
+    __builtin_memcpy(&f, &u, 4);
+    return f;
+}
+__host__ __device__ static inline float bf16d(unsigned short h) {
+    unsigned u = (unsigned)h << 16;
+    float f;
+    __builtin_memcpy(&f, &u, 4);
+    return f;
+}
+
+__constant__ int8_t kq4[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+
+// scale/min for Q4_K/Q5_K (get_scale_min_k4)
+__host__ __device__ static inline void scale_min_k4(int j, const uint8_t* q, unsigned char* d, unsigned char* m) {
+    if (j < 4) { *d = q[j] & 63; *m = q[j + 4] & 63; }
+    else { *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); *m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
+}
+
+// Dequant element i of a row of the given type. row = pointer to start of the row bytes.
+__device__ __forceinline__ float deq_elem(int type, const uint8_t* row, int64_t i) {
+    switch (type) {
+        case 0: return ((const float*)row)[i];                       // F32
+        case 1: return fp16d(((const unsigned short*)row)[i]);       // F16
+        case 30: return bf16d(((const unsigned short*)row)[i]);      // BF16
+        case 8: {                                                    // Q8_0
+            int64_t b = i / 32; int j = (int)(i % 32);
+            const uint8_t* x = row + b * 34;
+            return fp16d(*(const unsigned short*)x) * (float)((int8_t)x[2 + j]);
+        }
+        case 20: {                                                   // IQ4_NL
+            int64_t b = i / 32; int j = (int)(i % 32);
+            const uint8_t* x = row + b * 18;
+            const uint8_t* qs = x + 2;
+            int idx = (j < 16) ? (qs[j] & 0xF) : (qs[j - 16] >> 4);
+            return fp16d(*(const unsigned short*)x) * (float)kq4[idx];
+        }
+        case 12: {                                                   // Q4_K
+            int64_t b = i / 256; int j = (int)(i % 256);
+            const uint8_t* x = row + b * 144;
+            const float d = fp16d(*(const unsigned short*)x), mn = fp16d(*(const unsigned short*)(x + 2));
+            const uint8_t* sc = x + 4; const uint8_t* q = x + 16;
+            int sub = j / 64, within = j % 64;
+            unsigned char s, m; scale_min_k4(sub * 2 + (within >= 32 ? 1 : 0), sc, &s, &m);
+            const float dd = d * s, mm = mn * m;
+            int l = within % 32; const uint8_t* qq = q + sub * 32;
+            int nib = (within < 32) ? (qq[l] & 0xF) : (qq[l] >> 4);
+            return dd * (float)nib - mm;
+        }
+        case 13: {                                                   // Q5_K
+            int64_t b = i / 256; int j = (int)(i % 256);
+            const uint8_t* x = row + b * 176;
+            const float d = fp16d(*(const unsigned short*)x), mn = fp16d(*(const unsigned short*)(x + 2));
+            const uint8_t* sc = x + 4; const uint8_t* qh = x + 16; const uint8_t* ql = x + 48;
+            int sub = j / 64, within = j % 64;
+            unsigned char s, m; scale_min_k4(sub * 2 + (within >= 32 ? 1 : 0), sc, &s, &m);
+            const float dd = d * s, mm = mn * m;
+            int l = within % 32; const uint8_t* qq = ql + sub * 32;
+            int hi = (within < 32) ? 0 : 1;
+            int low = (hi == 0) ? (qq[l] & 0xF) : (qq[l] >> 4);
+            unsigned u = (hi == 0) ? (1u << (sub * 2)) : (2u << (sub * 2));
+            int extra = (qh[l] & u) ? 16 : 0;
+            return dd * (float)(low + extra) - mm;
+        }
+        case 14: {                                                   // Q6_K
+            int64_t b = i / 256; int j = (int)(i % 256);
+            const uint8_t* x = row + b * 210;
+            const uint8_t* ql = x; const uint8_t* qh = x + 128; const int8_t* sc = (const int8_t*)(x + 192);
+            const float d = fp16d(*(const unsigned short*)(x + 208));
+            int nn = j / 128, rem = j % 128;
+            int slot = rem / 32, l = rem % 32;
+            int is = l / 16;
+            const uint8_t* qlb = ql + nn * 64; const uint8_t* qhb = qh + nn * 32;
+            int q;
+            if (slot == 0) q = (int)((qlb[l] & 0xF) | (((qhb[l] >> 0) & 3) << 4)) - 32;
+            else if (slot == 1) q = (int)((qlb[l + 32] & 0xF) | (((qhb[l] >> 2) & 3) << 4)) - 32;
+            else if (slot == 2) q = (int)((qlb[l] >> 4) | (((qhb[l] >> 4) & 3) << 4)) - 32;
+            else q = (int)((qlb[l + 32] >> 4) | (((qhb[l] >> 6) & 3) << 4)) - 32;
+            return d * (float)sc[nn * 8 + is + slot * 2] * (float)q;
+        }
+        default: return 0.0f;
+    }
+}
+
+// One block per row. Threads stride over K, accumulate dot, reduce.
+__global__ void matvec_kernel(const uint8_t* wdata, int64_t row_bytes, int K,
+                              const float* x, float* y, int type) {
+    int r = blockIdx.x;
+    const uint8_t* row = wdata + (int64_t)r * row_bytes;
+    float acc = 0.0f;
+    for (int k = threadIdx.x; k < K; k += blockDim.x) {
+        acc += deq_elem(type, row, k) * x[k];
+    }
+    // warp reduce
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    __shared__ float warp[32];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) warp[wid] = acc;
+    __syncthreads();
+    if (wid == 0) {
+        acc = (threadIdx.x < (blockDim.x >> 5)) ? warp[threadIdx.x] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (threadIdx.x == 0) y[r] = acc;
+    }
+}
+
+static void cuda_check(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) { fprintf(stderr, "CUDA %s: %s\n", what, cudaGetErrorString(e)); throw std::runtime_error("cuda error"); }
+}
+
+void matvec_gpu(const TensorInfo& w, int64_t row0, int64_t nrows, const float* x, float* y) {
+    const int64_t K = w.ne[0];
+    const int64_t total = w.nelems() / K;
+    if (row0 < 0 || nrows < 0 || row0 + nrows > total) throw std::runtime_error("matvec_gpu out of range: " + w.name);
+    const int64_t rb = dtype_row_bytes(w.type, K);
+    const int type = (int)w.type;
+    if (type != 0 && type != 1 && type != 30 && type != 8 && type != 12 && type != 13 && type != 14 && type != 20)
+        throw std::runtime_error("matvec_gpu: unsupported dtype " + std::to_string(type));
+
+    uint8_t* dw = nullptr; float* dx = nullptr, *dy = nullptr;
+    cuda_check(cudaMalloc((void**)&dw, (size_t)nrows * rb), "dw");
+    cuda_check(cudaMalloc((void**)&dx, (size_t)K * 4), "dx");
+    cuda_check(cudaMalloc((void**)&dy, (size_t)nrows * 4), "dy");
+    cudaMemcpy(dw, w.data + row0 * rb, (size_t)nrows * rb, cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, x, (size_t)K * 4, cudaMemcpyHostToDevice);
+
+    dim3 block(256);
+    dim3 grid((unsigned)nrows);
+    matvec_kernel<<<grid, block>>>(dw, rb, (int)K, dx, dy, type);
+    cuda_check(cudaGetLastError(), "launch");
+    cudaMemcpy(y, dy, (size_t)nrows * 4, cudaMemcpyDeviceToHost);
+
+    cudaFree(dw); cudaFree(dx); cudaFree(dy);
+}
+
+}  // namespace q4
