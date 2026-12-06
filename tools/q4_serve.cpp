@@ -222,6 +222,15 @@ int main(int argc, char** argv) {
                 printf("{\"ids\":[%s],\"tokens\":%d,\"finish_reason\":\"%s\"}\n", ids_s.c_str(), (int)out.size(), finish.c_str());
             }
             fflush(stdout);
+            // GPU/VRAM usage after this request -> stderr (routed to Q4_LOG by app.py).
+            if (gpu) {
+                size_t pinned = 0, freeb = 0, total = 0;
+                gpu_stats(&pinned, &freeb, &total);
+                const double MB = 1048576.0;
+                fprintf(stderr, "[gpu] pinned=%.1fMB free=%.1fMB total=%.1fMB used=%.1fMB\n",
+                        pinned / MB, freeb / MB, total / MB, (total - freeb) / MB);
+                fflush(stderr);
+            }
         }
     } catch (const std::exception& e) {
         fprintf(stderr, "ERRORE: %s\n", e.what());

@@ -17,6 +17,12 @@ bool g_use_gpu_matvec = false;
 void (*g_matvec_gpu_impl)(const TensorInfo&, int64_t, int64_t, const float*, float*) = nullptr;
 // Weak no-op so CPU-only builds link; ops_cuda.cu provides the strong definition.
 __attribute__((weak)) void register_gpu_matvec() {}
+// Weak no-op so CPU-only builds link; ops_cuda.cu provides the strong definition.
+__attribute__((weak)) void gpu_stats(size_t* pinned, size_t* free, size_t* total) {
+    if (pinned) *pinned = 0;
+    if (free) *free = 0;
+    if (total) *total = 0;
+}
 
 void rmsnorm(const float* x, const float* w, float* y, int n, float eps) {
     double ss = 0;

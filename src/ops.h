@@ -38,6 +38,10 @@ extern bool g_use_gpu_matvec;
 extern void (*g_matvec_gpu_impl)(const TensorInfo&, int64_t, int64_t, const float*, float*);
 void register_gpu_matvec();  // defined in ops_cuda.cu (no-op if CUDA not linked)
 
+// Report GPU memory: pinned weight-cache bytes + cudaMemGetInfo free/total.
+// No-op (zeros) if CUDA not linked. Pointers must be non-null.
+void gpu_stats(size_t* pinned, size_t* free, size_t* total);
+
 // RoPE stile NEOX sulle prime n_dims dimensioni (coppie (i, i + n_dims/2)); con soli token di testo
 // l'IMRoPE di Qwen coincide con questo (le posizioni delle sezioni t/h/w sono uguali).
 void rope_neox(float* v, int n_dims, int pos, float base);

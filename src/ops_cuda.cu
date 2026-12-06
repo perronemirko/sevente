@@ -291,4 +291,13 @@ void register_gpu_matvec() {
     g_matvec_gpu_impl = &matvec_gpu;
 }
 
+// Report GPU memory: pinned weight-cache bytes + cudaMemGetInfo free/total.
+void gpu_stats(size_t* pinned, size_t* free, size_t* total) {
+    if (pinned) *pinned = wcache_bytes;
+    size_t t = 0, f = 0;
+    cudaMemGetInfo(&f, &t);
+    if (free) *free = f;
+    if (total) *total = t;
+}
+
 }  // namespace q4
