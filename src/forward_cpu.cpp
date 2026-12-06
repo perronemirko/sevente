@@ -48,6 +48,35 @@ CpuForward::CpuForward(const Model& m, int max_ctx) : m_(m), h_(m.hp), max_ctx_(
         ple_emb_.assign((size_t)h_.ple_head_dim * h_.ple_n_heads, 0.0f);
     }
     res_.assign(HC_, 0.0f);
+
+    // MTP draft block: il = n_layer (present only if the model ships nextn_predict_layers >= 1).
+    if (h_.n_nextn > 0 && h_.n_layer_all > h_.n_layer &&
+        m_.layers[h_.n_layer].nextn_eh_proj && m_.layers[h_.n_layer].nextn_enorm &&
+        m_.layers[h_.n_layer].nextn_hnorm && m_.layers[h_.n_layer].nextn_hc_head_norm) {
+        mtp_il_ = h_.n_layer;
+        m_kc_.assign((size_t)max_ctx_ * kvd_, 0.0f);
+        m_vc_.assign((size_t)max_ctx_ * kvd_, 0.0f);
+        m_res_.assign(HC_, 0.0f);
+        m_cur_.assign(E_, 0.0f);
+        m_blk_.assign(E_, 0.0f);
+        m_inj_.assign(h_.hc, 0.0f);
+        m_eh_.assign(2 * E_, 0.0f);
+        m_hn_.assign(HC_, 0.0f);
+        m_en_.assign(E_, 0.0f);
+        m_qf_.assign(2 * qh_, 0.0f);
+        m_q_.assign(qh_, 0.0f);
+        m_gate_.assign(qh_, 0.0f);
+        m_kraw_.assign(kvd_, 0.0f);
+        m_vraw_.assign(kvd_, 0.0f);
+        m_att_.assign(qh_, 0.0f);
+        m_sc_.assign((size_t)max_ctx_ + 1, 0.0f);
+        m_probs_.assign(h_.n_expert, 0.0f);
+        m_g_.assign(h_.n_ff_exp, 0.0f);
+        m_u_.assign(h_.n_ff_exp, 0.0f);
+        m_o_.assign(E_, 0.0f);
+        m_gs_.assign(h_.n_ff_shexp, 0.0f);
+        m_us_.assign(h_.n_ff_shexp, 0.0f);
+    }
 }
 
 void CpuForward::reset() {
@@ -56,6 +85,7 @@ void CpuForward::reset() {
     for (auto& v : conv_st_) std::fill(v.begin(), v.end(), 0.0f);
     for (auto& v : ssm_st_) std::fill(v.begin(), v.end(), 0.0f);
     std::fill(ple_hist_.begin(), ple_hist_.end(), 0.0f);
+    mtp_reset();
 }
 
 // ------------------------------------------------------------------ hyper-connections
@@ -367,6 +397,130 @@ const float* CpuForward::step(int token) {
     prev1_ = token;
     ++pos_;
     return logits.data();
+}
+
+// ------------------------------------------------------------------ MTP draft block (speculative)
+void CpuForward::mtp_reset() {
+    mtp_pos_ = 0;
+    std::fill(m_kc_.begin(), m_kc_.end(), 0.0f);
+    std::fill(m_vc_.begin(), m_vc_.end(), 0.0f);
+}
+
+// Draft forward = ONE block il = n_layer (full attention + MoE), fed by [enorm(tok_embd) ; hnorm(res_hc)]
+// -> eh_proj. Mirrors ref/qwen4exp.cpp graph_mtp. Uses the DRAFT KV cache (m_kc_/m_vc_) at mtp_pos_,
+// independent of the trunk. Returns draft logits [n_vocab]. Does NOT touch trunk state.
+const float* CpuForward::mtp_step(int token, const float* trunk_res_hc) {
+    if (mtp_il_ < 0) throw std::runtime_error("MTP block absent (model without nextn_predict_layers)");
+    if (token < 0 || token >= h_.n_vocab) throw std::runtime_error("mtp token fuori vocabolario");
+    if (mtp_pos_ >= max_ctx_) throw std::runtime_error("mtp context full");
+    const Layer& L = m_.layers[mtp_il_];
+    const int hc = h_.hc, E = E_, HC = HC_;
+
+    // e_norm = rmsnorm(tok_embd[token], enorm), broadcast over hc streams
+    std::vector<float> emb(E);
+    dequant_tensor_row(*m_.tok_embd, token, emb.data());
+    rmsnorm(emb.data(), f32_data(L.nextn_enorm), m_en_.data(), E, h_.rms_eps);
+
+    // h_norm = single RMS over the whole hc*n_embd trunk residual (not per stream)
+    rmsnorm(trunk_res_hc, f32_data(L.nextn_hnorm), m_hn_.data(), HC, h_.rms_eps);
+
+    // res_hc[s] = eh_proj @ [e_norm ; h_norm_s]  (one matmul per stream)
+    for (int s = 0; s < hc; ++s) {
+        std::copy(m_en_.begin(), m_en_.end(), m_eh_.begin());
+        std::copy(m_hn_.begin() + (size_t)s * E, m_hn_.begin() + (size_t)(s + 1) * E, m_eh_.begin() + E);
+        matvec(*L.nextn_eh_proj, 0, E, m_eh_.data(), m_res_.data() + (size_t)s * E);
+    }
+
+    // attention mix + full attention (draft cache) + combine
+    hc_mix(m_res_.data(), L.hc_attn_norm, L.hc_attn_down_inject, nullptr, L.hc_attn_up, m_cur_.data(), m_inj_.data());
+    {
+        const int D = h_.head_dim, nh = h_.n_head, nkv = h_.n_head_kv;
+        const int pos = mtp_pos_;
+        matvec(*L.attn_q, 0, 2 * qh_, m_cur_.data(), m_qf_.data());
+        const float* qn = f32_data(L.attn_q_norm);
+        for (int hh = 0; hh < nh; ++hh) {
+            rmsnorm(m_qf_.data() + (size_t)hh * 2 * D, qn, m_q_.data() + (size_t)hh * D, D, h_.rms_eps);
+            std::copy(m_qf_.begin() + (size_t)hh * 2 * D + D, m_qf_.begin() + (size_t)hh * 2 * D + 2 * D, m_gate_.begin() + (size_t)hh * D);
+            rope_neox(m_q_.data() + (size_t)hh * D, h_.rope_dim, pos, h_.rope_base);
+        }
+        matvec(*L.attn_k, 0, kvd_, m_cur_.data(), m_kraw_.data());
+        matvec(*L.attn_v, 0, kvd_, m_cur_.data(), m_vraw_.data());
+        float* kcache = m_kc_.data() + (size_t)pos * kvd_;
+        float* vcache = m_vc_.data() + (size_t)pos * kvd_;
+        const float* kn = f32_data(L.attn_k_norm);
+        for (int hh = 0; hh < nkv; ++hh) {
+            rmsnorm(m_kraw_.data() + (size_t)hh * D, kn, kcache + (size_t)hh * D, D, h_.rms_eps);
+            rope_neox(kcache + (size_t)hh * D, h_.rope_dim, pos, h_.rope_base);
+        }
+        std::copy(m_vraw_.begin(), m_vraw_.end(), vcache);
+        const float scale = 1.0f / std::sqrt((float)D);
+        const int group = nh / nkv;
+        for (int hh = 0; hh < nh; ++hh) {
+            const int kh = hh / group;
+            const float* qv = m_q_.data() + (size_t)hh * D;
+            for (int t = 0; t <= pos; ++t) {
+                const float* kt = m_kc_.data() + (size_t)t * kvd_ + (size_t)kh * D;
+                float a = 0;
+                for (int d = 0; d < D; ++d) a += qv[d] * kt[d];
+                m_sc_[t] = a * scale;
+            }
+            softmax_inplace(m_sc_.data(), pos + 1);
+            float* o = m_att_.data() + (size_t)hh * D;
+            std::fill(o, o + D, 0.0f);
+            for (int t = 0; t <= pos; ++t) {
+                const float* vt = m_vc_.data() + (size_t)t * kvd_ + (size_t)kh * D;
+                for (int d = 0; d < D; ++d) o[d] += m_sc_[t] * vt[d];
+            }
+            for (int d = 0; d < D; ++d) o[d] *= sigmoidf_(m_gate_[(size_t)hh * D + d]);
+        }
+        matvec(*L.attn_output, 0, E, m_att_.data(), m_blk_.data());
+    }
+    hc_combine(m_blk_.data(), m_inj_.data());
+
+    // ffn mix + MoE (draft) + combine
+    hc_mix(m_res_.data(), L.hc_ffn_norm, L.hc_ffn_down_inject, nullptr, L.hc_ffn_up, m_cur_.data(), m_inj_.data());
+    {
+        const int NE = h_.n_expert, K = h_.n_expert_used, FF = h_.n_ff_exp;
+        matvec(*L.ffn_gate_inp, 0, NE, m_cur_.data(), m_probs_.data());
+        softmax_inplace(m_probs_.data(), NE);
+        std::vector<int> order(NE);
+        std::iota(order.begin(), order.end(), 0);
+        std::partial_sort(order.begin(), order.begin() + K, order.end(), [&](int a, int b) {
+            return m_probs_[a] > m_probs_[b] || (m_probs_[a] == m_probs_[b] && a < b);
+        });
+        std::fill(m_blk_.begin(), m_blk_.end(), 0.0f);
+        float sum = 0;
+        for (int i = 0; i < K; ++i) sum += m_probs_[order[i]];
+        sum = std::max(sum, 6.103515625e-5f);
+        for (int i = 0; i < K; ++i) {
+            const int64_t e = order[i];
+            const float w = m_probs_[order[i]] / sum;
+            matvec(*L.ffn_gate_exps, e * FF, FF, m_cur_.data(), m_g_.data());
+            matvec(*L.ffn_up_exps, e * FF, FF, m_cur_.data(), m_u_.data());
+            for (int j = 0; j < FF; ++j) m_g_[j] = siluf_(m_g_[j]) * m_u_[j];
+            matvec(*L.ffn_down_exps, e * E, E, m_g_.data(), m_o_.data());
+            for (int d = 0; d < E; ++d) m_blk_[d] += w * m_o_[d];
+        }
+        const int FS = h_.n_ff_shexp;
+        matvec(*L.ffn_gate_shexp, 0, FS, m_cur_.data(), m_gs_.data());
+        matvec(*L.ffn_up_shexp, 0, FS, m_cur_.data(), m_us_.data());
+        for (int j = 0; j < FS; ++j) m_gs_[j] = siluf_(m_gs_[j]) * m_us_[j];
+        matvec(*L.ffn_down_shexp, 0, E, m_gs_.data(), m_o_.data());
+        float sg = 0;
+        matvec(*L.ffn_gate_inp_shexp, 0, 1, m_cur_.data(), &sg);
+        sg = sigmoidf_(sg);
+        for (int d = 0; d < E; ++d) m_blk_[d] += m_o_[d] * sg;
+    }
+    hc_combine(m_blk_.data(), m_inj_.data());
+
+    // head mix (hc_head_norm/down/up) -> cur -> logits
+    hc_mix(m_res_.data(), L.nextn_hc_head_norm, nullptr, L.nextn_hc_head_down, L.nextn_hc_head_up, m_cur_.data(), nullptr);
+    static thread_local std::vector<float> mlg;
+    mlg.assign((size_t)h_.n_vocab, 0.0f);
+    matvec(m_.output ? *m_.output : *m_.tok_embd, 0, h_.n_vocab, m_cur_.data(), mlg.data());
+
+    ++mtp_pos_;
+    return mlg.data();
 }
 
 }  // namespace q4

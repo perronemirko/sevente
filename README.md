@@ -58,6 +58,22 @@ cmake --build build_cuda --target run_cpu_cuda -j
 # -> gen (text):  Paris. The capital of France is not   (== CPU, top-5 identical)
 ```
 
+## MTP speculative decoding (`--mtp`)
+The model ships an MTP draft block (`nextn_predict_layers>=1`, block `il=n_layer`). `q4_serve --mtp`
+runs MTP-1 speculation (greedy): trunk proposes `t0`, the draft block proposes `t1` from the trunk
+residual, the trunk verifies `t0`; if `t0`'s own top-1 equals `t1` we accept both. The draft KV cache
+is kept aligned with the accepted prefix (warmed during prefill). Correct by construction: output is
+identical to plain greedy decode, only faster when the draft agrees. Falls back to plain decode if the
+GGUF has no MTP block or `temperature>0`.
+```bash
+./build_cuda/q4_serve_cuda models/.../...-00001-of-00002.gguf --gpu --mtp
+```
+
+## GPU throughput (sync collapse)
+`ops_cuda.cu` resident path now launches ALL rows of a tensor in ONE kernel (grid=nrows) and does a
+SINGLE D2H copy, instead of one launch+sync per 192MB tile. The per-tile device sync was the dominant
+decode cost (~2560 syncs/token). Streaming fallback still tiles (weights not resident).
+
 ## VRAM-max (resident weight cache, strategy A)
 `ops_cuda.cu` now pins weights **compressed** on the GPU (kernel dequantizes on the fly) under a byte budget,
 so the H2D weight copy is skipped on a cache hit. Tier 0 (shared expert, norms, attention, output proj) = always

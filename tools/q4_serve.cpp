@@ -143,10 +143,12 @@ int main(int argc, char** argv) {
     std::string path = argv[1];
     int ctx = 2048;
     bool gpu = false;
+    bool mtp = false;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--ctx" && i + 1 < argc) ctx = atoi(argv[++i]);
         else if (a == "--gpu") gpu = true;
+        else if (a == "--mtp") mtp = true;
     }
 
     GGUFFile* g = nullptr;
@@ -161,6 +163,9 @@ int main(int argc, char** argv) {
         catch (const std::exception& e) { fprintf(stderr, "WARN vocab absent: %s\n", e.what()); }
         if (gpu) { register_gpu_matvec(); }
         CpuForward fw(m, ctx);
+        // MTP speculative decoding requires the model to ship the draft block.
+        bool use_mtp = mtp && fw.mtp_available();
+        if (mtp && !use_mtp) fprintf(stderr, "WARN: --mtp requested but model has no MTP block; using plain decode\n");
 
         std::random_device rd;
         std::mt19937 mt(rd());
@@ -185,30 +190,63 @@ int main(int argc, char** argv) {
 
             fw.reset();
             std::vector<int> out;
-            const int total = (int)seq.size() + std::max(max_tokens - 1, 0);
             const int eos = h.eos_id;
-            int next_tok = -1;
             std::string finish = "max_tokens";
-            for (int step = 0; step < total; ++step) {
-                const float* lg = fw.step(seq[step]);
-                if (step >= (int)seq.size() - 1) {
-                    int chosen;
-                    if (temperature <= 0.0) {
-                        chosen = (int)(std::max_element(lg, lg + h.n_vocab) - lg);
-                    } else {
-                        double mx = -1e30;
-                        for (int v = 0; v < h.n_vocab; ++v) if (lg[v] > mx) mx = lg[v];
-                        std::vector<float> p(h.n_vocab);
-                        double sum = 0.0;
-                        for (int v = 0; v < h.n_vocab; ++v) { p[v] = (float)std::exp((double)(lg[v] - mx) / temperature); sum += p[v]; }
-                        float r = dist(mt) * (float)sum;
-                        double acc = 0.0; chosen = h.n_vocab - 1;
-                        for (int v = 0; v < h.n_vocab; ++v) { acc += p[v]; if (acc >= r) { chosen = v; break; } }
+            const int n_prompt = (int)seq.size();
+
+            // ---- Prefill: trunk + (if MTP) warm the draft KV over the SAME accepted prefix ----
+            const float* lg = nullptr;
+            for (int i = 0; i < n_prompt; ++i) {
+                lg = fw.step(seq[i]);
+                if (use_mtp) fw.mtp_step(seq[i], fw.trunk_res());  // discard draft logits; keeps mtp_pos_ == pos_
+            }
+
+            if (use_mtp && temperature <= 0.0) {
+                // ---- MTP-1 speculative decode (greedy). Invariant: pos_ == mtp_pos_ == accepted length,
+                // both KV caches hold K/V for the accepted tokens at matching positions. ----
+                while ((int)out.size() < max_tokens && lg) {
+                    const int t0 = (int)(std::max_element(lg, lg + h.n_vocab) - lg);
+                    if (eos >= 0 && t0 == eos) { finish = "eos"; break; }
+                    // draft the next token from t0 using the current trunk residual
+                    const float* dl = fw.mtp_step(t0, fw.trunk_res());
+                    const int t1 = (int)(std::max_element(dl, dl + h.n_vocab) - dl);
+                    // verify position of t0 with the trunk
+                    lg = fw.step(t0);
+                    out.push_back(t0);
+                    if ((int)out.size() >= max_tokens) break;
+                    const int t0v = (int)(std::max_element(lg, lg + h.n_vocab) - lg);
+                    if (t0v == t1) {
+                        // accept the draft token too, then feed t1 to BOTH to restore the invariant
+                        if (eos >= 0 && t1 == eos) { finish = "eos"; out.push_back(t1); break; }
+                        out.push_back(t1);
+                        lg = fw.step(t1);
+                        fw.mtp_step(t1, fw.trunk_res());  // warm draft KV with accepted t1 (discard logits)
                     }
-                    next_tok = chosen;
-                    if (eos >= 0 && chosen == eos) { finish = "eos"; break; }
-                    out.push_back(chosen);
-                    if (step + 1 < total) { seq.push_back(chosen); }
+                    // else: t1 rejected; both caches already aligned at the accepted length
+                }
+            } else {
+                // ---- Plain single-token decode (unchanged reference path) ----
+                const int total = n_prompt + std::max(max_tokens - 1, 0);
+                for (int step = 0; step < total; ++step) {
+                    lg = fw.step(seq[step]);
+                    if (step >= n_prompt - 1) {
+                        int chosen;
+                        if (temperature <= 0.0) {
+                            chosen = (int)(std::max_element(lg, lg + h.n_vocab) - lg);
+                        } else {
+                            double mx = -1e30;
+                            for (int v = 0; v < h.n_vocab; ++v) if (lg[v] > mx) mx = lg[v];
+                            std::vector<float> p(h.n_vocab);
+                            double sum = 0.0;
+                            for (int v = 0; v < h.n_vocab; ++v) { p[v] = (float)std::exp((double)(lg[v] - mx) / temperature); sum += p[v]; }
+                            float r = dist(mt) * (float)sum;
+                            double acc = 0.0; chosen = h.n_vocab - 1;
+                            for (int v = 0; v < h.n_vocab; ++v) { acc += p[v]; if (acc >= r) { chosen = v; break; } }
+                        }
+                        if (eos >= 0 && chosen == eos) { finish = "eos"; break; }
+                        out.push_back(chosen);
+                        if (step + 1 < total) seq.push_back(chosen);
+                    }
                 }
             }
             std::string esc;

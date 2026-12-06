@@ -263,13 +263,16 @@ void matvec_gpu(const TensorInfo& w, int64_t row0, int64_t nrows, const float* x
     dim3 block(256);
 
     if (dW) {
-        // Resident weights: no H2D weight copy, kernel reads from device buffer.
-        for (int64_t r0 = 0; r0 < nrows; r0 += (int64_t)batch) {
-            int64_t cnt = nrows - r0; if (cnt > (int64_t)batch) cnt = (int64_t)batch;
-            matvec_kernel<<<dim3((unsigned)cnt), block>>>(dW + (size_t)(row0 + r0) * rb, rb, (int)K, dx, dy, type);
-            cuda_check(cudaGetLastError(), "launch");
-            cudaMemcpy(y + r0, dy, (size_t)cnt * 4, cudaMemcpyDeviceToHost);
+        // Resident weights: launch ALL rows in ONE kernel (grid = nrows), then a SINGLE D2H copy.
+        // This collapses the per-tile device syncs that dominated decode latency.
+        if (cap_y < (size_t)nrows * 4) {
+            if (dy) cudaFree(dy);
+            cap_y = (size_t)nrows * 4;
+            if (cudaMalloc((void**)&dy, cap_y) != cudaSuccess) throw std::runtime_error("matvec_gpu: cudaMalloc dy failed");
         }
+        matvec_kernel<<<dim3((unsigned)nrows), block>>>(dW + (size_t)row0 * rb, rb, (int)K, dx, dy, type);
+        cuda_check(cudaGetLastError(), "launch");
+        cudaMemcpy(y, dy, (size_t)nrows * 4, cudaMemcpyDeviceToHost);
     } else {
         // Fallback: stream rows from host (model too big to pin this tensor).
         static uint8_t* dw = nullptr; static size_t cap_w = 0;

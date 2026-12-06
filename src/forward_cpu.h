@@ -22,6 +22,21 @@ public:
     const float* step(int token);       // elabora un token alla posizione pos(); ritorna i logits [n_vocab]
     int pos() const { return pos_; }
 
+    // MTP (multi-token prediction): draft head = ONE block il = n_layer (full attention + MoE),
+    // fed by [enorm(tok_embd(token)) ; hnorm(res_hc)] -> eh_proj. Speculative decoding:
+    //   mtp_step(token, trunk_res_hc) -> draft logits (does NOT touch trunk state/KV/pos).
+    //   mtp_step(token, trunk_res_hc) -> runs the draft block at position mtp_pos(), appends its
+    //                                    K/V to the draft cache, advances mtp_pos(), returns draft
+    //                                    logits [n_vocab]. Used BOTH to warm the draft KV during
+    //                                    prefill (discard logits) AND to draft during decode.
+    //   mtp_reset()                   -> clear the draft KV cache (called by reset()).
+    // Requires the model to ship the MTP block (n_nextn >= 1); else mtp_step throws.
+    const float* mtp_step(int token, const float* trunk_res_hc);
+    void mtp_reset();
+    const float* trunk_res() const { return res_.data(); }  // trunk residual [hc*n_embd] after last step()
+    bool mtp_available() const { return mtp_il_ >= 0; }      // true if the model ships the MTP block
+    int mtp_pos() const { return mtp_pos_; }                 // draft KV length (for alignment checks)
+
     // Hook per la registrazione del routing (ids [layer][8]) e per il debug per-layer.
     std::function<void(int il, const int32_t* ids, const float* w, int k)> on_route;
     std::function<void(int il, const float* res_hc)> on_layer;   // res_hc [hc * n_embd] dopo il layer
@@ -46,6 +61,15 @@ private:
     std::vector<std::vector<float>> ssm_st_;    // per layer ricorrente: [v_heads * S * S], riga j = dim v
     std::vector<std::vector<float>> kc_cache_, vc_cache_;   // per layer full: [max_ctx * kvd]
     std::vector<int> full_idx_;                 // layer -> indice nelle cache (-1 se ricorrente)
+
+    // MTP draft block (il = n_layer): separate KV cache + running position, independent of the trunk.
+    int mtp_il_ = -1;                         // index of the MTP block, -1 = absent
+    int mtp_pos_ = 0;
+    std::vector<float> m_kc_, m_vc_;          // [max_ctx * kvd] draft K/V
+    std::vector<float> m_res_, m_cur_, m_blk_, m_inj_, m_eh_, m_hn_, m_en_;  // draft scratch
+    std::vector<float> m_qf_, m_q_, m_gate_, m_kraw_, m_vraw_, m_att_, m_sc_;  // draft attention scratch
+    std::vector<float> m_probs_, m_g_, m_u_, m_o_;                           // draft MoE scratch
+    std::vector<float> m_gs_, m_us_;                                         // draft shared-expert scratch
 
     // PLE
     std::vector<float> ple_emb_, ple_hist_, ple_conv_w_;
