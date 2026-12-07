@@ -305,7 +305,7 @@ void CpuForward::qsa_indexer(int il, const float* cur) {
     }
 }
 
-void CpuForward::qsa_get_score(int il, float* out, int* n) const {
+void CpuForward::qsa_get_score(int /*il*/, float* out, int* n) const {
     if (idx_dim_ <= 0 || idx_kpool_ <= 0) { *n = 0; return; }
     const int kp = idx_kpool_;
     const int np = (pos_ + kp) / kp;   // ceil((pos+1)/kp)
