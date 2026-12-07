@@ -1,6 +1,7 @@
 # build artifacts
 build/
 build_cuda/
+build_check/
 # stray compiled binaries at repo root
 gguf_check
 test_dequant

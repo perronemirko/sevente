@@ -49,6 +49,11 @@ target_link_libraries(test_tokenizer q4core)
 add_executable(q4_serve tools/q4_serve.cpp)
 target_link_libraries(q4_serve q4core)
 
+# Calibration "prerendering" dei experts: produce the list of experts actually used per layer
+# (consumed at startup by GpuForward via --expert-list). CPU forward (oracolo), no CUDA needed.
+add_executable(q4_experts tools/q4_experts.cpp)
+target_link_libraries(q4_experts q4core)
+
 # Test dei kernel di forward_cuda.cu SENZA GPU: lo stesso sorgente compilato come C++ con l'emulatore src/cuda_emu.h
 find_package(Threads REQUIRED)
 add_executable(test_gpu_forward_emu tests/test_gpu_forward.cpp tests/emu_forward_cuda.cpp)

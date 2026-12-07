@@ -1048,7 +1048,7 @@ struct GpuForward::Impl {
 };
 
 // ---------------------------------------------------------------------- costruttore
-GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb) : p_(new Impl(m, max_ctx)) {
+GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const std::string& expert_list) : p_(new Impl(m, max_ctx)) {
     Impl& I = *p_;
     const Hparams& h = I.h;
     try {
@@ -1174,41 +1174,77 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb) : p_(
             const size_t margin = (size_t)(env ? atoi(env) : 256) << 20;
             budget = f > margin ? f - margin : 0;
         }
+        // If a calibration list is given, promote in VRAM ONLY the experts actually used; the rest
+        // stay in host pinned (zero-copy via PCIe). Without a list, want = all (layer fallback).
+        ExpertList elist;
+        const bool has_list = !expert_list.empty();
+        if (has_list) {
+            if (!expert_list_load(expert_list, elist))
+                throw std::runtime_error("cannot load expert list: " + expert_list);
+            if (elist.n_layer != NL || elist.n_expert != NE)
+                throw std::runtime_error("expert list dims mismatch (layer/expert)");
+        }
         size_t used = 0;
         for (int il = 0; il < NL; ++il) {
             const Layer& L = m.layers[il];
             Impl::LayerDev& D = I.ld[il];
             const TensorInfo* tt[3] = {L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps};
-            size_t bytes = 0;
-            for (int k = 0; k < 3; ++k) bytes += tt[k]->nbytes;
-            const bool resident = used + bytes <= budget;
-            std::vector<const uint8_t*> tab[3];
+            std::vector<uint8_t> want((size_t)NE, 0);
+            if (has_list) {
+                for (int e = 0; e < NE; ++e) want[e] = elist.used[il][e];
+            } else {
+                for (int e = 0; e < NE; ++e) want[e] = 1;
+            }
+            int n_dev_layer = 0, n_host_layer = 0;
             for (int k = 0; k < 3; ++k) {
-                uint8_t* dev = nullptr;
-                if (resident) {
-                    dev = (uint8_t*)dmalloc(tt[k]->nbytes);
-                    I.dev_allocs.push_back(dev);
-                    h2d(dev, tt[k]->data, tt[k]->nbytes);
-                } else {
-                    void* dptr = nullptr;
-                    void* hp = hostalloc_mapped(tt[k]->nbytes, &dptr);
-                    I.host_allocs.push_back(hp);
-                    memcpy(hp, tt[k]->data, tt[k]->nbytes);
-                    dev = (uint8_t*)dptr;
-                }
                 const int64_t per_expert = tt[k]->nbytes / tt[k]->ne[2];
-                for (int e = 0; e < NE; ++e) tab[k].push_back(dev + (size_t)e * per_expert);
+                // Decide which experts of THIS tensor fit the VRAM budget (greedy by id).
+                std::vector<uint8_t> dev_slot((size_t)NE, 0);
+                size_t n_dev = 0;
+                for (int e = 0; e < NE; ++e) {
+                    if (want[e] && used + per_expert <= budget) { dev_slot[e] = 1; ++n_dev; used += per_expert; }
+                }
+                // Count this layer by the ACTUAL placement of the gate tensor (k==0).
+                if (k == 0) { n_dev_layer = (int)n_dev; n_host_layer = NE - (int)n_dev; }
+                const size_t n_host = (size_t)NE - n_dev;
+                uint8_t* dev = nullptr;
+                uint8_t* host_devptr = nullptr;
+                if (n_dev) {
+                    dev = (uint8_t*)dmalloc(n_dev * per_expert);
+                    I.dev_allocs.push_back(dev);
+                }
+                if (n_host) {
+                    void* dptr = nullptr;
+                    void* hp = hostalloc_mapped(n_host * per_expert, &dptr);
+                    I.host_allocs.push_back(hp);
+                    host_devptr = (uint8_t*)dptr;
+                }
+                std::vector<const uint8_t*> tab((size_t)NE, nullptr);
+                size_t di = 0, hi = 0;
+                for (int e = 0; e < NE; ++e) {
+                    if (dev_slot[e]) {
+                        h2d(dev + di * per_expert, tt[k]->data + (size_t)e * per_expert, per_expert);
+                        tab[e] = dev + di * per_expert;
+                        ++di;
+                        I.exp_dev_bytes += per_expert;
+                    } else {
+                        memcpy(host_devptr + hi * per_expert, tt[k]->data + (size_t)e * per_expert, per_expert);
+                        tab[e] = host_devptr + hi * per_expert;
+                        ++hi;
+                        I.exp_host_bytes += per_expert;
+                    }
+                }
                 const uint8_t** dt = (const uint8_t**)dmalloc(NE * sizeof(void*));
                 I.dev_allocs.push_back((void*)dt);
-                h2d((void*)dt, tab[k].data(), NE * sizeof(void*));
+                h2d((void*)dt, tab.data(), NE * sizeof(void*));
                 if (k == 0) D.gtab = dt; else if (k == 1) D.utab = dt; else D.dtab = dt;
             }
             D.tg = (int)tt[0]->type; D.tu = (int)tt[1]->type; D.td = (int)tt[2]->type;
             D.rbg = dtype_row_bytes(tt[0]->type, tt[0]->ne[0]);
             D.rbu = dtype_row_bytes(tt[1]->type, tt[1]->ne[0]);
             D.rbd = dtype_row_bytes(tt[2]->type, tt[2]->ne[0]);
-            if (resident) { used += bytes; I.exp_dev_bytes += bytes; ++I.n_res; }
-            else { I.exp_host_bytes += bytes; ++I.n_spill; }
+            if (n_dev_layer) ++I.n_res;
+            if (n_host_layer) ++I.n_spill;
         }
         I.reset_states_();
     } catch (...) {

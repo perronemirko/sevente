@@ -10,16 +10,21 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 #include "model.h"
+#include "expert_list.h"
 
 namespace q4 {
 
 class GpuForward {
 public:
     // expert_vram_gb < 0: automatico (VRAM libera meno un margine, dopo i pesi non-esperti e gli stati).
-    GpuForward(const Model& m, int max_ctx = 2048, double expert_vram_gb = -1.0);
+    // expert_list: path to a binary list (see expert_list.h) of the experts ACTUALLY used per layer
+    // (produced by tools/q4_experts.cpp). If non-empty, only those experts are promoted in VRAM; the
+    // rest stay in host pinned (zero-copy via PCIe). If empty, fallback: whole layers in VRAM by budget.
+    GpuForward(const Model& m, int max_ctx = 2048, double expert_vram_gb = -1.0, const std::string& expert_list = std::string());
     ~GpuForward();
     GpuForward(const GpuForward&) = delete;
     GpuForward& operator=(const GpuForward&) = delete;
