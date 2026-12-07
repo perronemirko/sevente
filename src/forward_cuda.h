@@ -49,6 +49,7 @@ public:
     // copia gia' sul device (nessun upload); altro puntatore = lo carica sul device.
     bool mtp_available() const;
     const float* mtp_step(int token, const float* trunk_res_hc = nullptr);
+    void mtp_warm(int token, const float* trunk_res_hc = nullptr);   // come mtp_step ma senza logits (solo K/V di draft)
     const float* trunk_res();     // residuo del tronco sull'host (copia dal device, ~32 KB)
     void mtp_reset();
     int mtp_pos() const;

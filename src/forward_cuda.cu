@@ -984,7 +984,7 @@ struct GpuForward::Impl {
     float *d_tres = nullptr, *d_men = nullptr, *d_mhn = nullptr, *d_meh = nullptr, *d_mlogits = nullptr;
     std::vector<float> h_tres, h_mlogits;
     // Esegue il blocco di draft. Preserva pos/graph_on/scap del tronco.
-    const float* mtp_run(int token) {
+    const float* mtp_run(int token, bool want_logits = true) {
         const LayerDev& L = ld[mtp_il];
         if (mtp_pos >= max_ctx) throw std::runtime_error("mtp context full");
         if (token < 0 || token >= h.n_vocab) throw std::runtime_error("mtp token fuori vocabolario");
@@ -1007,16 +1007,19 @@ struct GpuForward::Impl {
             hc_mix(L.hc_ffn_norm, &L.hc_ffn_di, nullptr, L.hc_ffn_up, d_cur, d_inj);
             moe(mtp_il);
             hc_combine();
-            hc_mix(L.hh_norm, nullptr, &L.hh_down, L.hh_up, d_cur, nullptr);
-            mv(out_w, d_cur, d_mlogits, h.n_vocab);
-            d2h(h_mlogits.data(), d_mlogits, (size_t)h.n_vocab * sizeof(float));
+            // warm-up (want_logits=false): serve solo la K/V del blocco (scritta in full_attn); testa LM e d2h dei logits si saltano
+            if (want_logits) {
+                hc_mix(L.hh_norm, nullptr, &L.hh_down, L.hh_up, d_cur, nullptr);
+                mv(out_w, d_cur, d_mlogits, h.n_vocab);
+                d2h(h_mlogits.data(), d_mlogits, (size_t)h.n_vocab * sizeof(float));
+            }
         } catch (...) {
             pos = save_pos; scap = save_scap; graph_on = save_graph;
             throw;
         }
         pos = save_pos; scap = save_scap; graph_on = save_graph;
         ++mtp_pos;
-        return h_mlogits.data();
+        return want_logits ? h_mlogits.data() : nullptr;
     }
 
     Impl(const Model& mm, int ctx, bool kvh, bool kq8, bool bulk) : m(mm), h(mm.hp), max_ctx(ctx), kv_host(kvh), kv_q8(kq8), bulk_vram(bulk) {}
@@ -1233,7 +1236,16 @@ struct GpuForward::Impl {
             ck(e, "EndCapture");
             const cudaError_t e2 = cudaGraphInstantiateWithFlags(&gexec[bi], g, 0);
             cudaGraphDestroy(g);
-            ck(e2, "GraphInstantiate");
+            if (e2 != cudaSuccess) {
+                // No headroom for the graph exec (concurrent daemons / tight VRAM). Degrade
+                // gracefully: drop the graph and run the same body directly on the default stream.
+                cudaGetLastError();
+                fprintf(stderr, "[gpu] Q4_GRAPH: instantiate failed (OOM); fallback direct exec\n");
+                graph_on = false;
+                q4::cur_stream() = nullptr;
+                body(nullptr);
+                return;
+            }
         }
         ck(cudaGraphLaunch(gexec[bi], gstream), "GraphLaunch");
     }
@@ -1484,7 +1496,15 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
             dfree_info(&f, &t);
             // margine lasciato libero DOPO gli esperti (contesto, moduli, display); override: Q4_VRAM_MARGIN_MB
             const char* env = getenv("Q4_VRAM_MARGIN_MB");
-            const size_t margin = (size_t)(env ? atoi(env) : 256) << 20;
+            size_t margin = (size_t)(env ? atoi(env) : 256) << 20;
+            // Q4_GRAPH=1: cudaGraphInstantiateWithFlags serve extra device memory per bucket
+            // (graph exec + internal scratch). Without headroom the instantiate OOMs. Reserve a
+            // graph budget unless the user already raised the margin above it.
+            if (I.graph_on) {
+                const char* genv = getenv("Q4_GRAPH_MARGIN_MB");
+                const size_t gm = (size_t)(genv ? atoi(genv) : 1024) << 20;
+                if (margin < gm) margin = gm;
+            }
             budget = f > margin ? f - margin : 0;
         }
         // If a calibration list is given, promote in VRAM ONLY the experts actually used; the rest
@@ -1647,6 +1667,14 @@ const float* GpuForward::mtp_step(int token, const float* trunk_res_hc) {
     if (!I.mtp_on) throw std::runtime_error("MTP non attivo (serve Q4_MTP_GPU=1 e un modello col blocco nextn)");
     if (trunk_res_hc && trunk_res_hc != I.h_tres.data()) h2d(I.d_tres, trunk_res_hc, (size_t)I.HC * sizeof(float));
     return I.mtp_run(token);
+}
+
+// Warm-up della K/V di draft senza testa LM ne' d2h dei logits. res: come mtp_step (nullptr = copia gia' sul device).
+void GpuForward::mtp_warm(int token, const float* trunk_res_hc) {
+    Impl& I = *p_;
+    if (!I.mtp_on) throw std::runtime_error("MTP non attivo (serve Q4_MTP_GPU=1 e un modello col blocco nextn)");
+    if (trunk_res_hc && trunk_res_hc != I.h_tres.data()) h2d(I.d_tres, trunk_res_hc, (size_t)I.HC * sizeof(float));
+    I.mtp_run(token, false);
 }
 
 void GpuForward::test_matvec(const TensorInfo& w, int64_t row0, int64_t nrows, const float* x, float* y) {

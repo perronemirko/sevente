@@ -278,7 +278,7 @@ static bool next_request(long& id, std::string& line) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "uso: %s <shard1.gguf> [--ctx 2048] [--gpu | --gpu-full [--expert-vram-gb X] [--expert-list FILE] [--kv-host] [--kv-q8] | --mmap] [--mtp]\n", argv[0]); return 2; }
+    if (argc < 2) { fprintf(stderr, "uso: %s <shard1.gguf> [--ctx 2048] [--gpu | --gpu-full [--expert-vram-gb X] [--expert-list FILE] [--kv-host] [--kv-q8] | --mmap] [--mtp] [--graph] [--fuse]\n", argv[0]); return 2; }
     std::string path = argv[1];
     int ctx = 2048;
     bool gpu = false;
@@ -294,6 +294,8 @@ int main(int argc, char** argv) {
         if (a == "--ctx" && i + 1 < argc) ctx = atoi(argv[++i]);
         else if (a == "--gpu") gpu = true;
         else if (a == "--mtp") mtp = true;
+        else if (a == "--graph") setenv("Q4_GRAPH", "1", 1);   // CUDA graph per bucket di pos: elimina l'overhead di lancio
+        else if (a == "--fuse") setenv("Q4_FUSE", "1", 1);     // matvec fuse
         else if (a == "--gpu-full") gpu_full = true;
         else if (a == "--kv-host") kv_host = true;
         else if (a == "--kv-q8") kv_q8 = true;
@@ -303,6 +305,8 @@ int main(int argc, char** argv) {
     }
     // --mmap: push the WHOLE model in VRAM with ONE bulk transfer (fastest load). Implies --gpu-full.
     if (mmap) gpu_full = true;
+    // --mtp sul percorso GPU richiede Q4_MTP_GPU=1 (letta nel costruttore di GpuForward): lo imposta il flag stesso.
+    if (mtp && gpu_full) setenv("Q4_MTP_GPU", "1", 0);
 
     GGUFFile* g = nullptr;
     try {
@@ -320,7 +324,7 @@ int main(int argc, char** argv) {
         if (gpu_full) fw.print_gpu_stats(stderr);
         // MTP speculative decoding requires the model to ship the draft block.
         bool use_mtp = mtp && fw.mtp_available();
-        if (mtp && !use_mtp) fprintf(stderr, gpu_full ? "WARN: --mtp non supportato con --gpu-full; decode normale\n"
+        if (mtp && !use_mtp) fprintf(stderr, gpu_full ? "WARN: --mtp con --gpu-full: il GGUF non ha il blocco MTP (tensori nextn_*) o Q4_MTP_GPU=0; decode normale\n"
                                                       : "WARN: --mtp requested but model has no MTP block; using plain decode\n");
 
         std::random_device rd;
@@ -375,7 +379,7 @@ int main(int argc, char** argv) {
             const auto t_prefill0 = std::chrono::steady_clock::now();
             for (int i = 0; i < n_prompt && !cancelled(); ++i) {
                 lg = fw.step(seq[i]);
-                if (spec) fw.mtp_step(seq[i], fw.trunk_res());  // discard draft logits; keeps mtp_pos_ == pos_
+                if (spec) fw.mtp_warm(seq[i]);  // solo K/V di draft, niente logits; keeps mtp_pos_ == pos_
             }
             const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_prefill0).count();
             const auto t_decode0 = std::chrono::steady_clock::now();
@@ -407,7 +411,7 @@ int main(int argc, char** argv) {
                     const int t0 = (int)(std::max_element(lg, lg + h.n_vocab) - lg);
                     if (eos >= 0 && t0 == eos) { finish = "eos"; break; }
                     // draft the next token from t0 using the current trunk residual
-                    const float* dl = fw.mtp_step(t0, fw.trunk_res());
+                    const float* dl = fw.mtp_draft(t0);
                     const int t1 = (int)(std::max_element(dl, dl + h.n_vocab) - dl);
                     // verify position of t0 with the trunk
                     lg = fw.step(t0);
@@ -421,7 +425,7 @@ int main(int argc, char** argv) {
                         out.push_back(t1);
                         emit_delta(t1);
                         lg = fw.step(t1);
-                        fw.mtp_step(t1, fw.trunk_res());  // warm draft KV with accepted t1 (discard logits)
+                        fw.mtp_warm(t1);  // warm draft KV with accepted t1 (no logits)
                     }
                     // else: t1 rejected; both caches already aligned at the accepted length
                 }

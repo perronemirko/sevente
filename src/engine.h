@@ -51,6 +51,9 @@ public:
     // MTP: CPU sempre (se il modello ha il blocco); GPU solo con Q4_MTP_GPU=1 (vedi forward_cuda.h)
     bool mtp_available() const { return cpu_ ? cpu_->mtp_available() : gpu_mtp_available(); }
     const float* mtp_step(int token, const float* res) { return cpu_ ? cpu_->mtp_step(token, res) : gpu_mtp_step(token, res); }
+    // Percorsi senza copie inutili: su GPU il residuo del tronco e' gia' sul device (nessun d2h/h2d).
+    const float* mtp_draft(int token) { return cpu_ ? cpu_->mtp_step(token, cpu_->trunk_res()) : gpu_mtp_step(token, nullptr); }
+    void mtp_warm(int token) { if (cpu_) cpu_->mtp_step(token, cpu_->trunk_res()); else gpu_mtp_warm(token); }
     const float* trunk_res() { return cpu_ ? cpu_->trunk_res() : gpu_trunk_res(); }
     void mtp_reset() { if (cpu_) cpu_->mtp_reset(); else gpu_mtp_reset(); }
     int mtp_pos() const { return cpu_ ? cpu_->mtp_pos() : gpu_mtp_pos(); }
@@ -81,6 +84,7 @@ private:
     bool gpu_mtp_available() const { return gpu_->mtp_available(); }
     const float* gpu_mtp_step(int t, const float* r) { return gpu_->mtp_step(t, r); }
     const float* gpu_trunk_res() { return gpu_->trunk_res(); }
+    void gpu_mtp_warm(int t) { gpu_->mtp_warm(t, nullptr); }
     void gpu_mtp_reset() { gpu_->mtp_reset(); }
     int gpu_mtp_pos() const { return gpu_->mtp_pos(); }
     std::unique_ptr<GpuForward> gpu_;
@@ -91,6 +95,7 @@ private:
     bool gpu_mtp_available() const { return false; }
     const float* gpu_mtp_step(int, const float*) { return nullptr; }
     const float* gpu_trunk_res() { return nullptr; }
+    void gpu_mtp_warm(int) {}
     void gpu_mtp_reset() {}
     int gpu_mtp_pos() const { return 0; }
 #endif
