@@ -53,6 +53,24 @@ CpuForward::CpuForward(const Model& m, int max_ctx, bool kv_q8) : m_(m), h_(m.hp
         ktmp_.assign(kvd_, 0.0f); vtmp_.assign(kvd_, 0.0f);
         kdec_.assign(kvd_, 0.0f); vdec_.assign(kvd_, 0.0f);
     }
+    // QSA indexer oracle: raw key per token + pooled key per block (full-attention layers only).
+    idx_dim_ = h_.idx_head_size;
+    idx_n_head_ = h_.idx_n_head;
+    idx_kpool_ = h_.idx_kpool;
+    if (idx_dim_ > 0 && idx_kpool_ > 0) {
+        const int n_pool_cap = (max_ctx_ + idx_kpool_ - 1) / idx_kpool_;
+        idx_raw_.resize(h_.n_layer);
+        idx_pool_.resize(h_.n_layer);
+        for (int il = 0; il < h_.n_layer; ++il) {
+            if (h_.recr(il)) continue;
+            idx_raw_[il].assign((size_t)max_ctx_ * idx_dim_, 0.0f);
+            idx_pool_[il].assign((size_t)n_pool_cap * idx_dim_, 0.0f);
+        }
+        iqraw_.assign((size_t)idx_n_head_ * idx_dim_, 0.0f);
+        iq_.assign((size_t)idx_n_head_ * idx_dim_, 0.0f);
+        iscore_.assign((size_t)n_pool_cap, 0.0f);
+        tmp_.assign((size_t)idx_dim_, 0.0f);   // scratch for the pooled-key mean
+    }
     if (h_.ple_layer >= 0) {
         ple_hist_len_ = (h_.ple_conv_kernel - 1) * h_.ple_ngram;
         ple_hist_.assign((size_t)ple_hist_len_ * HC_, 0.0f);
@@ -96,6 +114,8 @@ void CpuForward::reset() {
     prev1_ = prev2_ = -1;
     for (auto& v : conv_st_) std::fill(v.begin(), v.end(), 0.0f);
     for (auto& v : ssm_st_) std::fill(v.begin(), v.end(), 0.0f);
+    for (auto& v : idx_raw_) std::fill(v.begin(), v.end(), 0.0f);
+    for (auto& v : idx_pool_) std::fill(v.begin(), v.end(), 0.0f);
     std::fill(ple_hist_.begin(), ple_hist_.end(), 0.0f);
     mtp_reset();
 }
@@ -240,11 +260,65 @@ void CpuForward::dequant_seg(const uint8_t* src, float* dst, int SEG) {
     for (int i = 0; i < SEG; ++i) dst[i] = (float)qs[i] * scale;
 }
 
+// ------------------------------------------------------------------ QSA indexer ORACLE (stage 1)
+// Mirrors the GPU kernels k_idx_q/k_idx_pool/k_idx_score. Side path: computes raw key + pooled key +
+// score; the attention stays dense (selection not wired yet). Always computed when the model has an indexer.
+void CpuForward::qsa_indexer(int il, const float* cur) {
+    if (idx_dim_ <= 0 || idx_kpool_ <= 0) return;
+    const Layer& L = m_.layers[il];
+    const int D = idx_dim_, nh_i = idx_n_head_, kp = idx_kpool_;
+    // raw key: project cur and write DIRECTLY into the cache cell (no norm, no rope).
+    matvec(*L.idx_k_proj, 0, D, cur, idx_raw_[il].data() + (size_t)pos_ * D);
+    // build the pooled key only when a block of kp cells just completed (pos+1 == multiple of kp).
+    if ((pos_ + 1) % kp == 0) {
+        const int p = pos_ / kp;
+        float* acc = tmp_.data();
+        std::fill(acc, acc + D, 0.0f);
+        for (int m = 0; m < kp; ++m) {
+            const float* src = idx_raw_[il].data() + (size_t)(p * kp + m) * D;
+            for (int d = 0; d < D; ++d) acc[d] += src[d];
+        }
+        for (int d = 0; d < D; ++d) acc[d] /= (float)kp;
+        rmsnorm(acc, f32_data(L.idx_k_norm), idx_pool_[il].data() + (size_t)p * D, D, h_.rms_eps);
+        rope_neox(idx_pool_[il].data() + (size_t)p * D, h_.rope_dim, p * kp, h_.rope_base);
+    }
+    // query: project cur into scratch, then per-head RMS-norm + rope at pos.
+    matvec(*L.idx_q_proj, 0, (int64_t)nh_i * D, cur, iqraw_.data());
+    for (int hh = 0; hh < nh_i; ++hh) {
+        rmsnorm(iqraw_.data() + (size_t)hh * D, f32_data(L.idx_q_norm), iq_.data() + (size_t)hh * D, D, h_.rms_eps);
+        rope_neox(iq_.data() + (size_t)hh * D, h_.rope_dim, pos_, h_.rope_base);
+    }
+    // score of every live pool against the query (causal self-mask).
+    const int n_pool = (pos_ + kp) / kp;   // ceil((pos+1)/kp)
+    const float scale = 1.0f / std::sqrt((float)D);
+    for (int p = 0; p < n_pool; ++p) {
+        if (p * kp > pos_) { iscore_[p] = -INFINITY; continue; }
+        const float* pp = idx_pool_[il].data() + (size_t)p * D;
+        float acc = 0.0f;
+        for (int hh = 0; hh < nh_i; ++hh) {
+            const float* qh = iq_.data() + (size_t)hh * D;
+            float dot = 0.0f;
+            for (int d = 0; d < D; ++d) dot += qh[d] * pp[d];
+            acc += std::max(dot, 0.0f);
+        }
+        iscore_[p] = acc * scale;
+    }
+}
+
+void CpuForward::qsa_get_score(int il, float* out, int* n) const {
+    if (idx_dim_ <= 0 || idx_kpool_ <= 0) { *n = 0; return; }
+    const int kp = idx_kpool_;
+    const int np = (pos_ + kp) / kp;   // ceil((pos+1)/kp)
+    *n = np;
+    std::copy(iscore_.begin(), iscore_.begin() + np, out);
+}
+
 // ------------------------------------------------------------------ full attention
 void CpuForward::full_attn(int il, const float* cur, float* out) {
     const Layer& L = m_.layers[il];
     const int D = h_.head_dim, nh = h_.n_head, nkv = h_.n_head_kv;
     if (pos_ >= max_ctx_) throw std::runtime_error("contesto oltre max_ctx");
+    qsa_indexer(il, cur);
 
     std::vector<float> qf((size_t)2 * qh_);
     matvec(*L.attn_q, 0, 2 * qh_, cur, qf.data());

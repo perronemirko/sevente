@@ -783,6 +783,111 @@ __global__ void k_attn_decode_q8(const float* q, const uint8_t* kq, const uint8_
     }
 }
 
+// ------------------------------------------------------------------ QSA indexer (stage 1: score only)
+// Semantica letta da ref/qwen4exp.cpp build_qsa_sel. idx_dim = indexer_head_size (128), n_idx_h = indexer_n_head (4),
+// kpool = indexer_kpool (4). Pooling PRECEDE norm e rope: la raw key ne get ne norm ne rope; la pooled key
+// get mean over kpool raw, RMS-norm (idx_k_norm), rope at the position of the FIRST member of the block.
+// q = idx_q_proj.cur -> per head RMS-norm (idx_q_norm) -> rope at the token position.
+// score[p] = sum_h relu(q_h . pooled_p) * 1/sqrt(idx_dim), causally masked (a pool is visible if its first
+// member position <= pos; the partial tail pool is handled by the caller, not here).
+
+// norm + rope of the indexer query: grid = n_idx_h. Each block rmsnorms one idx_dim head then ropes at pos.
+// smem: idx_dim + 32 float.
+__global__ void k_idx_q(const float* qraw, const float* qn, float* q, int pos_arg, const int* dpos,
+                        float base, float eps, int D, int rd) {
+    Q4_DYN_SMEM(float, sm);
+    const int pos = dpos ? *dpos : pos_arg;
+    float* vec = sm;
+    float* red = sm + D;
+    const int h = blockIdx.x;
+    const float* src = qraw + (size_t)h * D;
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) ss += src[d] * src[d];
+    ss = block_sum(ss, red);
+    const float inv = 1.0f / sqrtf(ss / (float)D + eps);
+    for (int d = threadIdx.x; d < D; d += blockDim.x) vec[d] = src[d] * inv * qn[d];
+    __syncthreads();
+    {
+        const int half = rd / 2;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            float v = vec[d];
+            if (d < half) {
+                const float th = (float)pos * powf(base, -2.0f * (float)d / (float)rd);
+                v = vec[d] * cosf(th) - vec[d + half] * sinf(th);
+            } else if (d < rd) {
+                const int i = d - half;
+                const float th = (float)pos * powf(base, -2.0f * (float)i / (float)rd);
+                v = vec[i] * sinf(th) + vec[d] * cosf(th);
+            }
+            q[(size_t)h * D + d] = v;
+        }
+    }
+}
+
+// build one pooled key: grid = number of pools to (re)build this step (0 or 1 for decode). blockIdx = pool index p.
+// mean of the kpool raw keys in raw_cache[p*kpool .. p*kpool+kpool), RMS-norm (kn), rope at pos = p*kpool.
+// smem: D + D + 32 float (acc, tmp, red).
+__global__ void k_idx_pool(const float* raw_cache, const float* kn, float* pooled, int p0,
+                           float base, float eps, int D, int rd, int kpool) {
+    Q4_DYN_SMEM(float, sm);
+    float* acc = sm;
+    float* tmp = sm + D;
+    float* red = sm + 2 * D;
+    const int p = p0 + blockIdx.x;
+    const int pos = p * kpool;   // position of the first member
+    for (int d = threadIdx.x; d < D; d += blockDim.x) acc[d] = 0.0f;
+    __syncthreads();
+    for (int m = 0; m < kpool; ++m) {
+        const float* src = raw_cache + (size_t)(p * kpool + m) * D;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) acc[d] += src[d];
+    }
+    for (int d = threadIdx.x; d < D; d += blockDim.x) acc[d] /= (float)kpool;
+    __syncthreads();
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) ss += acc[d] * acc[d];
+    ss = block_sum(ss, red);
+    const float inv = 1.0f / sqrtf(ss / (float)D + eps);
+    for (int d = threadIdx.x; d < D; d += blockDim.x) tmp[d] = acc[d] * inv * kn[d];
+    __syncthreads();
+    {
+        const int half = rd / 2;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            float v = tmp[d];
+            if (d < half) {
+                const float th = (float)pos * powf(base, -2.0f * (float)d / (float)rd);
+                v = tmp[d] * cosf(th) - tmp[d + half] * sinf(th);
+            } else if (d < rd) {
+                const int i = d - half;
+                const float th = (float)pos * powf(base, -2.0f * (float)i / (float)rd);
+                v = tmp[i] * sinf(th) + tmp[d] * cosf(th);
+            }
+            pooled[(size_t)p * D + d] = v;
+        }
+    }
+}
+
+// score of every pool against the query: grid = n_pool. score[p] = sum_h relu(q_h . pooled_p) * scale.
+// a pool is causally visible when its first member (p*kpool) <= pos; invisible -> -inf (matches the reference
+// rectified-sum: a visible score is >= 0, an invisible one is -inf). smem: D + 32 float.
+__global__ void k_idx_score(const float* q, const float* pooled, float* score, int pos_arg, const int* dpos,
+                            int n_idx_h, int D, int kpool, float scale) {
+    Q4_DYN_SMEM(float, sm);
+    const int pos = dpos ? *dpos : pos_arg;
+    float* red = sm;
+    const int p = blockIdx.x;
+    if (p * kpool > pos) { if (threadIdx.x == 0) score[p] = -INFINITY; return; }
+    const float* pp = pooled + (size_t)p * D;
+    float acc = 0.0f;
+    for (int h = 0; h < n_idx_h; ++h) {
+        const float* qh = q + (size_t)h * D;
+        float dot = 0.0f;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) dot += qh[d] * pp[d];
+        dot = block_sum(dot, red);
+        acc += fmaxf(dot, 0.0f);
+    }
+    if (threadIdx.x == 0) score[p] = acc * scale;
+}
+
 // ------------------------------------------------------------------ PLE
 // grid = hc stream. gated[s] = value * sigmoid(sign(sc) * sqrt(max(|sc|, 1e-6))), sc = <norm(key[s]), norm(res[s])> / sqrt(E)
 __global__ void k_ple_gate(const float* key, const float* value, const float* res, const float* nk, const float* nq,
@@ -909,6 +1014,13 @@ struct GpuForward::Impl {
     bool kv_q8 = false;     // KV cache quantizzato Q8 per segment (head_dim): 1 float scale + int8 per element
     int kv_seg = 0;         // byte di un segment = head_dim + 4
     std::vector<uint8_t*> kq8, vq8;   // per layer full: [max_ctx * n_head_kv * kv_seg]
+    // QSA indexer caches (only for full-attention layers):
+    //   idx_raw[il]: [max_ctx * idx_dim] raw indexer key per token (no norm, no rope).
+    //   idx_pool[il]: [ceil(max_ctx/kpool) * idx_dim] pooled key per block (mean -> norm -> rope at first member).
+    std::vector<float*> idx_raw, idx_pool;
+    int idx_dim = 0, idx_n_head = 0, idx_kpool = 0, idx_top_k = 0;
+    size_t idx_bytes = 0;
+    bool qsa_on = false;   // Q4_QSA=1: build the indexer caches and score (stage 1; selection/attention still dense)
     // bulk-upload --mmap: ONE cudaMemcpyAsync of the whole GGUF into a single device buffer, then
     // repoint quantized tensors to it. bulk_dev = device buffers mirroring each mmap (for dev_ptr test).
     // bulk_host_reg = host mmaps registered with cudaHostRegister (need cudaHostUnregister on cleanup).
@@ -933,6 +1045,9 @@ struct GpuForward::Impl {
         // attention
         Dev attn_q, attn_k, attn_v, attn_o;
         float *qn = nullptr, *kn = nullptr;
+        // QSA indexer (only for full-attention layers)
+        Dev idx_q, idx_k;
+        float *iqn = nullptr, *ikn = nullptr;
         // ple
         Dev ple_key, ple_value;
         float *ple_nk = nullptr, *ple_nq = nullptr, *ple_nc = nullptr;
@@ -974,6 +1089,8 @@ struct GpuForward::Impl {
         *d_o, *d_fin, *d_qf, *d_q, *d_gattn, *d_kraw, *d_vraw, *d_att, *d_rl, *d_hgu, *d_oexp, *d_gs, *d_us, *d_osh,
         *d_sg, *d_ple_emb, *d_key, *d_value, *d_gated, *d_norm, *d_convp, *d_logits, *d_wts;
     int* d_ids;
+    // QSA indexer scratch: raw key (idx_dim), query (n_idx_h*idx_dim), score (n_pool_cap).
+    float *d_iqraw = nullptr, *d_iq = nullptr, *d_iscore = nullptr;
     std::vector<float> h_emb, h_ple_emb, h_logits, h_wts;
     std::vector<int32_t> h_ids;
 
@@ -1124,9 +1241,33 @@ struct GpuForward::Impl {
         mv(L.ssm_out, d_fin, d_blk, E);
     }
 
+    // QSA indexer (stage 1: raw key + pooled key + score). Direct exec only (graph_on=false): the pool
+    // build and the cache offset depend on the host pos. The selection/attention stay dense (unchanged).
+    void qsa_indexer(int il) {
+        const LayerDev& L = ld[il];
+        const int D = idx_dim, nh_i = idx_n_head, kp = idx_kpool;
+        // raw key: project cur and write DIRECTLY into the cache cell (no norm, no rope).
+        mv(L.idx_k, d_cur, idx_raw[il] + (size_t)pos * D, D);
+        // build the pooled key only when a block of kp cells just completed (pos+1 == multiple of kp).
+        if ((pos + 1) % kp == 0) {
+            const int p = pos / kp;
+            Q4_LAUNCH(gk::k_idx_pool, 1, kSmBlock, (size_t)(2 * D + 32) * sizeof(float), idx_raw[il], L.ikn,
+                      idx_pool[il], p, h.rope_base, h.rms_eps, D, h.rope_dim, kp);
+        }
+        // query: project cur into scratch, then per-head RMS-norm + rope at pos.
+        mv(L.idx_q, d_cur, d_iqraw, (int64_t)nh_i * D);
+        Q4_LAUNCH(gk::k_idx_q, nh_i, kSmBlock, (size_t)(D + 32) * sizeof(float), d_iqraw, L.iqn, d_iq,
+                  pos, nullptr, h.rope_base, h.rms_eps, D, h.rope_dim);
+        // score of every live pool against the query (causal self-mask inside the kernel).
+        const int n_pool = (pos + kp) / kp;   // ceil((pos+1)/kp)
+        Q4_LAUNCH(gk::k_idx_score, n_pool, kSmBlock, (size_t)(D + 32) * sizeof(float), d_iq, idx_pool[il],
+                  d_iscore, pos, nullptr, nh_i, D, kp, 1.0f / sqrtf((float)D));
+    }
+
     void full_attn(int il) {
         const LayerDev& L = ld[il];
         const int Dh = h.head_dim, nh = h.n_head, nkv = h.n_head_kv;
+        if (qsa_on && !graph_on) qsa_indexer(il);
         {
             const Seg sg[3] = {{&L.attn_q, d_qf, 2 * qh}, {&L.attn_k, d_kraw, kvd}, {&L.attn_v, d_vraw, kvd}};
             mv_group(sg, 3, d_cur);
@@ -1344,6 +1485,10 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
         I.qh = h.head_dim * h.n_head;
         I.kvd = h.head_dim * h.n_head_kv;
         I.kv_seg = h.head_dim + 4;   // byte di un Q8 segment: float scale + int8[head_dim]
+        I.idx_dim = h.idx_head_size;
+        I.idx_n_head = h.idx_n_head;
+        I.idx_kpool = h.idx_kpool;
+        I.idx_top_k = h.idx_top_k;
         if (h.ssm_dt_rank % h.ssm_n_group != 0) throw std::runtime_error("v heads non multiplo delle k heads");
         if (h.ple_layer >= 0 && h.ple_ngram > 3) throw std::runtime_error("PLE con ngram > 3 non supportato");
         const int E = I.E, HC = I.HC, NV = h.ssm_dt_rank, S = h.ssm_state, K = h.n_expert_used, NL = h.n_layer;
@@ -1352,7 +1497,10 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
             const char* eg = getenv("Q4_GRAPH");
             I.fuse = ef && atoi(ef) != 0;
             I.graph_on = eg && atoi(eg) != 0;
-            if (I.fuse || I.graph_on) fprintf(stderr, "[gpu] Q4_FUSE=%d Q4_GRAPH=%d\n", (int)I.fuse, (int)I.graph_on);
+            const char* eq = getenv("Q4_QSA");
+            I.qsa_on = eq && atoi(eq) != 0;
+            if (I.fuse || I.graph_on || I.qsa_on)
+                fprintf(stderr, "[gpu] Q4_FUSE=%d Q4_GRAPH=%d Q4_QSA=%d\n", (int)I.fuse, (int)I.graph_on, (int)I.qsa_on);
             const char* em = getenv("Q4_MTP_GPU");
             if (em && atoi(em) != 0) {
                 const bool has = h.n_nextn > 0 && h.n_layer_all > h.n_layer && m.layers[h.n_layer].nextn_eh_proj &&
@@ -1401,6 +1549,12 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
                 D.attn_o = I.up(L.attn_output);
                 D.qn = I.upvec(L.attn_q_norm);
                 D.kn = I.upvec(L.attn_k_norm);
+                if (I.qsa_on) {
+                    D.idx_q = I.up(L.idx_q_proj);
+                    D.idx_k = I.up(L.idx_k_proj);
+                    D.iqn = I.upvec(L.idx_q_norm);
+                    D.ikn = I.upvec(L.idx_k_norm);
+                }
             }
             if (il == h.ple_layer) {
                 D.ple_key = I.up(L.ple_key);
@@ -1428,6 +1582,8 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
         I.vcache.assign(NLm, nullptr);
         I.kq8.assign(NLm, nullptr);
         I.vq8.assign(NLm, nullptr);
+        I.idx_raw.assign(NLm, nullptr);
+        I.idx_pool.assign(NLm, nullptr);
         for (int il = 0; il < NLm; ++il) {
             if (h.recr(il)) {
                 I.st_conv[il] = I.dalloc_f((size_t)(I.kc - 1) * I.conv_dim);
@@ -1451,6 +1607,13 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
             } else {
                 I.kcache[il] = I.dalloc_f((size_t)max_ctx * I.kvd);
                 I.vcache[il] = I.dalloc_f((size_t)max_ctx * I.kvd);
+            }
+            // QSA indexer caches (full-attention layers only): raw key per token + pooled key per block.
+            if (!h.recr(il) && I.qsa_on) {
+                const int n_pool_cap = (max_ctx + I.idx_kpool - 1) / I.idx_kpool;
+                I.idx_raw[il] = I.dalloc_f((size_t)max_ctx * I.idx_dim);
+                I.idx_pool[il] = I.dalloc_f((size_t)n_pool_cap * I.idx_dim);
+                I.idx_bytes += (size_t)(max_ctx + n_pool_cap) * I.idx_dim * sizeof(float);
             }
         }
         if (h.ple_layer >= 0) {
@@ -1477,6 +1640,13 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
         I.d_norm = I.dalloc_f(HC);     I.d_convp = I.dalloc_f(HC);    I.d_logits = I.dalloc_f(h.n_vocab);
         I.d_wts = I.dalloc_f((size_t)NLm * K);
         I.d_ids = (int*)I.dalloc_f((size_t)NLm * K);
+        // QSA indexer scratch: raw key (idx_dim), query (n_idx_h*idx_dim), score (n_pool_cap).
+        if (I.qsa_on) {
+            const int n_pool_cap = (max_ctx + I.idx_kpool - 1) / I.idx_kpool;
+            I.d_iqraw = I.dalloc_f(I.idx_dim);
+            I.d_iq = I.dalloc_f((size_t)I.idx_n_head * I.idx_dim);
+            I.d_iscore = I.dalloc_f((size_t)n_pool_cap);
+        }
         if (I.mtp_on) {
             I.d_tres = I.dalloc_f(HC);     I.d_men = I.dalloc_f(E);     I.d_mhn = I.dalloc_f(HC);
             I.d_meh = I.dalloc_f((size_t)2 * E * h.hc);                  I.d_mlogits = I.dalloc_f(h.n_vocab);
@@ -1601,6 +1771,15 @@ GpuForward::~GpuForward() { delete p_; }
 
 void GpuForward::reset() { p_->reset_states_(); }
 int GpuForward::pos() const { return p_->pos; }
+
+void GpuForward::qsa_get_score(int il, float* out, int* n) const {
+    const Impl& I = *p_;
+    if (!I.qsa_on) { *n = 0; return; }
+    const int kp = I.idx_kpool;
+    const int np = (I.pos + kp) / kp;   // ceil((pos+1)/kp)
+    *n = np;
+    d2h(out, I.d_iscore, (size_t)np * sizeof(float));
+}
 
 GpuForward::Stats GpuForward::stats() const {
     Stats st;

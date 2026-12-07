@@ -65,6 +65,10 @@ public:
     // Solo per test: matvec con i kernel di questo file su un tensore reale (upload temporaneo).
     static void test_matvec(const TensorInfo& w, int64_t row0, int64_t nrows, const float* x, float* y);
 
+    // Solo per test/QSA: copia la score dei pool di la layer il (d_iscore) su host. n = ceil((pos+kp)/kp).
+    // Validi only after a step() with Q4_QSA=1 and graph_on=false. out must hold >= n floats.
+    void qsa_get_score(int il, float* out, int* n) const;
+
 private:
     struct Impl;
     Impl* p_;
