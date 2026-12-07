@@ -1457,9 +1457,14 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
             for (int s = 0; s < nsh; ++s) {
                 uint64_t sz = 0, ds = 0;
                 const uint8_t* host = m.src_->shard_mmap(s, &sz, &ds);
-                // register the host pages pinned (zero-copy capable)
-                ck(cudaHostRegister((void*)host, (size_t)sz, cudaHostRegisterDefault), "cudaHostRegister");
-                I.bulk_host_reg.push_back(std::make_pair((void*)host, (size_t)sz));
+                // cudaHostRegister requires ptr AND size to be page-aligned. The mmap base is
+                // page-aligned but the file size is not, so round the size up to the page boundary.
+                // The mapped region already covers those pages (mmap rounds up internally), so
+                // registering the padded span is safe; we still copy only the real bytes.
+                const size_t page = 4096;
+                const size_t reg_sz = (size_t)((sz + page - 1) / page * page);
+                ck(cudaHostRegister((void*)host, reg_sz, cudaHostRegisterDefault), "cudaHostRegister");
+                I.bulk_host_reg.push_back(std::make_pair((void*)host, reg_sz));
                 // ONE device buffer mirroring the whole mmap, filled by a single async copy
                 void* dev = nullptr;
                 ck(cudaMalloc(&dev, (size_t)sz), "bulk cudaMalloc");
