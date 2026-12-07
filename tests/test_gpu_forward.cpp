@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "../src/forward_cpu.h"
 #include "../src/forward_cuda.h"
 #include "../src/ops.h"
 
@@ -68,12 +69,86 @@ static int test_dtypes(const std::string& dir) {
     return bad;
 }
 
+// MTP (Q4_MTP_GPU=1): draft head GPU vs CpuForward::mtp_step sul mini-modello col blocco nextn (mini_mtp.gguf).
+// Per ogni token: step() di tronco su CPU e GPU (logits e residuo del tronco devono combaciare), poi mtp_step(token successivo)
+// su entrambi con la stessa catena di draft (la cache K/V di draft cresce allineata al tronco).
+static int test_mtp(const std::string& dir) {
+    const std::string path = dir + "/mini_mtp.gguf";
+    { std::ifstream f(path, std::ios::binary); if (!f) { printf("MTP: manca %s (rigenera con gen_mini_model.py): SALTATO\n", path.c_str()); return 0; } }
+    GGUFFile g(path);
+    Model m = Model::load(g);
+    const int tok[] = {5, 17, 3, 22, 5, 17, 40, 3, 3, 9, 31, 5, 17, 22, 49, 0};
+    const int T = (int)(sizeof(tok) / sizeof(tok[0]));
+    int bad = 0;
+    const int modes[2][2] = {{0, 0}, {1, 1}};   // {Q4_FUSE, Q4_GRAPH}
+    setenv("Q4_MTP_GPU", "1", 1);
+    for (int mi = 0; mi < 2; ++mi)
+    for (int vi = 0; vi < 2; ++vi) {
+        const double vr = vi == 0 ? -1.0 : 0.0;
+        setenv("Q4_FUSE", modes[mi][0] ? "1" : "0", 1);
+        setenv("Q4_GRAPH", modes[mi][1] ? "1" : "0", 1);
+        printf("=== MTP: Q4_FUSE=%d Q4_GRAPH=%d expert_vram_gb=%.1f ===\n", modes[mi][0], modes[mi][1], vr);
+        CpuForward cf(m, 64);
+        GpuForward gf(m, 64, vr);
+        if (!cf.mtp_available() || !gf.mtp_available()) { printf("MTP non disponibile (cpu=%d gpu=%d): ERRORE\n", (int)cf.mtp_available(), (int)gf.mtp_available()); ++bad; continue; }
+        const int V = m.hp.n_vocab, HCD = m.hp.hc_dim();
+        double w_trunk = 0, w_res = 0, w_draft = 0;
+        int arg_bad = 0;
+        for (int t = 0; t + 1 < T; ++t) {
+            const float* lc = cf.step(tok[t]);
+            const float* lg = gf.step(tok[t]);
+            double mx = 0, sc = 1e-9;
+            for (int v = 0; v < V; ++v) { mx = std::max(mx, (double)std::fabs(lc[v] - lg[v])); sc = std::max(sc, (double)std::fabs(lc[v])); }
+            w_trunk = std::max(w_trunk, mx / sc);
+            const float* rc = cf.trunk_res();
+            const float* rg = gf.trunk_res();
+            double mr = 0, sr = 1e-9;
+            for (int i = 0; i < HCD; ++i) { mr = std::max(mr, (double)std::fabs(rc[i] - rg[i])); sr = std::max(sr, (double)std::fabs(rc[i])); }
+            w_res = std::max(w_res, mr / sr);
+
+            const float* dc = cf.mtp_step(tok[t + 1], cf.trunk_res());
+            const float* dg = gf.mtp_step(tok[t + 1], nullptr);   // residuo del tronco gia' sul device
+            double md = 0, sd = 1e-9;
+            int ac = 0, ag = 0;
+            for (int v = 0; v < V; ++v) {
+                md = std::max(md, (double)std::fabs(dc[v] - dg[v])); sd = std::max(sd, (double)std::fabs(dc[v]));
+                if (dc[v] > dc[ac]) ac = v;
+                if (dg[v] > dg[ag]) ag = v;
+            }
+            w_draft = std::max(w_draft, md / sd);
+            arg_bad += ac != ag;
+            printf("token %2d: tronco %.2e  residuo %.2e  draft %.2e  argmax draft cpu=%d gpu=%d%s\n", t, mx / sc, mr / sr, md / sd, ac, ag, ac == ag ? "" : "  <-- DIVERSO");
+        }
+        const bool pos_ok = cf.mtp_pos() == gf.mtp_pos() && gf.mtp_pos() == T - 1;
+        printf("peggiori: tronco %.3g  residuo %.3g  draft %.3g | argmax diversi %d | mtp_pos cpu=%d gpu=%d %s\n", w_trunk, w_res, w_draft, arg_bad,
+               cf.mtp_pos(), gf.mtp_pos(), pos_ok ? "" : "ERRORE");
+        bad += !(w_trunk < 1e-3 && w_res < 1e-3 && w_draft < 1e-3 && arg_bad == 0 && pos_ok);
+        // reset: dopo reset() la catena riparte da zero e riproduce gli stessi logits di draft
+        gf.reset();
+        cf.reset();
+        cf.step(tok[0]);
+        gf.step(tok[0]);
+        const float* d1 = cf.mtp_step(tok[1], cf.trunk_res());
+        const float* d2 = gf.mtp_step(tok[1], nullptr);
+        double mx = 0, sc = 1e-9;
+        for (int v = 0; v < V; ++v) { mx = std::max(mx, (double)std::fabs(d1[v] - d2[v])); sc = std::max(sc, (double)std::fabs(d1[v])); }
+        const bool ok_reset = mx / sc < 1e-3 && gf.mtp_pos() == 1;
+        printf("dopo reset(): draft %.2e mtp_pos=%d %s\n", mx / sc, gf.mtp_pos(), ok_reset ? "OK" : "ERRORE");
+        bad += !ok_reset;
+    }
+    unsetenv("Q4_MTP_GPU");
+    unsetenv("Q4_FUSE");
+    unsetenv("Q4_GRAPH");
+    return bad;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "uso: %s <cartella mini> [<cartella dequant>]\n", argv[0]); return 2; }
     const std::string dir = argv[1];
     int bad = 0;
     try {
         if (argc > 2) bad += test_dtypes(argv[2]);
+        bad += test_mtp(dir);
 
         std::ifstream f(dir + "/ref.bin", std::ios::binary);
         if (!f) { fprintf(stderr, "manca %s/ref.bin\n", dir.c_str()); return 2; }

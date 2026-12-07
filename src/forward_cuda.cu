@@ -643,6 +643,146 @@ __global__ void k_attn_decode(const float* q, const float* kcache, const float* 
     }
 }
 
+// ------------------------------------------------------------------ KV quantizzato (Q8 per segment)
+// Format per segment di SEG=Dh float: [float scale][int8 qs[SEG]] -> SEG+4 byte. scale = amax/127.
+// Quantizza SEG floati (src) a dst; red: >=32 float di scratch. ALL the threadi computes the same amax.
+__device__ void quant_seg(const float* src, uint8_t* dst, float* red, int SEG) {
+    float amax = 0.0f;
+    for (int i = threadIdx.x; i < SEG; i += blockDim.x) amax = fmaxf(amax, fabsf(src[i]));
+    amax = block_max(amax, red);
+    const float scale = amax > 0.0f ? amax / 127.0f : 0.0f;
+    if (threadIdx.x == 0) { float* sf = (float*)dst; *sf = scale; }
+    int8_t* qs = (int8_t*)(dst + 4);
+    if (scale > 0.0f) {
+        const float inv = 1.0f / scale;
+        for (int i = threadIdx.x; i < SEG; i += blockDim.x) {
+            float v = src[i] * inv;
+            int q = (int)rintf(v);
+            if (q > 127) q = 127; else if (q < -127) q = -127;
+            qs[i] = (int8_t)q;
+        }
+    } else {
+        for (int i = threadIdx.x; i < SEG; i += blockDim.x) qs[i] = 0;
+    }
+}
+// prep di KV quantizzato: grid = nh + nkv. Blocchi < nh: query (identico a k_attn_prep). Others: key (norm, rope ->
+// quantize a kq) e value (vraw -> quantize a vq). smem: 2*Dh + 32 float (vec, vbuf, red).
+__global__ void k_attn_prep_q8(const float* qf, const float* kraw, const float* vraw, const float* qnw, const float* knw,
+                               float* q_out, float* gate_out, uint8_t* kq, uint8_t* vq, int nh, int Dh, int kvd, int rd,
+                               int pos_arg, const int* dpos, float base, float eps, int nkv, int seg) {
+    Q4_DYN_SMEM(float, sm);
+    const int pos = dpos ? *dpos : pos_arg;
+    float* vec = sm;
+    float* vbuf = sm + Dh;
+    float* red = sm + 2 * Dh;
+    const int b = blockIdx.x;
+    const float* src;
+    const float* w;
+    if (b < nh) {
+        src = qf + (size_t)b * 2 * Dh;
+        w = qnw;
+        float* dst = q_out + (size_t)b * Dh;
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) gate_out[(size_t)b * Dh + d] = src[Dh + d];
+        float ss = 0.0f;
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) ss += src[d] * src[d];
+        ss = block_sum(ss, red);
+        const float inv = 1.0f / sqrtf(ss / (float)Dh + eps);
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) vec[d] = src[d] * inv * w[d];
+        __syncthreads();
+        const int half = rd / 2;
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+            if (d < half) {
+                const float th = (float)pos * powf(base, -2.0f * (float)d / (float)rd);
+                const float c = cosf(th), s = sinf(th);
+                dst[d] = vec[d] * c - vec[d + half] * s;
+            } else if (d < rd) {
+                const int i = d - half;
+                const float th = (float)pos * powf(base, -2.0f * (float)i / (float)rd);
+                const float c = cosf(th), s = sinf(th);
+                dst[d] = vec[i] * s + vec[d] * c;
+            } else {
+                dst[d] = vec[d];
+            }
+        }
+        return;
+    }
+    const int kh = b - nh;
+    // key: norm + rope -> vec, poi roped a vbuf (separate buffer: rope reads vec[d+half]), poi quantize a kq
+    src = kraw + (size_t)kh * Dh;
+    w = knw;
+    {
+        float ss = 0.0f;
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) ss += src[d] * src[d];
+        ss = block_sum(ss, red);
+        const float inv = 1.0f / sqrtf(ss / (float)Dh + eps);
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) vec[d] = src[d] * inv * w[d];
+    }
+    __syncthreads();
+    {
+        const int half = rd / 2;
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+            if (d < half) {
+                const float th = (float)pos * powf(base, -2.0f * (float)d / (float)rd);
+                const float c = cosf(th), s = sinf(th);
+                vbuf[d] = vec[d] * c - vec[d + half] * s;
+            } else if (d < rd) {
+                const int i = d - half;
+                const float th = (float)pos * powf(base, -2.0f * (float)i / (float)rd);
+                const float c = cosf(th), s = sinf(th);
+                vbuf[d] = vec[i] * s + vec[d] * c;
+            } else {
+                vbuf[d] = vec[d];
+            }
+        }
+    }
+    __syncthreads();
+    quant_seg(vbuf, kq + (size_t)(pos * nkv + kh) * seg, red, Dh);
+    // value: vraw -> vec -> quantize a vq
+    const float* vr = vraw + (size_t)kh * Dh;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) vec[d] = vr[d];
+    __syncthreads();
+    quant_seg(vec, vq + (size_t)(pos * nkv + kh) * seg, red, Dh);
+}
+// decode di un token against the quantized cache [0..pos]. grid = nh. smem: scap + Dh + 32 float.
+__global__ void k_attn_decode_q8(const float* q, const uint8_t* kq, const uint8_t* vq, const float* gate, float* out,
+                                  int nh, int nkv, int Dh, int kvd, int pos_arg, const int* dpos, int scap, float scale,
+                                  int seg) {
+    Q4_DYN_SMEM(float, sm);
+    const int pos = dpos ? *dpos : pos_arg;
+    float* sc = sm;
+    float* qs = sm + scap;
+    float* red = qs + Dh;
+    const int h = blockIdx.x, kh = h / (nh / nkv);
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) qs[d] = q[(size_t)h * Dh + d];
+    __syncthreads();
+    float mx = -1e30f;
+    for (int t = threadIdx.x; t <= pos; t += blockDim.x) {
+        const uint8_t* kseg = kq + (size_t)(t * nkv + kh) * seg;
+        const float ks = *(const float*)kseg;
+        const int8_t* kq8 = (const int8_t*)(kseg + 4);
+        float a = 0.0f;
+        for (int d = 0; d < Dh; ++d) a += qs[d] * ((float)kq8[d] * ks);
+        sc[t] = a * scale;
+        mx = fmaxf(mx, sc[t]);
+    }
+    mx = block_max(mx, red);
+    float sum = 0.0f;
+    for (int t = threadIdx.x; t <= pos; t += blockDim.x) { sc[t] = expf(sc[t] - mx); sum += sc[t]; }
+    sum = block_sum(sum, red);
+    const float inv = 1.0f / sum;
+    __syncthreads();
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+        float a = 0.0f;
+        for (int t = 0; t <= pos; ++t) {
+            const uint8_t* vseg = vq + (size_t)(t * nkv + kh) * seg;
+            const float vs = *(const float*)vseg;
+            const int8_t* vq8 = (const int8_t*)(vseg + 4);
+            a += sc[t] * ((float)vq8[d] * vs);
+        }
+        out[(size_t)h * Dh + d] = a * inv * sigm(gate[(size_t)h * Dh + d]);
+    }
+}
+
 // ------------------------------------------------------------------ PLE
 // grid = hc stream. gated[s] = value * sigmoid(sign(sc) * sqrt(max(|sc|, 1e-6))), sc = <norm(key[s]), norm(res[s])> / sqrt(E)
 __global__ void k_ple_gate(const float* key, const float* value, const float* res, const float* nk, const float* nq,
@@ -688,6 +828,15 @@ __global__ void k_ple_conv(const float* norm, const float* cw, float* ring, floa
 __global__ void k_add2(float* r, const float* a, const float* b, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) r[i] += a[i] + b[i];
+}
+
+// ------------------------------------------------------------------ MTP
+// out[s * 2E + i] = (i < E) ? en[i] : hn[s * E + (i - E)]   -> per ogni stream s il vettore [e_norm ; h_norm_s] per eh_proj
+__global__ void k_mtp_cat(const float* en, const float* hn, float* out, int E, int hc) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2 * E * hc) return;
+    const int s = i / (2 * E), j = i % (2 * E);
+    out[i] = j < E ? en[j] : hn[(size_t)s * E + (j - E)];
 }
 
 }  // namespace gk
@@ -754,9 +903,12 @@ struct GpuForward::Impl {
     // memoria
     std::vector<void*> dev_allocs;       // da liberare con dfree
     std::vector<void*> host_allocs;      // da liberare con hostfree
-    size_t dense_bytes = 0, exp_dev_bytes = 0, exp_host_bytes = 0, kv_host_bytes = 0;
+    size_t dense_bytes = 0, exp_dev_bytes = 0, exp_host_bytes = 0, kv_host_bytes = 0, kv_q8_bytes = 0;
     int n_res = 0, n_spill = 0;
     bool kv_host = false;   // KV cache (kcache/vcache) in host pinned RAM (zero-copy) statt VRAM
+    bool kv_q8 = false;     // KV cache quantizzato Q8 per segment (head_dim): 1 float scale + int8 per element
+    int kv_seg = 0;         // byte di un segment = head_dim + 4
+    std::vector<uint8_t*> kq8, vq8;   // per layer full: [max_ctx * n_head_kv * kv_seg]
     // bulk-upload --mmap: ONE cudaMemcpyAsync of the whole GGUF into a single device buffer, then
     // repoint quantized tensors to it. bulk_dev = device buffers mirroring each mmap (for dev_ptr test).
     // bulk_host_reg = host mmaps registered with cudaHostRegister (need cudaHostUnregister on cleanup).
@@ -791,6 +943,9 @@ struct GpuForward::Impl {
         const uint8_t** dtab = nullptr;
         int tg = 0, tu = 0, td = 0;
         int64_t rbg = 0, rbu = 0, rbd = 0;
+        // MTP (solo blocco n_layer)
+        Dev eh_proj, hh_down, hh_up;
+        float *enorm = nullptr, *hnorm = nullptr, *hh_norm = nullptr;
     };
     std::vector<LayerDev> ld;
     Dev out_down, out_up, out_w;
@@ -822,7 +977,49 @@ struct GpuForward::Impl {
     std::vector<float> h_emb, h_ple_emb, h_logits, h_wts;
     std::vector<int32_t> h_ids;
 
-    Impl(const Model& mm, int ctx, bool kvh, bool bulk) : m(mm), h(mm.hp), max_ctx(ctx), kv_host(kvh), bulk_vram(bulk) {}
+    // MTP (Q4_MTP_GPU=1): il blocco di draft e' il layer di indice n_layer (ld/kcache/vcache/kq8/vq8/d_ids hanno n_layer+1 voci).
+    // Usa gli stessi scratch del tronco (d_res ecc.): il residuo del tronco va copiato in d_tres a fine step().
+    bool mtp_on = false;
+    int mtp_il = -1, mtp_pos = 0;
+    float *d_tres = nullptr, *d_men = nullptr, *d_mhn = nullptr, *d_meh = nullptr, *d_mlogits = nullptr;
+    std::vector<float> h_tres, h_mlogits;
+    // Esegue il blocco di draft. Preserva pos/graph_on/scap del tronco.
+    const float* mtp_run(int token) {
+        const LayerDev& L = ld[mtp_il];
+        if (mtp_pos >= max_ctx) throw std::runtime_error("mtp context full");
+        if (token < 0 || token >= h.n_vocab) throw std::runtime_error("mtp token fuori vocabolario");
+        const int save_pos = pos, save_scap = scap;
+        const bool save_graph = graph_on;
+        pos = mtp_pos;               // full_attn/k_attn_prep leggono "pos": qui e' la posizione nella cache di draft
+        scap = mtp_pos + 1;
+        graph_on = false;            // niente d_pos/graph per il draft (lanci diretti sullo stream di default)
+        try {
+            dequant_tensor_row(*m.tok_embd, token, h_emb.data());
+            h2d(d_emb, h_emb.data(), (size_t)E * sizeof(float));
+            Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_emb, L.enorm, d_men, E, 0, h.rms_eps);        // e_norm
+            Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_tres, L.hnorm, d_mhn, HC, 0, h.rms_eps);      // h_norm: UNA rms su hc*E
+            Q4_LAUNCH(gk::k_mtp_cat, cdiv(2 * E * h.hc, kSmBlock), kSmBlock, 0, d_men, d_mhn, d_meh, E, h.hc);
+            for (int s = 0; s < h.hc; ++s) mv(L.eh_proj, d_meh + (size_t)s * 2 * E, d_res + (size_t)s * E, E);   // res[s] = eh_proj @ [e ; h_s]
+
+            hc_mix(L.hc_attn_norm, &L.hc_attn_di, nullptr, L.hc_attn_up, d_cur, d_inj);
+            full_attn(mtp_il);
+            hc_combine();
+            hc_mix(L.hc_ffn_norm, &L.hc_ffn_di, nullptr, L.hc_ffn_up, d_cur, d_inj);
+            moe(mtp_il);
+            hc_combine();
+            hc_mix(L.hh_norm, nullptr, &L.hh_down, L.hh_up, d_cur, nullptr);
+            mv(out_w, d_cur, d_mlogits, h.n_vocab);
+            d2h(h_mlogits.data(), d_mlogits, (size_t)h.n_vocab * sizeof(float));
+        } catch (...) {
+            pos = save_pos; scap = save_scap; graph_on = save_graph;
+            throw;
+        }
+        pos = save_pos; scap = save_scap; graph_on = save_graph;
+        ++mtp_pos;
+        return h_mlogits.data();
+    }
+
+    Impl(const Model& mm, int ctx, bool kvh, bool kq8, bool bulk) : m(mm), h(mm.hp), max_ctx(ctx), kv_host(kvh), kv_q8(kq8), bulk_vram(bulk) {}
 
     // ---------------------------------------------------------------- upload
     float* dalloc_f(size_t n) {
@@ -932,10 +1129,17 @@ struct GpuForward::Impl {
             mv_group(sg, 3, d_cur);
         }
         const int* dp = graph_on ? d_pos : nullptr;
-        Q4_LAUNCH(gk::k_attn_prep, nh + nkv, kSmBlock, (size_t)(Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
-                  d_q, d_gattn, kcache[il], vcache[il], nh, Dh, kvd, h.rope_dim, pos, dp, h.rope_base, h.rms_eps);
-        Q4_LAUNCH(gk::k_attn_decode, nh, kSmBlock, (size_t)(scap + Dh + 32) * sizeof(float), d_q, kcache[il], vcache[il],
-                  d_gattn, d_att, nh, nkv, Dh, kvd, pos, dp, scap, 1.0f / sqrtf((float)Dh));
+        if (kv_q8) {
+            Q4_LAUNCH(gk::k_attn_prep_q8, nh + nkv, kSmBlock, (size_t)(2 * Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
+                      d_q, d_gattn, kq8[il], vq8[il], nh, Dh, kvd, h.rope_dim, pos, dp, h.rope_base, h.rms_eps, nkv, kv_seg);
+            Q4_LAUNCH(gk::k_attn_decode_q8, nh, kSmBlock, (size_t)(scap + Dh + 32) * sizeof(float), d_q, kq8[il], vq8[il],
+                      d_gattn, d_att, nh, nkv, Dh, kvd, pos, dp, scap, 1.0f / sqrtf((float)Dh), kv_seg);
+        } else {
+            Q4_LAUNCH(gk::k_attn_prep, nh + nkv, kSmBlock, (size_t)(Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
+                      d_q, d_gattn, kcache[il], vcache[il], nh, Dh, kvd, h.rope_dim, pos, dp, h.rope_base, h.rms_eps);
+            Q4_LAUNCH(gk::k_attn_decode, nh, kSmBlock, (size_t)(scap + Dh + 32) * sizeof(float), d_q, kcache[il], vcache[il],
+                      d_gattn, d_att, nh, nkv, Dh, kvd, pos, dp, scap, 1.0f / sqrtf((float)Dh));
+        }
         mv(L.attn_o, d_att, d_blk, E);
     }
 
@@ -1040,6 +1244,7 @@ struct GpuForward::Impl {
         for (float* p : st_ssm) if (p) dzero(p, (size_t)h.ssm_dt_rank * h.ssm_state * h.ssm_state * sizeof(float));
         if (ple_ring) dzero(ple_ring, (size_t)ple_L * HC * sizeof(float));
         pos = 0;
+        mtp_pos = 0;
         prev1 = prev2 = -1;
     }
     ~Impl() {
@@ -1083,7 +1288,7 @@ struct GpuForward::Impl {
 };
 
 // ---------------------------------------------------------------------- costruttore
-GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const std::string& expert_list, bool kv_host, bool bulk_vram) : p_(new Impl(m, max_ctx, kv_host, bulk_vram)) {
+GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const std::string& expert_list, bool kv_host, bool kv_q8, bool bulk_vram) : p_(new Impl(m, max_ctx, kv_host, kv_q8, bulk_vram)) {
     Impl& I = *p_;
     const Hparams& h = I.h;
     try {
@@ -1125,6 +1330,7 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
         I.conv_dim = 2 * I.key_dim + I.val_dim;
         I.qh = h.head_dim * h.n_head;
         I.kvd = h.head_dim * h.n_head_kv;
+        I.kv_seg = h.head_dim + 4;   // byte di un Q8 segment: float scale + int8[head_dim]
         if (h.ssm_dt_rank % h.ssm_n_group != 0) throw std::runtime_error("v heads non multiplo delle k heads");
         if (h.ple_layer >= 0 && h.ple_ngram > 3) throw std::runtime_error("PLE con ngram > 3 non supportato");
         const int E = I.E, HC = I.HC, NV = h.ssm_dt_rank, S = h.ssm_state, K = h.n_expert_used, NL = h.n_layer;
@@ -1134,15 +1340,33 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
             I.fuse = ef && atoi(ef) != 0;
             I.graph_on = eg && atoi(eg) != 0;
             if (I.fuse || I.graph_on) fprintf(stderr, "[gpu] Q4_FUSE=%d Q4_GRAPH=%d\n", (int)I.fuse, (int)I.graph_on);
+            const char* em = getenv("Q4_MTP_GPU");
+            if (em && atoi(em) != 0) {
+                const bool has = h.n_nextn > 0 && h.n_layer_all > h.n_layer && m.layers[h.n_layer].nextn_eh_proj &&
+                                 m.layers[h.n_layer].nextn_enorm && m.layers[h.n_layer].nextn_hnorm &&
+                                 m.layers[h.n_layer].nextn_hc_head_norm && m.layers[h.n_layer].nextn_hc_head_down &&
+                                 m.layers[h.n_layer].nextn_hc_head_up && !h.recr(h.n_layer);
+                if (has) { I.mtp_on = true; I.mtp_il = h.n_layer; fprintf(stderr, "[gpu] Q4_MTP_GPU=1: blocco MTP sul device\n"); }
+                else fprintf(stderr, "[gpu] Q4_MTP_GPU=1 ma il modello non ha il blocco MTP: ignorato\n");
+            }
         }
+        const int NLm = NL + (I.mtp_on ? 1 : 0);   // layer del tronco + eventuale blocco MTP
 #ifndef Q4_CUDA_EMU
         cudaSetDeviceFlags(cudaDeviceMapHost);   // ignorato se il contesto esiste gia'
 #endif
         // --- pesi densi (non-esperti) del tronco
-        I.ld.resize(NL);
-        for (int il = 0; il < NL; ++il) {
+        I.ld.resize(NLm);
+        for (int il = 0; il < NLm; ++il) {
             const Layer& L = m.layers[il];
             Impl::LayerDev& D = I.ld[il];
+            if (il >= NL) {   // blocco MTP: pesi nextn
+                D.eh_proj = I.up(L.nextn_eh_proj);
+                D.hh_down = I.up(L.nextn_hc_head_down);
+                D.hh_up = I.up(L.nextn_hc_head_up);
+                D.enorm = I.upvec(L.nextn_enorm);
+                D.hnorm = I.upvec(L.nextn_hnorm);
+                D.hh_norm = I.upvec(L.nextn_hc_head_norm);
+            }
             D.hc_attn_norm = I.upvec(L.hc_attn_norm);
             D.hc_ffn_norm = I.upvec(L.hc_ffn_norm);
             D.hc_attn_di = I.up(L.hc_attn_down_inject);
@@ -1185,14 +1409,26 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
         I.out_w = I.up(m.output ? m.output : m.tok_embd);
 
         // --- stati e scratch
-        I.st_conv.assign(NL, nullptr);
-        I.st_ssm.assign(NL, nullptr);
-        I.kcache.assign(NL, nullptr);
-        I.vcache.assign(NL, nullptr);
-        for (int il = 0; il < NL; ++il) {
+        I.st_conv.assign(NLm, nullptr);
+        I.st_ssm.assign(NLm, nullptr);
+        I.kcache.assign(NLm, nullptr);
+        I.vcache.assign(NLm, nullptr);
+        I.kq8.assign(NLm, nullptr);
+        I.vq8.assign(NLm, nullptr);
+        for (int il = 0; il < NLm; ++il) {
             if (h.recr(il)) {
                 I.st_conv[il] = I.dalloc_f((size_t)(I.kc - 1) * I.conv_dim);
                 I.st_ssm[il] = I.dalloc_f((size_t)NV * S * S);
+            } else if (I.kv_q8) {
+                // KV cache quantizzato Q8 per segment (head_dim): 1 float scale + int8[head_dim] = head_dim+4 byte.
+                // Halte la VRAM (~3.7x) vs fp32; negligible error on attention.
+                const size_t nseg = (size_t)max_ctx * h.n_head_kv;
+                const size_t nbytes = nseg * (size_t)I.kv_seg;
+                void* kp = dmalloc(nbytes); dzero(kp, nbytes); I.dev_allocs.push_back(kp);
+                void* vp = dmalloc(nbytes); dzero(vp, nbytes); I.dev_allocs.push_back(vp);
+                I.kq8[il] = (uint8_t*)kp;
+                I.vq8[il] = (uint8_t*)vp;
+                I.kv_q8_bytes += 2 * nbytes;
             } else if (kv_host) {
                 // KV cache in host pinned RAM (zero-copy via PCIe): free VRAM, pay PCIe traffic per token.
                 const size_t nkv = (size_t)max_ctx * I.kvd;
@@ -1226,8 +1462,14 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
         I.d_ple_emb = I.dalloc_f(std::max<size_t>(1, I.h_ple_emb.size()));
         I.d_key = I.dalloc_f(HC);      I.d_value = I.dalloc_f(E);     I.d_gated = I.dalloc_f(HC);
         I.d_norm = I.dalloc_f(HC);     I.d_convp = I.dalloc_f(HC);    I.d_logits = I.dalloc_f(h.n_vocab);
-        I.d_wts = I.dalloc_f((size_t)NL * K);
-        I.d_ids = (int*)I.dalloc_f((size_t)NL * K);
+        I.d_wts = I.dalloc_f((size_t)NLm * K);
+        I.d_ids = (int*)I.dalloc_f((size_t)NLm * K);
+        if (I.mtp_on) {
+            I.d_tres = I.dalloc_f(HC);     I.d_men = I.dalloc_f(E);     I.d_mhn = I.dalloc_f(HC);
+            I.d_meh = I.dalloc_f((size_t)2 * E * h.hc);                  I.d_mlogits = I.dalloc_f(h.n_vocab);
+            I.h_tres.assign(HC, 0.0f);
+            I.h_mlogits.assign(h.n_vocab, 0.0f);
+        }
         I.h_emb.assign(E, 0.0f);
         I.h_logits.assign(h.n_vocab, 0.0f);
         I.h_wts.assign((size_t)NL * K, 0.0f);
@@ -1256,12 +1498,12 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
                 throw std::runtime_error("expert list dims mismatch (layer/expert)");
         }
         size_t used = 0;
-        for (int il = 0; il < NL; ++il) {
+        for (int il = 0; il < NLm; ++il) {
             const Layer& L = m.layers[il];
             Impl::LayerDev& D = I.ld[il];
             const TensorInfo* tt[3] = {L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps};
             std::vector<uint8_t> want((size_t)NE, 0);
-            if (has_list) {
+            if (has_list && il < NL) {   // il == NL (blocco MTP): nessuna calibrazione, prende cio' che resta del budget
                 for (int e = 0; e < NE; ++e) want[e] = elist.used[il][e];
             } else {
                 for (int e = 0; e < NE; ++e) want[e] = 1;
@@ -1347,6 +1589,8 @@ GpuForward::Stats GpuForward::stats() const {
     st.expert_pinned_gb = p_->exp_host_bytes / 1e9;
     st.dense_vram_gb = p_->dense_bytes / 1e9;
     st.kv_host_gb = p_->kv_host_bytes / 1e9;
+    st.kv_q8_gb = p_->kv_q8_bytes / 1e9;
+    st.kv_q8 = p_->kv_q8;
     return st;
 }
 
@@ -1378,10 +1622,31 @@ const float* GpuForward::step(int token) {
         d2h(I.h_wts.data(), I.d_wts, I.h_wts.size() * sizeof(float));
         for (int il = 0; il < h.n_layer; ++il) on_route(il, I.h_ids.data() + (size_t)il * K, I.h_wts.data() + (size_t)il * K, K);
     }
+    if (I.mtp_on) d2d(I.d_tres, I.d_res, (size_t)I.HC * sizeof(float));   // residuo del tronco per il draft MTP
     I.prev2 = I.prev1;
     I.prev1 = token;
     ++I.pos;
     return I.h_logits.data();
+}
+
+// ---------------------------------------------------------------------- MTP
+bool GpuForward::mtp_available() const { return p_->mtp_on; }
+int GpuForward::mtp_pos() const { return p_->mtp_pos; }
+void GpuForward::mtp_reset() {
+    // la cache di draft non va azzerata: le posizioni > mtp_pos non vengono lette
+    p_->mtp_pos = 0;
+}
+const float* GpuForward::trunk_res() {
+    Impl& I = *p_;
+    if (!I.mtp_on) throw std::runtime_error("trunk_res: Q4_MTP_GPU non attivo");
+    d2h(I.h_tres.data(), I.d_tres, (size_t)I.HC * sizeof(float));
+    return I.h_tres.data();
+}
+const float* GpuForward::mtp_step(int token, const float* trunk_res_hc) {
+    Impl& I = *p_;
+    if (!I.mtp_on) throw std::runtime_error("MTP non attivo (serve Q4_MTP_GPU=1 e un modello col blocco nextn)");
+    if (trunk_res_hc && trunk_res_hc != I.h_tres.data()) h2d(I.d_tres, trunk_res_hc, (size_t)I.HC * sizeof(float));
+    return I.mtp_run(token);
 }
 
 void GpuForward::test_matvec(const TensorInfo& w, int64_t row0, int64_t nrows, const float* x, float* y) {

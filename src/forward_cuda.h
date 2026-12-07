@@ -26,12 +26,15 @@ public:
     // rest stay in host pinned (zero-copy via PCIe). If empty, fallback: whole layers in VRAM by budget.
     // kv_host: if true, the KV cache (kcache/vcache) of the full-attention layers stays in host pinned
     // memory (zero-copy via PCIe) instead of VRAM. Frees VRAM for more experts; costs PCIe traffic per token.
+    // kv_q8: if true, the KV cache of the full-attention layers is stored quantized Q8 per segment (head_dim):
+    // one float scale + int8 per element (head_dim+4 bytes vs 4*head_dim). ~3.7x less VRAM, negligible error.
+    // Takes priority over kv_host when both are set.
     // bulk_vram (--mmap): push the WHOLE model in VRAM with ONE bulk transfer. cudaHostRegister the
     // mmap'd GGUF data region, cudaMemcpyAsync the entire block into a single device buffer, then repoint
     // every quantized tensor to it. This is the fastest load path (no per-tensor H2D). token_embd and
     // per_layer_token_embd stay on host (dequantized on host); F32 norms stay on host. When true, the
     // expert budget/list/spill logic is bypassed: all experts are device-resident.
-    GpuForward(const Model& m, int max_ctx = 2048, double expert_vram_gb = -1.0, const std::string& expert_list = std::string(), bool kv_host = false, bool bulk_vram = false);
+    GpuForward(const Model& m, int max_ctx = 2048, double expert_vram_gb = -1.0, const std::string& expert_list = std::string(), bool kv_host = false, bool kv_q8 = false, bool bulk_vram = false);
     ~GpuForward();
     GpuForward(const GpuForward&) = delete;
     GpuForward& operator=(const GpuForward&) = delete;
@@ -39,14 +42,23 @@ public:
     void reset();
     const float* step(int token);   // logits [n_vocab] sull'host, validi fino al prossimo step()
     int pos() const;
-    bool mtp_available() const { return false; }
+    // MTP (draft head) sulla GPU: attivo solo con Q4_MTP_GPU=1 e se il modello ha il blocco nextn. Stessa semantica di
+    // CpuForward: mtp_step(token, res) esegue il blocco di draft alla posizione mtp_pos(), accoda K/V alla cache di draft,
+    // avanza mtp_pos() e ritorna i logits [n_vocab]; NON tocca stato/KV/pos del tronco.
+    // res = residuo del tronco [hc*n_embd] dopo l'ultimo step(): nullptr oppure il puntatore di trunk_res() = usa la
+    // copia gia' sul device (nessun upload); altro puntatore = lo carica sul device.
+    bool mtp_available() const;
+    const float* mtp_step(int token, const float* trunk_res_hc = nullptr);
+    const float* trunk_res();     // residuo del tronco sull'host (copia dal device, ~32 KB)
+    void mtp_reset();
+    int mtp_pos() const;
 
     // Chiamati DOPO lo step (i dati vengono dal device a fine token).
     std::function<void(int il, const int32_t* ids, const float* w, int k)> on_route;
     // Debug: se impostato, ogni layer fa un sync e copia la residua (lento).
     std::function<void(int il, const float* res_hc)> on_layer;
 
-    struct Stats { int layers_resident = 0, layers_spilled = 0; double expert_vram_gb = 0, expert_pinned_gb = 0, dense_vram_gb = 0, kv_host_gb = 0; };
+    struct Stats { int layers_resident = 0, layers_spilled = 0; double expert_vram_gb = 0, expert_pinned_gb = 0, dense_vram_gb = 0, kv_host_gb = 0, kv_q8_gb = 0; bool kv_q8 = false; };
     Stats stats() const;
 
     // Solo per test: matvec con i kernel di questo file su un tensore reale (upload temporaneo).

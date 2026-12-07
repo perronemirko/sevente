@@ -24,16 +24,16 @@ public:
     std::function<void(int il, const int32_t* ids, const float* w, int k)> on_route;
     std::function<void(int il, const float* res_hc)> on_layer;
 
-    Engine(const Model& m, int ctx, bool gpu_full, double expert_vram_gb = -1.0, const std::string& expert_list = std::string(), bool kv_host = false, bool bulk_vram = false) {
+    Engine(const Model& m, int ctx, bool gpu_full, double expert_vram_gb = -1.0, const std::string& expert_list = std::string(), bool kv_host = false, bool kv_q8 = false, bool bulk_vram = false) {
         if (gpu_full) {
 #ifdef Q4_GPU_FULL
-            gpu_.reset(new GpuForward(m, ctx, expert_vram_gb, expert_list, kv_host, bulk_vram));
+            gpu_.reset(new GpuForward(m, ctx, expert_vram_gb, expert_list, kv_host, kv_q8, bulk_vram));
 #else
-            (void)expert_vram_gb; (void)expert_list; (void)kv_host; (void)bulk_vram;
+            (void)expert_vram_gb; (void)expert_list; (void)kv_host; (void)kv_q8; (void)bulk_vram;
             throw std::runtime_error("--gpu-full/--mmap richiede la build CUDA: cmake -DQ4_CUDA=ON (target *_cuda)");
 #endif
         } else {
-            cpu_.reset(new CpuForward(m, ctx));
+            cpu_.reset(new CpuForward(m, ctx, kv_q8));
         }
     }
 
@@ -48,9 +48,12 @@ public:
         }
         return gpu_step(token);
     }
-    bool mtp_available() const { return cpu_ ? cpu_->mtp_available() : false; }
-    const float* mtp_step(int token, const float* res) { return cpu_->mtp_step(token, res); }
-    const float* trunk_res() const { return cpu_->trunk_res(); }
+    // MTP: CPU sempre (se il modello ha il blocco); GPU solo con Q4_MTP_GPU=1 (vedi forward_cuda.h)
+    bool mtp_available() const { return cpu_ ? cpu_->mtp_available() : gpu_mtp_available(); }
+    const float* mtp_step(int token, const float* res) { return cpu_ ? cpu_->mtp_step(token, res) : gpu_mtp_step(token, res); }
+    const float* trunk_res() { return cpu_ ? cpu_->trunk_res() : gpu_trunk_res(); }
+    void mtp_reset() { if (cpu_) cpu_->mtp_reset(); else gpu_mtp_reset(); }
+    int mtp_pos() const { return cpu_ ? cpu_->mtp_pos() : gpu_mtp_pos(); }
 
     void print_gpu_stats(FILE* f) const {
 #ifdef Q4_GPU_FULL
@@ -58,6 +61,8 @@ public:
             const GpuForward::Stats s = gpu_->stats();
             fprintf(f, "[gpu-full] pesi densi %.2f GB in VRAM | experts: %d layer in VRAM (%.2f GB), %d layer in host pinned (%.2f GB, via PCIe) | KV in host RAM: %.2f GB (via PCIe)\n",
                     s.dense_vram_gb, s.layers_resident, s.expert_vram_gb, s.layers_spilled, s.expert_pinned_gb, s.kv_host_gb);
+            if (s.kv_q8)
+                fprintf(f, "[gpu-full] KV quantizzato Q8 per segment in VRAM: %.2f GB (head_dim+4 byte/seg)\n", s.kv_q8_gb);
         }
 #else
         (void)f;
@@ -73,11 +78,21 @@ private:
         gpu_->on_layer = on_layer;
         return gpu_->step(t);
     }
+    bool gpu_mtp_available() const { return gpu_->mtp_available(); }
+    const float* gpu_mtp_step(int t, const float* r) { return gpu_->mtp_step(t, r); }
+    const float* gpu_trunk_res() { return gpu_->trunk_res(); }
+    void gpu_mtp_reset() { gpu_->mtp_reset(); }
+    int gpu_mtp_pos() const { return gpu_->mtp_pos(); }
     std::unique_ptr<GpuForward> gpu_;
 #else
     void gpu_reset() {}
     int gpu_pos() const { return 0; }
     const float* gpu_step(int) { return nullptr; }
+    bool gpu_mtp_available() const { return false; }
+    const float* gpu_mtp_step(int, const float*) { return nullptr; }
+    const float* gpu_trunk_res() { return nullptr; }
+    void gpu_mtp_reset() {}
+    int gpu_mtp_pos() const { return 0; }
 #endif
     std::unique_ptr<CpuForward> cpu_;
 };

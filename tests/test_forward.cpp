@@ -54,7 +54,31 @@ int main(int argc, char** argv) {
             worst = std::max(worst, mx / std::max(scale, 1e-9));
         }
         printf("errore relativo peggiore: %.3g   scelte esperti diverse: %d/%d\n", worst, bad_route, T * NL);
-        const bool ok = worst < 1e-3 && bad_route == 0;
+        bool ok = worst < 1e-3 && bad_route == 0;
+
+        // --- KV quantizzato Q8 (CPU path): compare against the numpy reference (looser tolerance).
+        {
+            CpuForward fwq(m, 64, true);   // kv_q8 = true
+            int cur_t2 = 0, bad_route2 = 0;
+            fwq.on_route = [&](int il, const int32_t* ids, const float*, int k) {
+                for (int i = 0; i < k; ++i)
+                    if (ids[i] != route[((size_t)cur_t2 * NL + il) * K + i]) { ++bad_route2; break; }
+            };
+            double worst2 = 0;
+            for (int t = 0; t < T; ++t) {
+                cur_t2 = t;
+                const float* lg = fwq.step(tok[t]);
+                double mx = 0, scale = 0;
+                for (int v = 0; v < V; ++v) {
+                    mx = std::max(mx, (double)std::fabs(lg[v] - ref[(size_t)t * V + v]));
+                    scale = std::max(scale, (double)std::fabs(ref[(size_t)t * V + v]));
+                }
+                worst2 = std::max(worst2, mx / std::max(scale, 1e-9));
+            }
+            printf("kv-q8 (cpu) vs ref: error relative peor: %.3g   choices experts diverse: %d/%d\n", worst2, bad_route2, T * NL);
+            ok = ok && (worst2 < 5e-2 && bad_route2 == 0);
+        }
+
         printf("%s\n", ok ? "OK" : "ERRORE");
         return ok ? 0 : 1;
     } catch (const std::exception& e) {

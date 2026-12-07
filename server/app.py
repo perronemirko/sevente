@@ -13,6 +13,9 @@
 #         promote in VRAM only the experts from the calibration list; optional VRAM cap in GB)
 #   Env:  Q4_KV_HOST=1  (only with Q4_GPU=1 / --gpu-full: keep the KV cache in host RAM (pinned,
 #         zero-copy via PCIe) instead of VRAM; frees VRAM for more experts, costs PCIe traffic/token)
+#   Env:  Q4_KV_Q8=1  (any path: store the KV cache quantized Q8 per segment (head_dim): one float
+#         scale + int8 per element, ~3.7x less memory, negligible error. Works on the CPU forward and
+#         the GPU-resident forward alike.)
 #   Env:  Q4_MMAP=1  (push the WHOLE model in VRAM with ONE bulk cudaMemcpyAsync after cudaHostRegister
 #         of the mmap'd GGUF: fastest load, bypasses the expert-list/budget logic; implies --gpu-full,
 #         so MTP is disabled. Use when the model takes too long to load per-tensor.)
@@ -33,6 +36,7 @@ _MTP = os.environ.get("Q4_MTP", "1") == "1" and not _GPU_FULL and not _MMAP
 _EXPERT_LIST = os.environ.get("Q4_EXPERT_LIST", "")
 _EXPERT_VRAM_GB = os.environ.get("Q4_EXPERT_VRAM_GB", "")
 _KV_HOST = os.environ.get("Q4_KV_HOST", "0") == "1"
+_KV_Q8 = os.environ.get("Q4_KV_Q8", "0") == "1"
 _MMAP = os.environ.get("Q4_MMAP", "0") == "1"
 _proc = None
 _lock = threading.Lock()
@@ -55,6 +59,10 @@ def _start():
                 args += ["--expert-vram-gb", _EXPERT_VRAM_GB]
             if _KV_HOST:
                 args.append("--kv-host")
+        # --kv-q8 applies to BOTH the CPU forward and the GPU-resident forward: quantize the KV
+        # cache (Q8 per head-segment) to save memory, on any path.
+        if _KV_Q8:
+            args.append("--kv-q8")
         if _MTP:
             args.append("--mtp")
         # Route daemon stderr to a log file (Q4_LOG) or inherit it into the uvicorn log.

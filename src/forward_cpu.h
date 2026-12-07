@@ -16,7 +16,7 @@ namespace q4 {
 
 class CpuForward {
 public:
-    explicit CpuForward(const Model& m, int max_ctx = 2048);
+    explicit CpuForward(const Model& m, int max_ctx = 2048, bool kv_q8 = false);
 
     void reset();                       // azzera stati ricorrenti, KV cache, storia PLE
     const float* step(int token);       // elabora un token alla posizione pos(); ritorna i logits [n_vocab]
@@ -44,12 +44,15 @@ public:
 private:
     void hc_mix(const float* res, const TensorInfo* w_norm, const TensorInfo* w_down_inject, const TensorInfo* w_down,
                 const TensorInfo* w_up, float* cur, float* inject);
-    void hc_combine(const float* block_out, const float* inject);
+    void hc_combine(float* res, const float* block_out, const float* inject);   // res += 2*sigmoid(inject[s]) * block_out, per stream
     void deltanet(int il, const float* cur, float* out);
     void full_attn(int il, const float* cur, float* out);
     void moe(int il, const float* cur, float* out);
     void ple_embed(int token);
     void ple_block(int il);
+    // KV quantizzato Q8 per segment (head_dim): [float scale][int8 qs[head_dim]] = head_dim+4 byte.
+    void quant_seg(const float* src, uint8_t* dst, int SEG);
+    void dequant_seg(const uint8_t* src, float* dst, int SEG);
 
     const Model& m_;
     const Hparams& h_;
@@ -60,7 +63,12 @@ private:
     std::vector<std::vector<float>> conv_st_;   // per layer ricorrente: [(kc-1) * conv_dim]
     std::vector<std::vector<float>> ssm_st_;    // per layer ricorrente: [v_heads * S * S], riga j = dim v
     std::vector<std::vector<float>> kc_cache_, vc_cache_;   // per layer full: [max_ctx * kvd]
+    std::vector<std::vector<uint8_t>> kq8_, vq8_;           // per layer full: [max_ctx * n_head_kv * (head_dim+4)]
     std::vector<int> full_idx_;                 // layer -> indice nelle cache (-1 se ricorrente)
+    bool kv_q8_ = false;
+    int kv_seg_ = 0;                          // byte di un Q8 segment = head_dim + 4
+    std::vector<float> ktmp_, vtmp_;          // scratch [kvd] for quantized K/V write
+    std::vector<float> kdec_, vdec_;          // scratch [kvd] for dequantized K/V read
 
     // MTP draft block (il = n_layer): separate KV cache + running position, independent of the trunk.
     int mtp_il_ = -1;                         // index of the MTP block, -1 = absent

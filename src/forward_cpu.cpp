@@ -15,7 +15,7 @@
 
 namespace q4 {
 
-CpuForward::CpuForward(const Model& m, int max_ctx) : m_(m), h_(m.hp), max_ctx_(max_ctx) {
+CpuForward::CpuForward(const Model& m, int max_ctx, bool kv_q8) : m_(m), h_(m.hp), max_ctx_(max_ctx), kv_q8_(kv_q8) {
     E_ = h_.n_embd;
     HC_ = h_.hc_dim();
     kc_ = h_.ssm_conv;
@@ -24,6 +24,7 @@ CpuForward::CpuForward(const Model& m, int max_ctx) : m_(m), h_(m.hp), max_ctx_(
     conv_dim_ = 2 * key_dim_ + val_dim_;
     qh_ = h_.head_dim * h_.n_head;
     kvd_ = h_.head_dim * h_.n_head_kv;
+    kv_seg_ = h_.head_dim + 4;   // byte di un Q8 segment: float scale + int8[head_dim]
     if (h_.ssm_dt_rank % h_.ssm_n_group != 0) throw std::runtime_error("v heads non multiplo delle k heads");
     if (h_.ple_layer >= 0 && h_.ple_ngram > 3) throw std::runtime_error("PLE con ngram > 3 non supportato (si tengono 2 token precedenti)");
 
@@ -31,15 +32,26 @@ CpuForward::CpuForward(const Model& m, int max_ctx) : m_(m), h_(m.hp), max_ctx_(
     ssm_st_.resize(h_.n_layer);
     kc_cache_.resize(h_.n_layer);
     vc_cache_.resize(h_.n_layer);
+    kq8_.resize(h_.n_layer);
+    vq8_.resize(h_.n_layer);
     full_idx_.assign(h_.n_layer, -1);
     for (int il = 0; il < h_.n_layer; ++il) {
         if (h_.recr(il)) {
             conv_st_[il].assign((size_t)(kc_ - 1) * conv_dim_, 0.0f);
             ssm_st_[il].assign((size_t)h_.ssm_dt_rank * h_.ssm_state * h_.ssm_state, 0.0f);
+        } else if (kv_q8_) {
+            // KV cache quantizzato Q8 per segment (head_dim): [float scale][int8 qs[head_dim]] = head_dim+4 byte.
+            const size_t nseg = (size_t)max_ctx_ * h_.n_head_kv;
+            kq8_[il].assign(nseg * (size_t)kv_seg_, 0);
+            vq8_[il].assign(nseg * (size_t)kv_seg_, 0);
         } else {
             kc_cache_[il].assign((size_t)max_ctx_ * kvd_, 0.0f);
             vc_cache_[il].assign((size_t)max_ctx_ * kvd_, 0.0f);
         }
+    }
+    if (kv_q8_) {
+        ktmp_.assign(kvd_, 0.0f); vtmp_.assign(kvd_, 0.0f);
+        kdec_.assign(kvd_, 0.0f); vdec_.assign(kvd_, 0.0f);
     }
     if (h_.ple_layer >= 0) {
         ple_hist_len_ = (h_.ple_conv_kernel - 1) * h_.ple_ngram;
@@ -119,10 +131,10 @@ void CpuForward::hc_mix(const float* res, const TensorInfo* w_norm, const Tensor
     }
 }
 
-void CpuForward::hc_combine(const float* block_out, const float* inject) {
+void CpuForward::hc_combine(float* res, const float* block_out, const float* inject) {
     for (int s = 0; s < h_.hc; ++s) {
         const float w = 2.0f * sigmoidf_(inject[s]);
-        float* r = res_.data() + (size_t)s * E_;
+        float* r = res + (size_t)s * E_;
         for (int d = 0; d < E_; ++d) r[d] += w * block_out[d];
     }
 }
@@ -201,6 +213,33 @@ void CpuForward::deltanet(int il, const float* cur, float* out) {
     matvec(*L.ssm_out, 0, E_, fin.data(), out);
 }
 
+// ------------------------------------------------------------------ KV quantizzato Q8 per segment
+// dst layout per segment: [float scale][int8 qs[SEG]] = SEG+4 byte. scale = amax/127 (symmetric).
+void CpuForward::quant_seg(const float* src, uint8_t* dst, int SEG) {
+    float amax = 0.0f;
+    for (int i = 0; i < SEG; ++i) amax = std::max(amax, std::fabs(src[i]));
+    const float scale = amax > 0.0f ? amax / 127.0f : 0.0f;
+    std::memcpy(dst, &scale, sizeof(float));
+    int8_t* qs = (int8_t*)(dst + 4);
+    if (scale > 0.0f) {
+        const float inv = 1.0f / scale;
+        for (int i = 0; i < SEG; ++i) {
+            float v = src[i] * inv;
+            int q = (int)std::nearbyintf(v);
+            if (q > 127) q = 127; else if (q < -127) q = -127;
+            qs[i] = (int8_t)q;
+        }
+    } else {
+        for (int i = 0; i < SEG; ++i) qs[i] = 0;
+    }
+}
+void CpuForward::dequant_seg(const uint8_t* src, float* dst, int SEG) {
+    float scale;
+    std::memcpy(&scale, src, sizeof(float));
+    const int8_t* qs = (const int8_t*)(src + 4);
+    for (int i = 0; i < SEG; ++i) dst[i] = (float)qs[i] * scale;
+}
+
 // ------------------------------------------------------------------ full attention
 void CpuForward::full_attn(int il, const float* cur, float* out) {
     const Layer& L = m_.layers[il];
@@ -220,13 +259,26 @@ void CpuForward::full_attn(int il, const float* cur, float* out) {
     matvec(*L.attn_k, 0, kvd_, cur, kraw.data());
     matvec(*L.attn_v, 0, kvd_, cur, vraw.data());
     const float* kn = f32_data(L.attn_k_norm);
-    float* kcache = kc_cache_[il].data() + (size_t)pos_ * kvd_;
-    float* vcache = vc_cache_[il].data() + (size_t)pos_ * kvd_;
-    for (int hh = 0; hh < nkv; ++hh) {
-        rmsnorm(kraw.data() + (size_t)hh * D, kn, kcache + (size_t)hh * D, D, h_.rms_eps);
-        rope_neox(kcache + (size_t)hh * D, h_.rope_dim, pos_, h_.rope_base);
+    if (kv_q8_) {
+        // K/V -> scratch fp32, poi quantize a Q8 per segment (head_dim).
+        for (int hh = 0; hh < nkv; ++hh) {
+            rmsnorm(kraw.data() + (size_t)hh * D, kn, ktmp_.data() + (size_t)hh * D, D, h_.rms_eps);
+            rope_neox(ktmp_.data() + (size_t)hh * D, h_.rope_dim, pos_, h_.rope_base);
+        }
+        std::copy(vraw.begin(), vraw.end(), vtmp_.begin());
+        for (int hh = 0; hh < nkv; ++hh) {
+            quant_seg(ktmp_.data() + (size_t)hh * D, kq8_[il].data() + (size_t)(pos_ * nkv + hh) * kv_seg_, D);
+            quant_seg(vtmp_.data() + (size_t)hh * D, vq8_[il].data() + (size_t)(pos_ * nkv + hh) * kv_seg_, D);
+        }
+    } else {
+        float* kcache = kc_cache_[il].data() + (size_t)pos_ * kvd_;
+        float* vcache = vc_cache_[il].data() + (size_t)pos_ * kvd_;
+        for (int hh = 0; hh < nkv; ++hh) {
+            rmsnorm(kraw.data() + (size_t)hh * D, kn, kcache + (size_t)hh * D, D, h_.rms_eps);
+            rope_neox(kcache + (size_t)hh * D, h_.rope_dim, pos_, h_.rope_base);
+        }
+        std::copy(vraw.begin(), vraw.end(), vcache);
     }
-    std::copy(vraw.begin(), vraw.end(), vcache);
 
     const float scale = 1.0f / std::sqrt((float)D);
     const int group = nh / nkv;
@@ -235,17 +287,31 @@ void CpuForward::full_attn(int il, const float* cur, float* out) {
         const int kh = hh / group;
         const float* qv = q.data() + (size_t)hh * D;
         for (int t = 0; t <= pos_; ++t) {
-            const float* kt = kc_cache_[il].data() + (size_t)t * kvd_ + (size_t)kh * D;
             float a = 0;
-            for (int d = 0; d < D; ++d) a += qv[d] * kt[d];
+            if (kv_q8_) {
+                const uint8_t* kseg = kq8_[il].data() + (size_t)(t * nkv + kh) * kv_seg_;
+                const float ks = *(const float*)kseg;
+                const int8_t* kq8 = (const int8_t*)(kseg + 4);
+                for (int d = 0; d < D; ++d) a += qv[d] * ((float)kq8[d] * ks);
+            } else {
+                const float* kt = kc_cache_[il].data() + (size_t)t * kvd_ + (size_t)kh * D;
+                for (int d = 0; d < D; ++d) a += qv[d] * kt[d];
+            }
             sc[t] = a * scale;
         }
         softmax_inplace(sc.data(), pos_ + 1);
         float* o = att.data() + (size_t)hh * D;
         std::fill(o, o + D, 0.0f);
         for (int t = 0; t <= pos_; ++t) {
-            const float* vt = vc_cache_[il].data() + (size_t)t * kvd_ + (size_t)kh * D;
-            for (int d = 0; d < D; ++d) o[d] += sc[t] * vt[d];
+            if (kv_q8_) {
+                const uint8_t* vseg = vq8_[il].data() + (size_t)(t * nkv + kh) * kv_seg_;
+                const float vs = *(const float*)vseg;
+                const int8_t* vq8 = (const int8_t*)(vseg + 4);
+                for (int d = 0; d < D; ++d) o[d] += sc[t] * ((float)vq8[d] * vs);
+            } else {
+                const float* vt = vc_cache_[il].data() + (size_t)t * kvd_ + (size_t)kh * D;
+                for (int d = 0; d < D; ++d) o[d] += sc[t] * vt[d];
+            }
         }
         for (int d = 0; d < D; ++d) o[d] *= sigmoidf_(gate[(size_t)hh * D + d]);
     }
@@ -378,11 +444,11 @@ const float* CpuForward::step(int token) {
         hc_mix(res_.data(), L.hc_attn_norm, L.hc_attn_down_inject, nullptr, L.hc_attn_up, cur.data(), inject.data());
         if (h_.recr(il)) deltanet(il, cur.data(), blk.data());
         else full_attn(il, cur.data(), blk.data());
-        hc_combine(blk.data(), inject.data());
+        hc_combine(res_.data(), blk.data(), inject.data());
 
         hc_mix(res_.data(), L.hc_ffn_norm, L.hc_ffn_down_inject, nullptr, L.hc_ffn_up, cur.data(), inject.data());
         moe(il, cur.data(), blk.data());
-        hc_combine(blk.data(), inject.data());
+        hc_combine(res_.data(), blk.data(), inject.data());
 
         if (on_layer) on_layer(il, res_.data());
     }
@@ -475,7 +541,7 @@ const float* CpuForward::mtp_step(int token, const float* trunk_res_hc) {
         }
         matvec(*L.attn_output, 0, E, m_att_.data(), m_blk_.data());
     }
-    hc_combine(m_blk_.data(), m_inj_.data());
+    hc_combine(m_res_.data(), m_blk_.data(), m_inj_.data());   // nel residuo del DRAFT (prima andava per errore in res_ del tronco)
 
     // ffn mix + MoE (draft) + combine
     hc_mix(m_res_.data(), L.hc_ffn_norm, L.hc_ffn_down_inject, nullptr, L.hc_ffn_up, m_cur_.data(), m_inj_.data());
@@ -511,7 +577,7 @@ const float* CpuForward::mtp_step(int token, const float* trunk_res_hc) {
         sg = sigmoidf_(sg);
         for (int d = 0; d < E; ++d) m_blk_[d] += m_o_[d] * sg;
     }
-    hc_combine(m_blk_.data(), m_inj_.data());
+    hc_combine(m_res_.data(), m_blk_.data(), m_inj_.data());
 
     // head mix (hc_head_norm/down/up) -> cur -> logits
     hc_mix(m_res_.data(), L.nextn_hc_head_norm, nullptr, L.nextn_hc_head_down, L.nextn_hc_head_up, m_cur_.data(), nullptr);
