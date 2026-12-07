@@ -40,7 +40,7 @@ public:
     GpuForward& operator=(const GpuForward&) = delete;
 
     void reset();
-    const float* step(int token);   // logits [n_vocab] sull'host, validi fino al prossimo step()
+    const float* step(int token, bool want_logits = true);   // want_logits=false: prefill, ritorna nullptr;  logits [n_vocab] sull'host, validi fino al prossimo step()
     int pos() const;
     // MTP (draft head) sulla GPU: attivo solo con Q4_MTP_GPU=1 e se il modello ha il blocco nextn. Stessa semantica di
     // CpuForward: mtp_step(token, res) esegue il blocco di draft alla posizione mtp_pos(), accoda K/V alla cache di draft,

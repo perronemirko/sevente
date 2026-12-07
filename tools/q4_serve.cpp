@@ -339,6 +339,11 @@ int main(int argc, char** argv) {
 
         long req_id = 0;
         std::string line;
+        // Riuso del prefisso: token realmente passati al motore (prompt + generati) e modalita' (spec o no) dell'ultima
+        // richiesta. DeltaNet e' ricorrente: non si puo' tornare indietro, si riusa solo se i vecchi token sono PREFISSO
+        // ESATTO del nuovo prompt (e con almeno un token nuovo, che serve per i logits).
+        std::vector<int> fed;
+        bool fed_spec = false;
         while (next_request(req_id, line)) {
             auto cancelled = [&]() { return g_cancel_upto.load() >= req_id; };
             std::string prompt; std::vector<int> ids; int max_tokens; double temperature; bool stream = false;
@@ -367,7 +372,14 @@ int main(int argc, char** argv) {
             }
             max_tokens = std::min(max_tokens, ctx - n_prompt);
 
-            fw.reset();
+            const bool spec_now = use_mtp && temperature <= 0.0 && !sp.penalties();
+            size_t reuse = 0;
+            if (!fed.empty() && fed.size() < seq.size() && fed_spec == spec_now && (int)fed.size() == fw.pos() &&
+                std::equal(fed.begin(), fed.end(), seq.begin()))
+                reuse = fed.size();
+            if (reuse == 0) { fw.reset(); fed.clear(); }
+            fed_spec = spec_now;
+            fprintf(stderr, "[prefix] riuso %zu / %d token del prompt\n", reuse, n_prompt);
             std::vector<int> out;
             const int eos = h.eos_id;
             std::string finish = "max_tokens";
@@ -377,8 +389,11 @@ int main(int argc, char** argv) {
             // ---- Prefill: trunk + (if MTP) warm the draft KV over the SAME accepted prefix ----
             const float* lg = nullptr;
             const auto t_prefill0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < n_prompt && !cancelled(); ++i) {
-                lg = fw.step(seq[i]);
+            for (int i = (int)reuse; i < n_prompt && !cancelled(); ++i) {
+                // i logits servono solo dopo l'ultimo token del prompt: gli altri passi li saltano (testa LM + d2h)
+                const float* l = fw.step(seq[i], i == n_prompt - 1);
+                fed.push_back(seq[i]);
+                if (i == n_prompt - 1) lg = l;
                 if (spec) fw.mtp_warm(seq[i]);  // solo K/V di draft, niente logits; keeps mtp_pos_ == pos_
             }
             const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_prefill0).count();
@@ -414,7 +429,7 @@ int main(int argc, char** argv) {
                     const float* dl = fw.mtp_draft(t0);
                     const int t1 = (int)(std::max_element(dl, dl + h.n_vocab) - dl);
                     // verify position of t0 with the trunk
-                    lg = fw.step(t0);
+                    lg = fw.step(t0); fed.push_back(t0);
                     out.push_back(t0);
                     emit_delta(t0);
                     if ((int)out.size() >= max_tokens) break;
@@ -424,7 +439,7 @@ int main(int argc, char** argv) {
                         if (eos >= 0 && t1 == eos) { finish = "eos"; out.push_back(t1); emit_delta(t1); break; }
                         out.push_back(t1);
                         emit_delta(t1);
-                        lg = fw.step(t1);
+                        lg = fw.step(t1); fed.push_back(t1);
                         fw.mtp_warm(t1);  // warm draft KV with accepted t1 (no logits)
                     }
                     // else: t1 rejected; both caches already aligned at the accepted length
@@ -438,7 +453,7 @@ int main(int argc, char** argv) {
                     if (eos >= 0 && chosen == eos) { finish = "eos"; break; }
                     out.push_back(chosen);
                     emit_delta(chosen);
-                    if (gen + 1 < max_tokens) lg = fw.step(chosen);
+                    if (gen + 1 < max_tokens) { lg = fw.step(chosen); fed.push_back(chosen); }
                 }
             }
             if (finish == "max_tokens" && cancelled()) finish = "cancelled";

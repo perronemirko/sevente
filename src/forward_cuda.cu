@@ -1185,7 +1185,7 @@ struct GpuForward::Impl {
     // Tutti i lanci di un token (dal broadcast dell'embedding ai logits). Solo kernel: nessuna copia/sync, quindi
     // catturabile in un graph. Embedding, ple_gather e upload di d_pos stanno in step(), prima di questo.
     // on_layer != nullptr (debug) fa sync + copia per layer: mai insieme alla cattura.
-    void body(const std::function<void(int, const float*)>* on_layer) {
+    void body(const std::function<void(int, const float*)>* on_layer, bool head = true) {
         std::vector<float> dbg;
         Q4_LAUNCH(gk::k_bcast, cdiv(HC, kSmBlock), kSmBlock, 0, d_emb, d_res, E, h.hc);
         for (int il = 0; il < h.n_layer; ++il) {
@@ -1208,6 +1208,7 @@ struct GpuForward::Impl {
                 (*on_layer)(il, dbg.data());
             }
         }
+        if (!head) return;   // prefill senza logits (solo senza graph: il graph e' catturato con la testa LM)
         hc_mix(out_hc_norm, nullptr, &out_down, out_up, d_cur, nullptr);
         mv(out_w, d_cur, d_logits, h.n_vocab);
     }
@@ -1614,7 +1615,7 @@ GpuForward::Stats GpuForward::stats() const {
     return st;
 }
 
-const float* GpuForward::step(int token) {
+const float* GpuForward::step(int token, bool want_logits) {
     Impl& I = *p_;
     const Hparams& h = I.h;
     if (token < 0 || token >= h.n_vocab) throw std::runtime_error("token fuori vocabolario");
@@ -1634,8 +1635,11 @@ const float* GpuForward::step(int token) {
     if (I.graph_on && !on_layer) I.run_graph();
     else
 #endif
-        I.body(on_layer ? &on_layer : nullptr);
-    d2h(I.h_logits.data(), I.d_logits, (size_t)h.n_vocab * sizeof(float));   // unico sync per token
+        I.body(on_layer ? &on_layer : nullptr, want_logits);
+    // want_logits=false (prefill): niente testa LM (se non in graph) ne' d2h dei logits. NB: senza d2h bloccante il token
+    // non ha sync; l'ordine sullo stream di default e' comunque garantito dai lanci/copie successivi.
+    if (want_logits)
+        d2h(I.h_logits.data(), I.d_logits, (size_t)h.n_vocab * sizeof(float));   // unico sync per token
 
     if (on_route) {
         d2h(I.h_ids.data(), I.d_ids, I.h_ids.size() * sizeof(int32_t));
@@ -1646,7 +1650,7 @@ const float* GpuForward::step(int token) {
     I.prev2 = I.prev1;
     I.prev1 = token;
     ++I.pos;
-    return I.h_logits.data();
+    return want_logits ? I.h_logits.data() : nullptr;
 }
 
 // ---------------------------------------------------------------------- MTP

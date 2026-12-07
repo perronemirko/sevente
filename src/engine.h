@@ -40,13 +40,13 @@ public:
     bool is_gpu_full() const { return !cpu_; }
     void reset() { if (cpu_) cpu_->reset(); else gpu_reset(); }
     int pos() const { return cpu_ ? cpu_->pos() : gpu_pos(); }
-    const float* step(int token) {
+    const float* step(int token, bool want_logits = true) {
         if (cpu_) {
             cpu_->on_route = on_route;
             cpu_->on_layer = on_layer;
-            return cpu_->step(token);
+            return cpu_->step(token);   // CPU: i logits si calcolano sempre
         }
-        return gpu_step(token);
+        return gpu_step(token, want_logits);
     }
     // MTP: CPU sempre (se il modello ha il blocco); GPU solo con Q4_MTP_GPU=1 (vedi forward_cuda.h)
     bool mtp_available() const { return cpu_ ? cpu_->mtp_available() : gpu_mtp_available(); }
@@ -76,10 +76,10 @@ private:
 #ifdef Q4_GPU_FULL
     void gpu_reset() { gpu_->reset(); }
     int gpu_pos() const { return gpu_->pos(); }
-    const float* gpu_step(int t) {
+    const float* gpu_step(int t, bool want_logits) {
         gpu_->on_route = on_route;
         gpu_->on_layer = on_layer;
-        return gpu_->step(t);
+        return gpu_->step(t, want_logits);
     }
     bool gpu_mtp_available() const { return gpu_->mtp_available(); }
     const float* gpu_mtp_step(int t, const float* r) { return gpu_->mtp_step(t, r); }
@@ -91,7 +91,7 @@ private:
 #else
     void gpu_reset() {}
     int gpu_pos() const { return 0; }
-    const float* gpu_step(int) { return nullptr; }
+    const float* gpu_step(int, bool) { return nullptr; }
     bool gpu_mtp_available() const { return false; }
     const float* gpu_mtp_step(int, const float*) { return nullptr; }
     const float* gpu_trunk_res() { return nullptr; }
