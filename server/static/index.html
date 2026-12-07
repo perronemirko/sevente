@@ -407,6 +407,14 @@ button:disabled {
   font: 12px var(--mono);
 }
 
+.ctrl input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  accent-color: var(--acc);
+  cursor: pointer;
+}
+
 @media(max-width:560px) {
   header { padding: 12px 14px; }
   main { padding: 14px 12px 24px; }
@@ -448,6 +456,9 @@ button:disabled {
 
   <label for="max">Max tokens</label>
   <input id="max" value="256" type="number" step="16" min="1" max="2048">
+
+  <label for="stream">Streaming</label>
+  <input id="stream" type="checkbox" checked>
 </div>
 
 <script>
@@ -835,6 +846,8 @@ async function send() {
   let prefillMs = 0;
   let decodeMs = 0;
 
+  const streamOn = $("stream").checked;
+
   try {
     const response = await fetch("/v1/chat/completions", {
       method: "POST",
@@ -846,7 +859,7 @@ async function send() {
         messages: msgs,
         max_tokens: parseInt($("max").value, 10) || 256,
         temperature: parseFloat($("temp").value) || 0,
-        stream: true
+        stream: streamOn
       })
     });
 
@@ -854,46 +867,62 @@ async function send() {
       throw new Error("HTTP " + response.status);
     }
 
-    // SSE: read the byte stream, split on blank lines, parse each "data:" frame.
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
+    if (streamOn) {
+      // SSE: read the byte stream, split on blank lines, parse each "data:" frame.
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
 
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
 
-      let sep;
-      while ((sep = buf.indexOf("\n\n")) !== -1) {
-        const raw = buf.slice(0, sep);
-        buf = buf.slice(sep + 2);
+        let sep;
+        while ((sep = buf.indexOf("\n\n")) !== -1) {
+          const raw = buf.slice(0, sep);
+          buf = buf.slice(sep + 2);
 
-        if (!raw.startsWith("data:")) continue;
-        const payload = raw.slice(5).trim();
-        if (payload === "[DONE]") continue;
+          if (!raw.startsWith("data:")) continue;
+          const payload = raw.slice(5).trim();
+          if (payload === "[DONE]") continue;
 
-        const data = JSON.parse(payload);
+          const data = JSON.parse(payload);
 
-        if (data.finish_reason === "error") {
-          failed = true;
-          out = "ERR: " + (data.error || "engine error");
-          continue;
+          if (data.finish_reason === "error") {
+            failed = true;
+            out = "ERR: " + (data.error || "engine error");
+            continue;
+          }
+
+          const usage = data.usage || {};
+          if (usage.prefill_ms) prefillMs = usage.prefill_ms;
+          if (usage.decode_ms) decodeMs = usage.decode_ms;
+          if (usage.completion_tokens) ntok = usage.completion_tokens;
+
+          const ch = data.choices && data.choices[0];
+          if (ch && typeof ch.delta === "string") {
+            out += ch.delta;
+            // Progressive render: rebuild the assistant body with the partial text,
+            // then re-attach the live cursor (renderAssistant clears children).
+            renderAssistant(a.body, out);
+            a.body.appendChild(cursor);
+          }
         }
+      }
+    } else {
+      // Non-stream: single JSON completion.
+      const data = await response.json();
+      const choice = data.choices && data.choices[0];
+      out = (choice && choice.message && choice.message.content) || "";
 
-        const usage = data.usage || {};
-        if (usage.prefill_ms) prefillMs = usage.prefill_ms;
-        if (usage.decode_ms) decodeMs = usage.decode_ms;
-        if (usage.completion_tokens) ntok = usage.completion_tokens;
+      const usage = data.usage || {};
+      prefillMs = usage.prefill_ms || 0;
+      decodeMs = usage.decode_ms || 0;
+      ntok = usage.completion_tokens || 0;
 
-        const ch = data.choices && data.choices[0];
-        if (ch && typeof ch.delta === "string") {
-          out += ch.delta;
-          // Progressive render: rebuild the assistant body with the partial text,
-          // then re-attach the live cursor (renderAssistant clears children).
-          renderAssistant(a.body, out);
-          a.body.appendChild(cursor);
-        }
+      if ((choice && choice.finish_reason === "error") || out.startsWith("ERR:")) {
+        failed = true;
       }
     }
   } catch (error) {

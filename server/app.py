@@ -14,7 +14,7 @@ import threading
 import subprocess
 
 _MODEL = os.environ.get("Q4_MODEL", "")
-_BIN = os.environ.get("Q4_SERVE_BIN", "./build/q4_serve_cuda")
+_BIN = os.environ.get("Q4_SERVE_BIN", "./build_cuda/q4_serve_cuda")
 _GPU = os.environ.get("Q4_GPU", "0") == "1"
 _CTX = int(os.environ.get("Q4_CTX", "2048"))
 _MODEL_ID = os.environ.get("Q4_MODEL_ID", "q4")
@@ -42,9 +42,12 @@ def _start():
             except Exception:
                 _LOGF = None
         err = _LOGF if _LOGF else None   # None => inherit (goes to uvicorn stderr)
+        # errors="replace": the C++ daemon emits raw bytes (json_escape passes
+        # any byte >=0x20 through). A malformed/split multi-byte token must not
+        # crash the pipe; decode bad bytes as U+FFFD instead of raising.
         _proc = subprocess.Popen(args, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=err,
-                                bufsize=1, universal_newlines=True)
+                                bufsize=1, encoding="utf-8", errors="replace")
         line = _proc.stdout.readline()
         if not line or not line.startswith("READY"):
             rc = _proc.poll()

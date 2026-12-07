@@ -221,21 +221,17 @@ int main(int argc, char** argv) {
             const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_prefill0).count();
             const auto t_decode0 = std::chrono::steady_clock::now();
 
-            // ---- Streaming: emit only the new byte-tail of the decoded text after each accepted token.
-            // Decoding the accumulated sequence keeps multi-byte UTF-8 boundaries correct. ----
+            // ---- Streaming: emit only the bytes of the single newly-accepted token.
+            // Byte-level BPE: each token maps to whole bytes, so per-token decode
+            // concatenated reconstructs valid UTF-8. O(1) per token (no re-decode of
+            // the whole sequence, which was O(n^2) and inflated decode_ms). ----
             std::string sent_prefix;
-            auto emit_delta = [&](void) {
+            auto emit_delta = [&](int tok) {
                 if (!stream || !has_vocab) return;
-                const std::string full = Vocab::decode(voc, out, false);
-                std::string delta;
-                if (full.size() > sent_prefix.size() &&
-                    full.compare(0, sent_prefix.size(), sent_prefix) == 0) {
-                    delta = full.substr(sent_prefix.size());
-                } else {
-                    delta = full;
-                }
-                sent_prefix = full;
+                const std::vector<int> one(1, tok);
+                const std::string delta = Vocab::decode(voc, one, false);
                 if (delta.empty()) return;
+                sent_prefix += delta;
                 std::string d; json_escape(delta, d);
                 printf("{\"delta\":\"%s\",\"tokens\":1}\n", d.c_str());
                 fflush(stdout);
@@ -253,14 +249,14 @@ int main(int argc, char** argv) {
                     // verify position of t0 with the trunk
                     lg = fw.step(t0);
                     out.push_back(t0);
-                    emit_delta();
+                    emit_delta(t0);
                     if ((int)out.size() >= max_tokens) break;
                     const int t0v = (int)(std::max_element(lg, lg + h.n_vocab) - lg);
                     if (t0v == t1) {
                         // accept the draft token too, then feed t1 to BOTH to restore the invariant
-                        if (eos >= 0 && t1 == eos) { finish = "eos"; out.push_back(t1); emit_delta(); break; }
+                        if (eos >= 0 && t1 == eos) { finish = "eos"; out.push_back(t1); emit_delta(t1); break; }
                         out.push_back(t1);
-                        emit_delta();
+                        emit_delta(t1);
                         lg = fw.step(t1);
                         fw.mtp_step(t1, fw.trunk_res());  // warm draft KV with accepted t1 (discard logits)
                     }
@@ -287,7 +283,7 @@ int main(int argc, char** argv) {
                         }
                         if (eos >= 0 && chosen == eos) { finish = "eos"; break; }
                         out.push_back(chosen);
-                        emit_delta();
+                        emit_delta(chosen);
                         if (step + 1 < total) seq.push_back(chosen);
                     }
                 }
