@@ -85,6 +85,10 @@ struct Model {
     const TensorInfo *tok_embd = nullptr, *output = nullptr;
     const TensorInfo *out_hc_norm = nullptr, *out_hc_down = nullptr, *out_hc_up = nullptr;
     const TensorInfo* ple_table = nullptr;   // per_layer_token_embd (shard 2)
+    // Handle di sorgami GGUFFile: serve la bulk-upload --mmap (cudaHostRegister + ONE cudaMemcpyAsync
+    // del region data in VRAM, poi repoint TensorInfo.data). Nulla si la model e' costriudo
+    // without a file (test). Non owned: the GGUFFile lifetime is managed by the caller.
+    const GGUFFile* src_ = nullptr;
 
     // Legge i metadati e valida OGNI tensore atteso (nome, shape, tipo). Lancia std::runtime_error con il
     // primo problema trovato; in warn raccoglie le differenze non fatali.

@@ -71,6 +71,13 @@ public:
     int n_shards() const { return (int)maps_.size(); }
     uint64_t total_bytes() const;
 
+    // Bulk-upload --mmap: expose the raw mmap of a shard (page-aligned base + size) so the
+    // GPU forward can cudaHostRegister the whole file and cudaMemcpyAsync it in ONE transfer,
+    // then repoint the quantized tensors' data to the device buffer. F32 tensors and the names in
+    // `skip` (token_embd / per_layer_token_embd, read on host by dequant) are left pointing at host.
+    const uint8_t* shard_mmap(int idx, uint64_t* size, uint64_t* data_start) const;
+    void repoint_shard_to_device(int idx, const uint8_t* dev_base, uint64_t data_start, const std::vector<std::string>& skip);
+
 private:
     struct Map { void* base = nullptr; size_t size = 0; int fd = -1; uint64_t data_start = 0; };
     void load_shard(const std::string& path, int idx, bool primary);

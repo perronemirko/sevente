@@ -757,6 +757,20 @@ struct GpuForward::Impl {
     size_t dense_bytes = 0, exp_dev_bytes = 0, exp_host_bytes = 0, kv_host_bytes = 0;
     int n_res = 0, n_spill = 0;
     bool kv_host = false;   // KV cache (kcache/vcache) in host pinned RAM (zero-copy) statt VRAM
+    // bulk-upload --mmap: ONE cudaMemcpyAsync of the whole GGUF into a single device buffer, then
+    // repoint quantized tensors to it. bulk_dev = device buffers mirroring each mmap (for dev_ptr test).
+    // bulk_host_reg = host mmaps registered with cudaHostRegister (need cudaHostUnregister on cleanup).
+    bool bulk_vram = false;
+    std::vector<std::pair<const uint8_t*, size_t>> bulk_dev;
+    std::vector<std::pair<void*, size_t>> bulk_host_reg;
+    bool dev_ptr(const void* p) const {
+        for (size_t i = 0; i < bulk_dev.size(); ++i) {
+            const uintptr_t a = (uintptr_t)bulk_dev[i].first;
+            const uintptr_t b = a + bulk_dev[i].second;
+            if ((uintptr_t)p >= a && (uintptr_t)p < b) return true;
+        }
+        return false;
+    }
 
     struct LayerDev {
         float *hc_attn_norm = nullptr, *hc_ffn_norm = nullptr;
@@ -808,7 +822,7 @@ struct GpuForward::Impl {
     std::vector<float> h_emb, h_ple_emb, h_logits, h_wts;
     std::vector<int32_t> h_ids;
 
-    Impl(const Model& mm, int ctx, bool kvh) : m(mm), h(mm.hp), max_ctx(ctx), kv_host(kvh) {}
+    Impl(const Model& mm, int ctx, bool kvh, bool bulk) : m(mm), h(mm.hp), max_ctx(ctx), kv_host(kvh), bulk_vram(bulk) {}
 
     // ---------------------------------------------------------------- upload
     float* dalloc_f(size_t n) {
@@ -828,11 +842,17 @@ struct GpuForward::Impl {
     }
     Dev up(const TensorInfo* t) {
         Dev d;
-        void* p = dmalloc(t->nbytes);
-        dev_allocs.push_back(p);
-        h2d(p, t->data, t->nbytes);
-        dense_bytes += t->nbytes;
-        d.p = (uint8_t*)p;
+        // bulk-upload --mmap: la tensor data e' gia' in VRAM (repointed by the single cudaMemcpyAsync).
+        // Wrap it directly: no new alloc, no H2D copy.
+        if (bulk_vram && dev_ptr(t->data)) {
+            d.p = (uint8_t*)t->data;
+        } else {
+            void* p = dmalloc(t->nbytes);
+            dev_allocs.push_back(p);
+            h2d(p, t->data, t->nbytes);
+            dense_bytes += t->nbytes;
+            d.p = (uint8_t*)p;
+        }
         d.type = (int)t->type;
         d.K = (int)t->ne[0];
         d.rows = t->nelems() / t->ne[0];
@@ -1029,6 +1049,11 @@ struct GpuForward::Impl {
 #endif
         for (void* p : dev_allocs) dfree(p);
         for (void* p : host_allocs) hostfree(p);
+        // bulk-upload --mmap: unpin the registered host mmaps (the GGUFFile munmaps them later).
+        // Real CUDA only: the emulator has no pinned-memory runtime (bulk_host_reg stays empty).
+#ifndef Q4_CUDA_EMU
+        for (auto& r : bulk_host_reg) cudaHostUnregister(r.first);
+#endif
     }
 
     // n-gram hashing e lookup della tabella PLE: sull'host (la tabella da 11.5 GB resta nel mmap)
@@ -1058,10 +1083,40 @@ struct GpuForward::Impl {
 };
 
 // ---------------------------------------------------------------------- costruttore
-GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const std::string& expert_list, bool kv_host) : p_(new Impl(m, max_ctx, kv_host)) {
+GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const std::string& expert_list, bool kv_host, bool bulk_vram) : p_(new Impl(m, max_ctx, kv_host, bulk_vram)) {
     Impl& I = *p_;
     const Hparams& h = I.h;
     try {
+        // --- bulk-upload --mmap: ONE cudaMemcpyAsync of the whole GGUF into a single device buffer,
+        // then repoint every quantized tensor to it. cudaHostRegister the mmap (page-aligned) so the
+        // single H2D is a fast pinned DMA. token_embd / per_layer_token_embd + F32 stay on host (dequant).
+        // Real CUDA only: the emulator has no pinned-memory / async-copy runtime.
+#ifndef Q4_CUDA_EMU
+        if (I.bulk_vram) {
+            if (!m.src_) throw std::runtime_error("--mmap requires a GGUFFile-backed model");
+            const int nsh = m.src_->n_shards();
+            for (int s = 0; s < nsh; ++s) {
+                uint64_t sz = 0, ds = 0;
+                const uint8_t* host = m.src_->shard_mmap(s, &sz, &ds);
+                // register the host pages pinned (zero-copy capable)
+                ck(cudaHostRegister((void*)host, (size_t)sz, cudaHostRegisterDefault), "cudaHostRegister");
+                I.bulk_host_reg.push_back(std::make_pair((void*)host, (size_t)sz));
+                // ONE device buffer mirroring the whole mmap, filled by a single async copy
+                void* dev = nullptr;
+                ck(cudaMalloc(&dev, (size_t)sz), "bulk cudaMalloc");
+                ck(cudaMemcpyAsync(dev, host, (size_t)sz, cudaMemcpyHostToDevice, 0), "bulk memcpyAsync");
+                I.dev_allocs.push_back(dev);
+                I.bulk_dev.push_back(std::make_pair((const uint8_t*)dev, (size_t)sz));
+                // repoint quantized tensors of this shard to the device buffer. The underlying GGUFFile
+                // object is non-const (owned by the caller); const_cast is legal here.
+                static const std::vector<std::string> kSkip = {"token_embd.weight", "per_layer_token_embd.weight"};
+                const_cast<GGUFFile*>(m.src_)->repoint_shard_to_device(s, (const uint8_t*)dev, ds, kSkip);
+                I.dense_bytes += (size_t)sz;  // the whole mmap now lives in VRAM
+            }
+            // wait for the copies to finish before any kernel reads the device weights
+            ck(cudaDeviceSynchronize(), "bulk memcpy wait");
+        }
+#endif
         I.E = h.n_embd;
         I.HC = h.hc_dim();
         I.kc = h.ssm_conv;
@@ -1214,40 +1269,49 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
             int n_dev_layer = 0, n_host_layer = 0;
             for (int k = 0; k < 3; ++k) {
                 const int64_t per_expert = tt[k]->nbytes / tt[k]->ne[2];
-                // Decide which experts of THIS tensor fit the VRAM budget (greedy by id).
-                std::vector<uint8_t> dev_slot((size_t)NE, 0);
-                size_t n_dev = 0;
-                for (int e = 0; e < NE; ++e) {
-                    if (want[e] && used + per_expert <= budget) { dev_slot[e] = 1; ++n_dev; used += per_expert; }
-                }
-                // Count this layer by the ACTUAL placement of the gate tensor (k==0).
-                if (k == 0) { n_dev_layer = (int)n_dev; n_host_layer = NE - (int)n_dev; }
-                const size_t n_host = (size_t)NE - n_dev;
-                uint8_t* dev = nullptr;
-                uint8_t* host_devptr = nullptr;
-                if (n_dev) {
-                    dev = (uint8_t*)dmalloc(n_dev * per_expert);
-                    I.dev_allocs.push_back(dev);
-                }
-                if (n_host) {
-                    void* dptr = nullptr;
-                    void* hp = hostalloc_mapped(n_host * per_expert, &dptr);
-                    I.host_allocs.push_back(hp);
-                    host_devptr = (uint8_t*)dptr;
-                }
                 std::vector<const uint8_t*> tab((size_t)NE, nullptr);
-                size_t di = 0, hi = 0;
-                for (int e = 0; e < NE; ++e) {
-                    if (dev_slot[e]) {
-                        h2d(dev + di * per_expert, tt[k]->data + (size_t)e * per_expert, per_expert);
-                        tab[e] = dev + di * per_expert;
-                        ++di;
-                        I.exp_dev_bytes += per_expert;
-                    } else {
-                        memcpy(host_devptr + hi * per_expert, tt[k]->data + (size_t)e * per_expert, per_expert);
-                        tab[e] = host_devptr + hi * per_expert;
-                        ++hi;
-                        I.exp_host_bytes += per_expert;
+                if (I.bulk_vram) {
+                    // bulk-upload --mmap: la tensor data e' gia' in VRAM (repointed by the single
+                    // cudaMemcpyAsync). All experts device-resident: build the pointer table directly,
+                    // no per-expert alloc/copy.
+                    for (int e = 0; e < NE; ++e) tab[e] = tt[k]->data + (size_t)e * per_expert;
+                    if (k == 0) { n_dev_layer = NE; n_host_layer = 0; }
+                    I.exp_dev_bytes += tt[k]->nbytes;
+                } else {
+                    // Decide which experts of THIS tensor fit the VRAM budget (greedy by id).
+                    std::vector<uint8_t> dev_slot((size_t)NE, 0);
+                    size_t n_dev = 0;
+                    for (int e = 0; e < NE; ++e) {
+                        if (want[e] && used + per_expert <= budget) { dev_slot[e] = 1; ++n_dev; used += per_expert; }
+                    }
+                    // Count this layer by the ACTUAL placement of the gate tensor (k==0).
+                    if (k == 0) { n_dev_layer = (int)n_dev; n_host_layer = NE - (int)n_dev; }
+                    const size_t n_host = (size_t)NE - n_dev;
+                    uint8_t* dev = nullptr;
+                    uint8_t* host_devptr = nullptr;
+                    if (n_dev) {
+                        dev = (uint8_t*)dmalloc(n_dev * per_expert);
+                        I.dev_allocs.push_back(dev);
+                    }
+                    if (n_host) {
+                        void* dptr = nullptr;
+                        void* hp = hostalloc_mapped(n_host * per_expert, &dptr);
+                        I.host_allocs.push_back(hp);
+                        host_devptr = (uint8_t*)dptr;
+                    }
+                    size_t di = 0, hi = 0;
+                    for (int e = 0; e < NE; ++e) {
+                        if (dev_slot[e]) {
+                            h2d(dev + di * per_expert, tt[k]->data + (size_t)e * per_expert, per_expert);
+                            tab[e] = dev + di * per_expert;
+                            ++di;
+                            I.exp_dev_bytes += per_expert;
+                        } else {
+                            memcpy(host_devptr + hi * per_expert, tt[k]->data + (size_t)e * per_expert, per_expert);
+                            tab[e] = host_devptr + hi * per_expert;
+                            ++hi;
+                            I.exp_host_bytes += per_expert;
+                        }
                     }
                 }
                 const uint8_t** dt = (const uint8_t**)dmalloc(NE * sizeof(void*));

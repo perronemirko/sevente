@@ -145,13 +145,14 @@ static void json_escape(const std::string& s, std::string& out) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "uso: %s <shard1.gguf> [--ctx 2048] [--gpu | --gpu-full [--expert-vram-gb X] [--expert-list FILE] [--kv-host]] [--mtp]\n", argv[0]); return 2; }
+    if (argc < 2) { fprintf(stderr, "uso: %s <shard1.gguf> [--ctx 2048] [--gpu | --gpu-full [--expert-vram-gb X] [--expert-list FILE] [--kv-host] | --mmap] [--mtp]\n", argv[0]); return 2; }
     std::string path = argv[1];
     int ctx = 2048;
     bool gpu = false;
     bool mtp = false;
     bool gpu_full = false;
     bool kv_host = false;
+    bool mmap = false;
     double evram = -1.0;
     std::string expert_list;
     for (int i = 2; i < argc; ++i) {
@@ -161,9 +162,12 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") mtp = true;
         else if (a == "--gpu-full") gpu_full = true;
         else if (a == "--kv-host") kv_host = true;
+        else if (a == "--mmap") mmap = true;
         else if (a == "--expert-vram-gb" && i + 1 < argc) evram = atof(argv[++i]);
         else if (a == "--expert-list" && i + 1 < argc) expert_list = argv[++i];
     }
+    // --mmap: push the WHOLE model in VRAM with ONE bulk transfer (fastest load). Implies --gpu-full.
+    if (mmap) gpu_full = true;
 
     GGUFFile* g = nullptr;
     try {
@@ -177,7 +181,7 @@ int main(int argc, char** argv) {
         catch (const std::exception& e) { fprintf(stderr, "WARN vocab absent: %s\n", e.what()); }
         if (gpu_full) gpu = false;   // il forward residente non usa la matvec offload
         if (gpu) { register_gpu_matvec(); }
-        Engine fw(m, ctx, gpu_full, evram, expert_list, kv_host);
+        Engine fw(m, ctx, gpu_full, evram, expert_list, kv_host, mmap);
         if (gpu_full) fw.print_gpu_stats(stderr);
         // MTP speculative decoding requires the model to ship the draft block.
         bool use_mtp = mtp && fw.mtp_available();

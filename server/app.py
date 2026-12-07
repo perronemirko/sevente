@@ -13,6 +13,9 @@
 #         promote in VRAM only the experts from the calibration list; optional VRAM cap in GB)
 #   Env:  Q4_KV_HOST=1  (only with Q4_GPU=1 / --gpu-full: keep the KV cache in host RAM (pinned,
 #         zero-copy via PCIe) instead of VRAM; frees VRAM for more experts, costs PCIe traffic/token)
+#   Env:  Q4_MMAP=1  (push the WHOLE model in VRAM with ONE bulk cudaMemcpyAsync after cudaHostRegister
+#         of the mmap'd GGUF: fastest load, bypasses the expert-list/budget logic; implies --gpu-full,
+#         so MTP is disabled. Use when the model takes too long to load per-tensor.)
 import os
 import json
 import threading
@@ -25,10 +28,12 @@ _CTX = int(os.environ.get("Q4_CTX", "2048"))
 _MODEL_ID = os.environ.get("Q4_MODEL_ID", "q4")
 _LOG = os.environ.get("Q4_LOG", "")   # optional: daemon stderr -> this file
 _LOGF = None                          # open handle for the log file
-_MTP = os.environ.get("Q4_MTP", "1") == "1" and not _GPU_FULL
+# --mmap implies --gpu-full (bulk resident forward), so MTP is disabled in that case too.
+_MTP = os.environ.get("Q4_MTP", "1") == "1" and not _GPU_FULL and not _MMAP
 _EXPERT_LIST = os.environ.get("Q4_EXPERT_LIST", "")
 _EXPERT_VRAM_GB = os.environ.get("Q4_EXPERT_VRAM_GB", "")
 _KV_HOST = os.environ.get("Q4_KV_HOST", "0") == "1"
+_MMAP = os.environ.get("Q4_MMAP", "0") == "1"
 _proc = None
 _lock = threading.Lock()
 
@@ -39,7 +44,10 @@ def _start():
         if _proc is not None and _proc.poll() is None:
             return
         args = [_BIN, _MODEL, "--ctx", str(_CTX)]
-        if _GPU_FULL:
+        if _MMAP:
+            # bulk single-transfer load: whole model in VRAM, bypasses expert-list/budget logic.
+            args.append("--mmap")
+        elif _GPU_FULL:
             args.append("--gpu-full")
             if _EXPERT_LIST:
                 args += ["--expert-list", _EXPERT_LIST]

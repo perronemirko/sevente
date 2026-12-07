@@ -1,7 +1,8 @@
-# build artifacts
+# build artifacts (any cmake build dir, incl. *_verify scratch dirs)
 build/
 build_cuda/
 build_check/
+build*/
 # stray compiled binaries at repo root
 gguf_check
 test_dequant

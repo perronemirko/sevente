@@ -55,6 +55,7 @@ Model Model::load(const GGUFFile& f, std::vector<std::string>* warn) {
     if (arch != "qwen4exp") throw std::runtime_error("architettura " + arch + ", atteso qwen4exp");
     const std::string P = "qwen4exp.";
     Model m;
+    m.src_ = &f;  // handle di sorgami GGUFFile, serve la bulk-upload --mmap
     Hparams& h = m.hp;
 
     h.n_layer_all = (int)f.get_u(P + "block_count");

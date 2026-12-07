@@ -26,7 +26,12 @@ public:
     // rest stay in host pinned (zero-copy via PCIe). If empty, fallback: whole layers in VRAM by budget.
     // kv_host: if true, the KV cache (kcache/vcache) of the full-attention layers stays in host pinned
     // memory (zero-copy via PCIe) instead of VRAM. Frees VRAM for more experts; costs PCIe traffic per token.
-    GpuForward(const Model& m, int max_ctx = 2048, double expert_vram_gb = -1.0, const std::string& expert_list = std::string(), bool kv_host = false);
+    // bulk_vram (--mmap): push the WHOLE model in VRAM with ONE bulk transfer. cudaHostRegister the
+    // mmap'd GGUF data region, cudaMemcpyAsync the entire block into a single device buffer, then repoint
+    // every quantized tensor to it. This is the fastest load path (no per-tensor H2D). token_embd and
+    // per_layer_token_embd stay on host (dequantized on host); F32 norms stay on host. When true, the
+    // expert budget/list/spill logic is bypassed: all experts are device-resident.
+    GpuForward(const Model& m, int max_ctx = 2048, double expert_vram_gb = -1.0, const std::string& expert_list = std::string(), bool kv_host = false, bool bulk_vram = false);
     ~GpuForward();
     GpuForward(const GpuForward&) = delete;
     GpuForward& operator=(const GpuForward&) = delete;

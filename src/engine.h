@@ -24,13 +24,13 @@ public:
     std::function<void(int il, const int32_t* ids, const float* w, int k)> on_route;
     std::function<void(int il, const float* res_hc)> on_layer;
 
-    Engine(const Model& m, int ctx, bool gpu_full, double expert_vram_gb = -1.0, const std::string& expert_list = std::string(), bool kv_host = false) {
+    Engine(const Model& m, int ctx, bool gpu_full, double expert_vram_gb = -1.0, const std::string& expert_list = std::string(), bool kv_host = false, bool bulk_vram = false) {
         if (gpu_full) {
 #ifdef Q4_GPU_FULL
-            gpu_.reset(new GpuForward(m, ctx, expert_vram_gb, expert_list, kv_host));
+            gpu_.reset(new GpuForward(m, ctx, expert_vram_gb, expert_list, kv_host, bulk_vram));
 #else
-            (void)expert_vram_gb; (void)expert_list;
-            throw std::runtime_error("--gpu-full richiede la build CUDA: cmake -DQ4_CUDA=ON (target *_cuda)");
+            (void)expert_vram_gb; (void)expert_list; (void)kv_host; (void)bulk_vram;
+            throw std::runtime_error("--gpu-full/--mmap richiede la build CUDA: cmake -DQ4_CUDA=ON (target *_cuda)");
 #endif
         } else {
             cpu_.reset(new CpuForward(m, ctx));

@@ -216,6 +216,31 @@ void GGUFFile::load_shard(const std::string& path, int idx, bool primary) {
     maps_.push_back(m);
 }
 
+// Bulk-upload --mmap support. The whole mmap of a shard is page-aligned (cudaHostRegister
+// requirement); data_start is the offset where the tensor data begins. A tensor at `offset`
+// lives at base+data_start+offset, so after copying the whole mmap to a device buffer whose
+// start mirrors `base`, its device address is dev_base+data_start+offset.
+const uint8_t* GGUFFile::shard_mmap(int idx, uint64_t* size, uint64_t* data_start) const {
+    const Map& m = maps_[(size_t)idx];
+    if (size) *size = (uint64_t)m.size;
+    if (data_start) *data_start = m.data_start;
+    return (const uint8_t*)m.base;
+}
+
+// Repoint the quantized tensors of a shard to a device buffer mirroring the whole mmap.
+// F32 tensors and the names in `skip` (token_embd / per_layer_token_embd, dequantized on host)
+// keep pointing at the host mmap.
+void GGUFFile::repoint_shard_to_device(int idx, const uint8_t* dev_base, uint64_t ds, const std::vector<std::string>& skip) {
+    for (auto& ti : tensors_) {
+        if (ti.shard != idx) continue;
+        if (ti.type == DType::F32) continue;
+        bool skip_name = false;
+        for (const std::string& s : skip) if (ti.name == s) { skip_name = true; break; }
+        if (skip_name) continue;
+        ti.data = dev_base + ds + ti.offset;
+    }
+}
+
 const KV& GGUFFile::kv(const std::string& k) const {
     auto it = kv_.find(k);
     if (it == kv_.end()) throw std::runtime_error("chiave GGUF mancante: " + k);
