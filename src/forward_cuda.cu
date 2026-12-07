@@ -1463,8 +1463,16 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
                 // registering the padded span is safe; we still copy only the real bytes.
                 const size_t page = 4096;
                 const size_t reg_sz = (size_t)((sz + page - 1) / page * page);
-                ck(cudaHostRegister((void*)host, reg_sz, cudaHostRegisterDefault), "cudaHostRegister");
-                I.bulk_host_reg.push_back(std::make_pair((void*)host, reg_sz));
+                // Pinning is only a zero-copy optimization: on file-backed MAP_PRIVATE pages the
+                // driver may reject cudaHostRegister. Treat it as best-effort; if it fails we skip
+                // pinning and the cudaMemcpyAsync below still works on pageable host memory.
+                cudaError_t reg_err = cudaHostRegister((void*)host, reg_sz, cudaHostRegisterDefault);
+                if (reg_err == cudaSuccess) {
+                    I.bulk_host_reg.push_back(std::make_pair((void*)host, reg_sz));
+                } else {
+                    cudaGetErrorString(reg_err); // swallow: pinning optional
+                    cudaGetLastError();          // clear the sticky error
+                }
                 // ONE device buffer mirroring the whole mmap, filled by a single async copy
                 void* dev = nullptr;
                 ck(cudaMalloc(&dev, (size_t)sz), "bulk cudaMalloc");
