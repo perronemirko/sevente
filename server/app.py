@@ -19,8 +19,17 @@
 #   Env:  Q4_MMAP=1  (push the WHOLE model in VRAM with ONE bulk cudaMemcpyAsync after cudaHostRegister
 #         of the mmap'd GGUF: fastest load, bypasses the expert-list/budget logic; implies --gpu-full,
 #         so MTP is disabled. Use when the model takes too long to load per-tensor.)
+#   Env:  Q4_CORS=*  (comma-separated allowed origins for the browser; "*" = any. Needed when the
+#         page is served from a different origin than this server, otherwise the browser's
+#         OPTIONS preflight gets 405.)
+#   Env:  Q4_FORWARD_PARAMS=1  (also forward top_p/top_k/min_p/seed/frequency_penalty/
+#         presence_penalty/repeat_penalty to the daemon in the JSON request. Default 0: the daemon
+#         must read these keys, otherwise they are ignored anyway.)
 import os
 import json
+import time
+import uuid
+import asyncio
 import threading
 import subprocess
 
@@ -31,19 +40,26 @@ _CTX = int(os.environ.get("Q4_CTX", "2048"))
 _MODEL_ID = os.environ.get("Q4_MODEL_ID", "q4")
 _LOG = os.environ.get("Q4_LOG", "")   # optional: daemon stderr -> this file
 _LOGF = None                          # open handle for the log file
+# _MMAP must be defined BEFORE _MTP (it was used before assignment -> NameError at import).
+_MMAP = os.environ.get("Q4_MMAP", "0") == "1"
 # --mmap implies --gpu-full (bulk resident forward), so MTP is disabled in that case too.
 _MTP = os.environ.get("Q4_MTP", "1") == "1" and not _GPU_FULL and not _MMAP
 _EXPERT_LIST = os.environ.get("Q4_EXPERT_LIST", "")
 _EXPERT_VRAM_GB = os.environ.get("Q4_EXPERT_VRAM_GB", "")
 _KV_HOST = os.environ.get("Q4_KV_HOST", "0") == "1"
 _KV_Q8 = os.environ.get("Q4_KV_Q8", "0") == "1"
-_MMAP = os.environ.get("Q4_MMAP", "0") == "1"
+_FWD = os.environ.get("Q4_FORWARD_PARAMS", "0") == "1"
+_CORS = [o.strip() for o in os.environ.get("Q4_CORS", "*").split(",") if o.strip()]
+_SAMPLING = ("top_p", "top_k", "min_p", "seed",
+             "frequency_penalty", "presence_penalty", "repeat_penalty")
 _proc = None
-_lock = threading.Lock()
+_CAN_CANCEL = False           # the daemon announces "cancel=1" in its READY line
+_lock = threading.Lock()      # guards daemon start-up
+_alock = asyncio.Lock()       # the daemon speaks a strict request/response protocol: ONE generation at a time
 
 
 def _start():
-    global _proc
+    global _proc, _LOGF       # _LOGF was assigned here without 'global' -> UnboundLocalError
     with _lock:
         if _proc is not None and _proc.poll() is None:
             return
@@ -66,7 +82,7 @@ def _start():
         if _MTP:
             args.append("--mtp")
         # Route daemon stderr to a log file (Q4_LOG) or inherit it into the uvicorn log.
-        if _LOG:
+        if _LOG and _LOGF is None:
             try:
                 _LOGF = open(_LOG, "a", buffering=1)
             except Exception:
@@ -76,8 +92,8 @@ def _start():
         # any byte >=0x20 through). A malformed/split multi-byte token must not
         # crash the pipe; decode bad bytes as U+FFFD instead of raising.
         _proc = subprocess.Popen(args, stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=err,
-                                bufsize=1, encoding="utf-8", errors="replace")
+                                 stdout=subprocess.PIPE, stderr=err,
+                                 bufsize=1, encoding="utf-8", errors="replace")
         line = _proc.stdout.readline()
         if not line or not line.startswith("READY"):
             rc = _proc.poll()
@@ -98,53 +114,76 @@ def _tail(n=2000):
         return ""
 
 
-def _ask(prompt, max_tokens, temperature):
+def _send(prompt, max_tokens, temperature, extra=None, stream=False):
     if _proc is None or _proc.poll() is not None:
         rc = _proc.returncode if _proc else None
         raise RuntimeError("engine daemon dead (rc=%s) | log tail: %s" % (rc, _tail()))
-    req = json.dumps({"prompt": prompt, "max_tokens": int(max_tokens),
-                      "temperature": float(temperature)}, ensure_ascii=False)
+    req = {"prompt": prompt, "max_tokens": int(max_tokens), "temperature": float(temperature)}
+    if stream:
+        req["stream"] = True
+    if extra:
+        req.update(extra)
     try:
-        _proc.stdin.write(req + "\n")
+        _proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
         _proc.stdin.flush()
     except (BrokenPipeError, OSError):
         raise RuntimeError("engine daemon closed the pipe | log tail: %s" % _tail())
+
+
+def _read():
     resp = _proc.stdout.readline()
     if not resp:
-        rc = _proc.poll()
-        raise RuntimeError("engine daemon produced no output (rc=%s) | log tail: %s" % (rc, _tail()))
+        raise RuntimeError("engine daemon produced no output (rc=%s) | log tail: %s"
+                           % (_proc.poll(), _tail()))
     try:
         return json.loads(resp)
     except ValueError:
         raise RuntimeError("bad engine response: %r" % resp[:200])
 
 
-def _ask_stream(prompt, max_tokens, temperature):
+def _ask(prompt, max_tokens, temperature, extra=None):
+    _send(prompt, max_tokens, temperature, extra)
+    return _read()
+
+
+def _ask_stream(prompt, max_tokens, temperature, extra=None):
     # Generator: yields parsed JSON objects from the daemon, one per emitted line.
     # The daemon prints {"delta":...,"tokens":1} per token, then a final
     # {"done":true,...} line carrying finish_reason + timings.
-    if _proc is None or _proc.poll() is not None:
-        rc = _proc.returncode if _proc else None
-        raise RuntimeError("engine daemon dead (rc=%s) | log tail: %s" % (rc, _tail()))
-    req = json.dumps({"prompt": prompt, "max_tokens": int(max_tokens),
-                      "temperature": float(temperature), "stream": True}, ensure_ascii=False)
-    try:
-        _proc.stdin.write(req + "\n")
-        _proc.stdin.flush()
-    except (BrokenPipeError, OSError):
-        raise RuntimeError("engine daemon closed the pipe | log tail: %s" % _tail())
+    _send(prompt, max_tokens, temperature, extra, stream=True)
     while True:
-        resp = _proc.stdout.readline()
-        if not resp:
-            rc = _proc.poll()
-            raise RuntimeError("engine daemon produced no output (rc=%s) | log tail: %s" % (rc, _tail()))
-        try:
-            obj = json.loads(resp)
-        except ValueError:
-            raise RuntimeError("bad engine response: %r" % resp[:200])
+        obj = _read()
         yield obj
         if obj.get("done"):
             return
+
+
+def _blocking(prompt, max_tokens, temperature, extra):
+    _start()
+    return _ask(prompt, max_tokens, temperature, extra)
+
+
+def _drain(it, loop):
+    # The client left (Stop button, closed tab) or a stop sequence was hit, but the daemon keeps
+    # generating and would pollute the NEXT request with leftover lines. Read and discard
+    # everything up to {"done":true}, then free the lock.
+    # NOTE: the daemon has no cancel command, so this lasts until it finishes by itself.
+    try:
+        for _ in it:
+            pass
+    except Exception:
+        pass
+    try:
+        loop.call_soon_threadsafe(_alock.release)
+    except RuntimeError:
+        pass
+
+
+def _text(c):
+    # OpenAI "content" can also be a list of parts: keep only the text parts.
+    if isinstance(c, list):
+        return "".join(p.get("text", "") for p in c if isinstance(p, dict))
+    return "" if c is None else str(c)
 
 
 def _chat_to_prompt(messages):
@@ -153,16 +192,150 @@ def _chat_to_prompt(messages):
     parts = []
     for m in messages:
         role = m.get("role", "user")
-        content = m.get("content", "")
-        parts.append("<|im_start|>%s\n%s<|im_end|>\n" % (role, content))
+        parts.append("<|im_start|>%s\n%s<|im_end|>\n" % (role, _text(m.get("content", ""))))
     parts.append("<|im_start|>assistant\n")
     return "".join(parts)
 
 
-from fastapi import FastAPI, Request
+class _Stop:
+    # Cuts the text at the first stop sequence. While streaming it holds back the tail that
+    # could still be the beginning of a stop sequence.
+    def __init__(self, seqs):
+        self.seqs = [s for s in seqs if s]
+        self.hold = max((len(s) for s in self.seqs), default=1) - 1
+        self.buf = ""
+        self.hit = False
+
+    def feed(self, text):
+        if self.hit:
+            return ""
+        if not self.seqs:
+            return text
+        self.buf += text
+        idx = [i for i in (self.buf.find(s) for s in self.seqs) if i >= 0]
+        if idx:
+            out, self.buf, self.hit = self.buf[:min(idx)], "", True
+            return out
+        if len(self.buf) > self.hold:
+            cut = len(self.buf) - self.hold
+            out, self.buf = self.buf[:cut], self.buf[cut:]
+            return out
+        return ""
+
+    def flush(self):
+        out, self.buf = ("" if self.hit else self.buf), ""
+        return out
+
+
+def _stops(v):
+    if isinstance(v, str):
+        v = [v]
+    return [s for s in (v or []) if isinstance(s, str) and s][:16]
+
+
+def _opts(body):
+    # max_tokens absent / 0 / negative = no limit: generate until EOS or a full context.
+    try:
+        mt = int(body.get("max_tokens", body.get("max_completion_tokens")) or 0)
+    except (TypeError, ValueError):
+        mt = 0
+    if mt <= 0:
+        mt = _CTX
+    try:
+        temp = float(body.get("temperature"))
+    except (TypeError, ValueError):
+        temp = 0.0
+    extra = {k: body[k] for k in _SAMPLING if _FWD and body.get(k) is not None}
+    return mt, temp, _stops(body.get("stop")), extra
+
+
+def _finish(r):
+    return {"max_tokens": "length", "length": "length", "eos": "stop"}.get(r, r or "stop")
+
+
+def _usage(ntok, prefill_ms, decode_ms):
+    return {"prompt_tokens": 0, "completion_tokens": ntok, "total_tokens": ntok,
+            "prefill_ms": prefill_ms, "decode_ms": decode_ms}
+
+
+def _sse(obj):
+    return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
+
+
+def _chunk(cid, choices, **kw):
+    return _sse({"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
+                 "model": _MODEL_ID, "choices": choices, **kw})
+
+
+async def _complete(prompt, mt, temp, stops, extra):
+    async with _alock:
+        try:
+            res = await run_in_threadpool(_blocking, prompt, mt, temp, extra)
+        except Exception as e:
+            return {"text": "ERR: " + str(e), "finish": "error", "usage": _usage(0, 0.0, 0.0)}
+    st = _Stop(stops)
+    text = st.feed(res.get("text", "")) + st.flush()
+    finish = "stop" if st.hit else _finish(res.get("finish_reason"))
+    return {"text": text, "finish": finish,
+            "usage": _usage(res.get("tokens", 0), res.get("prefill_ms", 0.0), res.get("decode_ms", 0.0))}
+
+
+async def _stream(prompt, mt, temp, stops, extra):
+    cid = "chatcmpl-" + uuid.uuid4().hex[:16]
+    await _alock.acquire()
+    it = None
+    finished = False
+    try:
+        await run_in_threadpool(_start)
+        it = _ask_stream(prompt, mt, temp, extra)
+        yield _chunk(cid, [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}])
+        st = _Stop(stops)
+        final = None
+        n = 0
+        while True:
+            obj = await run_in_threadpool(next, it, None)
+            if obj is None:
+                finished = True
+                break
+            if obj.get("done"):
+                finished = True
+                final = obj
+                break
+            n += 1
+            piece = st.feed(obj.get("delta", ""))
+            if piece:
+                yield _chunk(cid, [{"index": 0, "delta": {"content": piece}, "finish_reason": None}])
+            if st.hit:
+                break
+        tail = st.flush()
+        if tail:
+            yield _chunk(cid, [{"index": 0, "delta": {"content": tail}, "finish_reason": None}])
+        f = final or {}
+        fin = "stop" if st.hit else _finish(f.get("finish_reason"))
+        yield _chunk(cid, [{"index": 0, "delta": {}, "finish_reason": fin}])
+        yield _chunk(cid, [], usage=_usage(f.get("tokens", n), f.get("prefill_ms", 0.0), f.get("decode_ms", 0.0)))
+        yield "data: [DONE]\n\n"
+    except Exception as e:
+        yield _sse({"id": cid, "object": "chat.completion.chunk", "model": _MODEL_ID,
+                    "choices": [], "finish_reason": "error",
+                    "error": {"message": str(e), "type": "server_error"}})
+        yield "data: [DONE]\n\n"
+    finally:
+        if it is not None and not finished:
+            threading.Thread(target=_drain, args=(it, asyncio.get_running_loop()), daemon=True).start()
+        else:
+            _alock.release()
+
+
+from fastapi import FastAPI, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 app = FastAPI()
+# CORS: answers the browser's OPTIONS preflight (it was returning 405).
+app.add_middleware(CORSMiddleware, allow_origins=_CORS, allow_methods=["*"],
+                   allow_headers=["*"], expose_headers=["*"])
 _STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
 
@@ -170,6 +343,11 @@ _STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 def index():
     path = os.path.join(_STATIC, "index.html")
     return FileResponse(path, media_type="text/html")
+
+
+@app.get("/favicon.ico")
+def favicon():
+    return Response(status_code=204)
 
 
 @app.get("/static/{name:path}")
@@ -192,7 +370,7 @@ def health():
 @app.get("/v1/models")
 def models():
     return {"object": "list",
-            "data": [{"id": _MODEL_ID, "object": "model", "owned_by": "q4"}]}
+            "data": [{"id": _MODEL_ID, "object": "model", "created": 0, "owned_by": "q4"}]}
 
 
 @app.post("/v1/completions")
@@ -200,94 +378,27 @@ async def completions(request: Request):
     body = await request.json()
     prompt = body.get("prompt", "")
     if isinstance(prompt, list):
-        prompt = prompt[0]
-    max_tokens = body.get("max_tokens", 256)
-    temperature = body.get("temperature", 0.0)
-    try:
-        _start()
-        res = _ask(prompt, max_tokens, temperature)
-        text = res.get("text", "")
-        finish = res.get("finish_reason", "max_tokens")
-        ntok = res.get("tokens", 0)
-        prefill_ms = res.get("prefill_ms", 0.0)
-        decode_ms = res.get("decode_ms", 0.0)
-    except Exception as e:
-        text = "ERR: " + str(e)
-        finish = "error"
-        ntok = 0
-        prefill_ms = 0.0
-        decode_ms = 0.0
-    return {
-        "id": "cmp-1", "object": "completion", "model": _MODEL_ID,
-        "choices": [{
-            "index": 0, "finish_reason": finish, "text": text,
-        }],
-        "usage": {"prompt_tokens": 0, "completion_tokens": ntok, "total_tokens": ntok,
-                  "prefill_ms": prefill_ms, "decode_ms": decode_ms},
-    }
+        prompt = prompt[0] if prompt else ""
+    mt, temp, stops, extra = _opts(body)
+    r = await _complete(prompt, mt, temp, stops, extra)
+    return {"id": "cmpl-" + uuid.uuid4().hex[:16], "object": "text_completion",
+            "created": int(time.time()), "model": _MODEL_ID,
+            "choices": [{"index": 0, "finish_reason": r["finish"], "text": r["text"]}],
+            "usage": r["usage"]}
 
 
 @app.post("/v1/chat/completions")
 async def chat(request: Request):
     body = await request.json()
-    messages = body.get("messages", [])
-    max_tokens = body.get("max_tokens", 256)
-    temperature = body.get("temperature", 0.0)
-    stream = bool(body.get("stream", False))
-    prompt = _chat_to_prompt(messages)
-
-    if stream:
-        def _sse():
-            # OpenAI-style SSE chunks: delta content per token, then a final
-            # usage chunk carrying finish_reason + prefill/decode timings.
-            try:
-                _start()
-                for obj in _ask_stream(prompt, max_tokens, temperature):
-                    if obj.get("done"):
-                        payload = {
-                            "id": "chat-1", "object": "chat.completion", "model": _MODEL_ID,
-                            "choices": [],
-                            "usage": {"completion_tokens": obj.get("tokens", 0),
-                                      "prefill_ms": obj.get("prefill_ms", 0.0),
-                                      "decode_ms": obj.get("decode_ms", 0.0)},
-                            "finish_reason": obj.get("finish_reason", "max_tokens"),
-                        }
-                        yield "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
-                        yield "data: [DONE]\n\n"
-                        return
-                    delta = obj.get("delta", "")
-                    chunk = {
-                        "id": "chat-1", "object": "chat.completion", "model": _MODEL_ID,
-                        "choices": [{"index": 0, "delta": delta}],
-                    }
-                    yield "data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n"
-            except Exception as e:
-                err = {"id": "chat-1", "object": "chat.completion", "model": _MODEL_ID,
-                       "choices": [], "finish_reason": "error", "error": str(e)}
-                yield "data: " + json.dumps(err, ensure_ascii=False) + "\n\n"
-                yield "data: [DONE]\n\n"
-        return StreamingResponse(_sse(), media_type="text/event-stream")
-
-    try:
-        _start()
-        res = _ask(prompt, max_tokens, temperature)
-        text = res.get("text", "")
-        finish = res.get("finish_reason", "max_tokens")
-        ntok = res.get("tokens", 0)
-        prefill_ms = res.get("prefill_ms", 0.0)
-        decode_ms = res.get("decode_ms", 0.0)
-    except Exception as e:
-        text = "ERR: " + str(e)
-        finish = "error"
-        ntok = 0
-        prefill_ms = 0.0
-        decode_ms = 0.0
-    return {
-        "id": "chat-1", "object": "chat.completion", "model": _MODEL_ID,
-        "choices": [{
-            "index": 0, "finish_reason": finish,
-            "message": {"role": "assistant", "content": text},
-        }],
-        "usage": {"prompt_tokens": 0, "completion_tokens": ntok, "total_tokens": ntok,
-                  "prefill_ms": prefill_ms, "decode_ms": decode_ms},
-    }
+    prompt = _chat_to_prompt(body.get("messages", []))
+    mt, temp, stops, extra = _opts(body)
+    if body.get("stream"):
+        return StreamingResponse(_stream(prompt, mt, temp, stops, extra),
+                                 media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    r = await _complete(prompt, mt, temp, stops, extra)
+    return {"id": "chatcmpl-" + uuid.uuid4().hex[:16], "object": "chat.completion",
+            "created": int(time.time()), "model": _MODEL_ID,
+            "choices": [{"index": 0, "finish_reason": r["finish"],
+                         "message": {"role": "assistant", "content": r["text"]}}],
+            "usage": r["usage"]}

@@ -3,21 +3,35 @@
 // Full text + terms: see LICENSE (aatel.org mirko perrone)
 // NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
 //
-// q4_serve: daemon del motor. Loada la modell ONE time, poi loop su JSON-lines stdin/stdout.
+// q4_serve: daemon del motore. Loada la modell ONE time, poi loop su JSON-lines stdin/stdout.
 //   uso: q4_serve <shard1.gguf> [--ctx 2048] [--gpu]
 //   Richa riga: {"prompt":"...","max_tokens":64,"temperature":0.0}
-//   Ritorna riga: {"text":"...","tokens":N,"finish_reason":"eos|max_tokens|stop"}
-//   C++14 only. JSON mini-parser: flat object, keys string, values string|number.
+//        opzionali: "stream":true, "top_k":40, "top_p":0.9, "min_p":0.05, "seed":42,
+//                   "frequency_penalty":0.0, "presence_penalty":0.0, "repeat_penalty":1.1
+//   Ritorna riga: {"text":"...","tokens":N,"finish_reason":"eos|max_tokens|stop|cancelled"}
+//   Cancel: una riga {"cancel":true} interrompe la generazione in corso (o gia' accodata):
+//           il daemon chiude comunque con la riga finale (finish_reason "cancelled"), quindi il
+//           protocollo richiesta/risposta resta allineato. Annuncia cancel=1 nella riga READY.
+//   Errori: {"error":"..."} (una riga, al posto della risposta).
+//   C++14 only. JSON mini-parser: flat object, keys string, values string|number|bool|null.
+//   Build: serve il supporto ai thread (-pthread / Threads::Threads).
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iostream>
+#include <mutex>
+#include <numeric>
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "../src/engine.h"
@@ -25,6 +39,18 @@
 #include "../src/ops.h"
 
 using namespace q4;
+
+// ---------- parametri di campionamento ----------
+struct Sampling {
+    int top_k = 0;           // 0 = off
+    double top_p = 1.0;      // 1 = off
+    double min_p = 0.0;      // 0 = off
+    double freq = 0.0;       // frequency_penalty (OpenAI)
+    double pres = 0.0;       // presence_penalty (OpenAI)
+    double rep = 1.0;        // repeat_penalty (stile llama.cpp), 1 = off
+    long long seed = -1;     // <0 = non deterministico
+    bool penalties() const { return freq != 0.0 || pres != 0.0 || rep != 1.0; }
+};
 
 // ---------- mini JSON (flat object) ----------
 static void skip_ws(const std::string& s, size_t& i) {
@@ -72,11 +98,11 @@ static bool read_number(const std::string& s, size_t& i, double& out) {
 }
 
 static bool parse_request(const std::string& line, std::string& prompt, std::vector<int>& ids,
-                          int& max_tokens, double& temperature, bool& stream) {
+                          int& max_tokens, double& temperature, bool& stream, Sampling& sp) {
     size_t i = 0; skip_ws(line, i);
     if (i >= line.size() || line[i] != '{') return false;
     ++i;
-    max_tokens = 64; temperature = 0.0; stream = false;
+    max_tokens = 64; temperature = 0.0; stream = false; sp = Sampling();
     while (i < line.size()) {
         skip_ws(line, i);
         if (i < line.size() && line[i] == '}') { return true; }
@@ -88,6 +114,13 @@ static bool parse_request(const std::string& line, std::string& prompt, std::vec
         if (key == "prompt") { if (!read_string(line, i, prompt)) return false; }
         else if (key == "max_tokens") { double v; if (!read_number(line, i, v)) return false; max_tokens = (int)v; }
         else if (key == "temperature") { if (!read_number(line, i, temperature)) return false; }
+        else if (key == "top_k") { double v; if (!read_number(line, i, v)) return false; sp.top_k = (int)v; }
+        else if (key == "top_p") { double v; if (!read_number(line, i, v)) return false; sp.top_p = v; }
+        else if (key == "min_p") { double v; if (!read_number(line, i, v)) return false; sp.min_p = v; }
+        else if (key == "seed") { double v; if (!read_number(line, i, v)) return false; sp.seed = (long long)v; }
+        else if (key == "frequency_penalty") { double v; if (!read_number(line, i, v)) return false; sp.freq = v; }
+        else if (key == "presence_penalty") { double v; if (!read_number(line, i, v)) return false; sp.pres = v; }
+        else if (key == "repeat_penalty") { double v; if (!read_number(line, i, v)) return false; sp.rep = v; }
         else if (key == "stream") {
             skip_ws(line, i);
             if (i < line.size() && (line[i] == 't' || line[i] == 'T')) { stream = true; i += 4; }
@@ -108,6 +141,9 @@ static bool parse_request(const std::string& line, std::string& prompt, std::vec
         }
         else {
             if (i < line.size() && line[i] == '"') { std::string dummy; if (!read_string(line, i, dummy)) return false; }
+            else if (i < line.size() && (line[i] == 't' || line[i] == 'f' || line[i] == 'n')) {
+                i += (line[i] == 'f') ? 5 : 4;   // true / false / null
+            }
             else if (i < line.size() && line[i] == '[') {
                 ++i;
                 while (i < line.size()) {
@@ -142,6 +178,103 @@ static void json_escape(const std::string& s, std::string& out) {
                 else out.push_back((char)c);
         }
     }
+}
+
+// Numero di byte iniziali di s che formano caratteri UTF-8 completi. Un carattere multibyte puo'
+// essere spezzato tra due token (BPE a livello di byte): inviare meta' carattere in una riga e
+// l'altra meta' nella successiva fa comparire U+FFFD in chat (emoji, CJK, accenti rari).
+static size_t utf8_ok_len(const std::string& s) {
+    const size_t n = s.size();
+    for (size_t back = 1; back <= 3 && back <= n; ++back) {
+        const unsigned char c = (unsigned char)s[n - back];
+        if ((c & 0xC0) == 0x80) continue;                       // byte di continuazione: cerca il lead
+        const size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+        return need > back ? n - back : n;                      // sequenza incompleta => trattienila
+    }
+    return n;
+}
+
+// ---------- campionamento ----------
+// Ordine: penalita' -> temperatura -> top_k -> top_p -> min_p. Le penalita' guardano i token
+// generati finora (hist). Con temperatura <= 0 e' un argmax sui logit penalizzati.
+static int sample_token(const float* lg, int V, double temp, const Sampling& sp,
+                        const std::vector<int>& hist, std::mt19937& rng) {
+    std::vector<float> l(lg, lg + V);
+    if (sp.penalties()) {
+        std::unordered_map<int, int> cnt;
+        for (int t : hist) if (t >= 0 && t < V) ++cnt[t];
+        for (const auto& kv : cnt) {
+            float x = l[kv.first];
+            if (sp.rep != 1.0) x = x > 0 ? (float)(x / sp.rep) : (float)(x * sp.rep);
+            x -= (float)(kv.second * sp.freq + sp.pres);
+            l[kv.first] = x;
+        }
+    }
+    if (temp <= 0.0) return (int)(std::max_element(l.begin(), l.end()) - l.begin());
+
+    const bool trunc = sp.top_p < 1.0 || sp.min_p > 0.0;
+    int K = V;
+    if (sp.top_k > 0 && sp.top_k < V) K = sp.top_k;
+    else if (trunc) K = std::min(V, 1024);          // tetto sui candidati: evita un sort da 150k elementi per token
+    std::vector<int> idx(V);
+    std::iota(idx.begin(), idx.end(), 0);
+    auto by_logit = [&](int a, int b) { return l[a] > l[b]; };
+    if (K < V) { std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), by_logit); idx.resize(K); }
+    else if (trunc) std::sort(idx.begin(), idx.end(), by_logit);
+
+    float mx = -1e30f;
+    for (int v : idx) if (l[v] > mx) mx = l[v];
+    std::vector<double> p(idx.size());
+    double S = 0.0;
+    for (size_t i = 0; i < idx.size(); ++i) { p[i] = std::exp((double)(l[idx[i]] - mx) / temp); S += p[i]; }
+
+    size_t keep = idx.size();
+    if (sp.top_p < 1.0) {
+        double c = 0.0;
+        for (size_t i = 0; i < keep; ++i) { c += p[i]; if (c >= sp.top_p * S) { keep = i + 1; break; } }
+    }
+    if (sp.min_p > 0.0) while (keep > 1 && p[keep - 1] < sp.min_p) --keep;   // p[0] == 1.0 e' la probabilita' massima
+
+    double sum = 0.0;
+    for (size_t i = 0; i < keep; ++i) sum += p[i];
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    const double r = u(rng) * sum;
+    double acc = 0.0;
+    for (size_t i = 0; i < keep; ++i) { acc += p[i]; if (acc >= r) return idx[i]; }
+    return idx[keep - 1];
+}
+
+// ---------- thread lettore di stdin: permette il cancel durante la generazione ----------
+// Le richieste finiscono in coda con un numero progressivo; {"cancel":true} annulla tutte quelle
+// ricevute fino a quel momento (compresa quella in corso). Un cancel che arriva a motore fermo
+// non ha effetto sulle richieste successive (hanno un numero piu' alto).
+static std::mutex g_qm;
+static std::condition_variable g_qcv;
+static std::deque<std::pair<long, std::string>> g_q;
+static bool g_eof = false;
+static std::atomic<long> g_cancel_upto(0);
+
+static void reader_thread() {
+    std::string line;
+    long n = 0;
+    while (std::getline(std::cin, line)) {
+        if (line.empty()) continue;
+        if (line.compare(0, 10, "{\"cancel\":") == 0) { g_cancel_upto.store(n); continue; }
+        { std::lock_guard<std::mutex> lk(g_qm); g_q.emplace_back(++n, line); }
+        g_qcv.notify_one();
+    }
+    { std::lock_guard<std::mutex> lk(g_qm); g_eof = true; }
+    g_qcv.notify_all();
+}
+
+static bool next_request(long& id, std::string& line) {
+    std::unique_lock<std::mutex> lk(g_qm);
+    g_qcv.wait(lk, [] { return !g_q.empty() || g_eof; });
+    if (g_q.empty()) return false;
+    id = g_q.front().first;
+    line = std::move(g_q.front().second);
+    g_q.pop_front();
+    return true;
 }
 
 int main(int argc, char** argv) {
@@ -192,65 +325,85 @@ int main(int argc, char** argv) {
 
         std::random_device rd;
         std::mt19937 mt(rd());
-        std::uniform_real_distribution<float> dist(0.0f, 1.0f);
 
-        fprintf(stdout, "READY model=%s vocab=%d ctx=%d\n", path.c_str(), h.n_vocab, ctx);
+        fprintf(stdout, "READY model=%s vocab=%d ctx=%d cancel=1\n", path.c_str(), h.n_vocab, ctx);
         fflush(stdout);
 
+        // Da qui in poi stdin lo legge SOLO il thread lettore (detach: se main esce per un'eccezione
+        // non deve fare terminate() su un thread ancora bloccato in getline).
+        std::thread(reader_thread).detach();
+
+        long req_id = 0;
         std::string line;
-        while (std::getline(std::cin, line)) {
-            if (line.empty()) continue;
+        while (next_request(req_id, line)) {
+            auto cancelled = [&]() { return g_cancel_upto.load() >= req_id; };
             std::string prompt; std::vector<int> ids; int max_tokens; double temperature; bool stream = false;
-            if (!parse_request(line, prompt, ids, max_tokens, temperature, stream)) {
+            Sampling sp;
+            if (!parse_request(line, prompt, ids, max_tokens, temperature, stream, sp)) {
                 printf("{\"error\":\"bad json\"}\n"); fflush(stdout); continue;
             }
             if (max_tokens < 0) max_tokens = 0;
+            if (sp.seed >= 0) mt.seed((unsigned)sp.seed);
 
             std::vector<int> seq;
             if (!ids.empty()) { seq = ids; }
             else if (!prompt.empty() && has_vocab) { seq = Vocab::encode(voc, prompt, true); }
-            if (seq.empty()) {
-                if (stream) { printf("{\"done\":true,\"finish_reason\":\"stop\",\"tokens\":0,\"prefill_ms\":0.0,\"decode_ms\":0.0}\n"); fflush(stdout); }
-                else { printf("{\"text\":\"\",\"tokens\":0,\"finish_reason\":\"stop\"}\n"); fflush(stdout); }
+            if (seq.empty() || cancelled()) {
+                const char* fr = seq.empty() ? "stop" : "cancelled";
+                if (stream) { printf("{\"done\":true,\"finish_reason\":\"%s\",\"tokens\":0,\"prefill_ms\":0.0,\"decode_ms\":0.0}\n", fr); fflush(stdout); }
+                else { printf("{\"text\":\"\",\"tokens\":0,\"finish_reason\":\"%s\"}\n", fr); fflush(stdout); }
                 continue;
             }
+
+            // Il prompt deve stare nel contesto; i token generati sono limitati allo spazio rimasto
+            // (cosi' max_tokens enorme = "fino a EOS o contesto pieno", senza sforare la KV cache).
+            const int n_prompt = (int)seq.size();
+            if (n_prompt >= ctx) {
+                printf("{\"error\":\"prompt of %d tokens does not fit in ctx=%d\"}\n", n_prompt, ctx); fflush(stdout); continue;
+            }
+            max_tokens = std::min(max_tokens, ctx - n_prompt);
 
             fw.reset();
             std::vector<int> out;
             const int eos = h.eos_id;
             std::string finish = "max_tokens";
-            const int n_prompt = (int)seq.size();
+            // Lo speculative decode MTP e' greedy: con campionamento o penalita' si usa il percorso normale.
+            const bool spec = use_mtp && temperature <= 0.0 && !sp.penalties();
 
             // ---- Prefill: trunk + (if MTP) warm the draft KV over the SAME accepted prefix ----
             const float* lg = nullptr;
             const auto t_prefill0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < n_prompt; ++i) {
+            for (int i = 0; i < n_prompt && !cancelled(); ++i) {
                 lg = fw.step(seq[i]);
-                if (use_mtp) fw.mtp_step(seq[i], fw.trunk_res());  // discard draft logits; keeps mtp_pos_ == pos_
+                if (spec) fw.mtp_step(seq[i], fw.trunk_res());  // discard draft logits; keeps mtp_pos_ == pos_
             }
             const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_prefill0).count();
             const auto t_decode0 = std::chrono::steady_clock::now();
 
             // ---- Streaming: emit only the bytes of the single newly-accepted token.
-            // Byte-level BPE: each token maps to whole bytes, so per-token decode
-            // concatenated reconstructs valid UTF-8. O(1) per token (no re-decode of
-            // the whole sequence, which was O(n^2) and inflated decode_ms). ----
-            std::string sent_prefix;
-            auto emit_delta = [&](int tok) {
-                if (!stream || !has_vocab) return;
-                const std::vector<int> one(1, tok);
-                const std::string delta = Vocab::decode(voc, one, false);
-                if (delta.empty()) return;
-                sent_prefix += delta;
-                std::string d; json_escape(delta, d);
+            // Byte-level BPE: each token maps to whole bytes, but a multibyte UTF-8 character can be
+            // split across tokens: the incomplete tail is held back (pending) and sent with the next
+            // token. O(1) per token (no re-decode of the whole sequence). ----
+            std::string pending;
+            auto send_delta = [&](const std::string& s) {
+                std::string d; json_escape(s, d);
                 printf("{\"delta\":\"%s\",\"tokens\":1}\n", d.c_str());
                 fflush(stdout);
             };
+            auto emit_delta = [&](int tok) {
+                if (!stream || !has_vocab) return;
+                const std::vector<int> one(1, tok);
+                pending += Vocab::decode(voc, one, false);
+                const size_t n = utf8_ok_len(pending);
+                if (n == 0) return;
+                send_delta(pending.substr(0, n));
+                pending.erase(0, n);
+            };
 
-            if (use_mtp && temperature <= 0.0) {
+            if (spec) {
                 // ---- MTP-1 speculative decode (greedy). Invariant: pos_ == mtp_pos_ == accepted length,
                 // both KV caches hold K/V for the accepted tokens at matching positions. ----
-                while ((int)out.size() < max_tokens && lg) {
+                while ((int)out.size() < max_tokens && lg && !cancelled()) {
                     const int t0 = (int)(std::max_element(lg, lg + h.n_vocab) - lg);
                     if (eos >= 0 && t0 == eos) { finish = "eos"; break; }
                     // draft the next token from t0 using the current trunk residual
@@ -273,34 +426,22 @@ int main(int argc, char** argv) {
                     // else: t1 rejected; both caches already aligned at the accepted length
                 }
             } else {
-                // ---- Plain single-token decode (unchanged reference path) ----
-                const int total = n_prompt + std::max(max_tokens - 1, 0);
-                for (int step = 0; step < total; ++step) {
-                    lg = fw.step(seq[step]);
-                    if (step >= n_prompt - 1) {
-                        int chosen;
-                        if (temperature <= 0.0) {
-                            chosen = (int)(std::max_element(lg, lg + h.n_vocab) - lg);
-                        } else {
-                            double mx = -1e30;
-                            for (int v = 0; v < h.n_vocab; ++v) if (lg[v] > mx) mx = lg[v];
-                            std::vector<float> p(h.n_vocab);
-                            double sum = 0.0;
-                            for (int v = 0; v < h.n_vocab; ++v) { p[v] = (float)std::exp((double)(lg[v] - mx) / temperature); sum += p[v]; }
-                            float r = dist(mt) * (float)sum;
-                            double acc = 0.0; chosen = h.n_vocab - 1;
-                            for (int v = 0; v < h.n_vocab; ++v) { acc += p[v]; if (acc >= r) { chosen = v; break; } }
-                        }
-                        if (eos >= 0 && chosen == eos) { finish = "eos"; break; }
-                        out.push_back(chosen);
-                        emit_delta(chosen);
-                        if (step + 1 < total) seq.push_back(chosen);
-                    }
+                // ---- Plain single-token decode ----
+                // Il prefill sopra ha gia' passato tutto il prompt al motore: qui si genera soltanto.
+                // (La versione precedente rifaceva step() da seq[0], cioe' alimentava il prompt due volte.)
+                for (int gen = 0; gen < max_tokens && lg && !cancelled(); ++gen) {
+                    const int chosen = sample_token(lg, h.n_vocab, temperature, sp, out, mt);
+                    if (eos >= 0 && chosen == eos) { finish = "eos"; break; }
+                    out.push_back(chosen);
+                    emit_delta(chosen);
+                    if (gen + 1 < max_tokens) lg = fw.step(chosen);
                 }
             }
+            if (finish == "max_tokens" && cancelled()) finish = "cancelled";
             const double decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_decode0).count();
             if (stream && has_vocab) {
-                // Deltas already flushed per token; close the stream with the final usage line.
+                // Deltas already flushed per token; send any held-back bytes, then close with the usage line.
+                if (!pending.empty()) send_delta(pending);
                 printf("{\"done\":true,\"finish_reason\":\"%s\",\"tokens\":%d,\"prefill_ms\":%.1f,\"decode_ms\":%.1f}\n",
                        finish.c_str(), (int)out.size(), prefill_ms, decode_ms);
             } else {

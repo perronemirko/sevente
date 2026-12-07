@@ -102,6 +102,41 @@ for il in range(NL):
     W[p + "ffn_up_shexp.weight"] = lin(FS, E)
     W[p + "ffn_down_shexp.weight"] = lin(E, FS)
 
+# Blocco MTP (nextn) = layer NL: attention piena + MoE + tensori nextn. Messo in WM (generato DOPO W: i pesi del tronco e
+# ref.bin restano identici) e scritto solo in mini_mtp.gguf. Non c'e' riferimento numpy: il test confronta GPU vs CpuForward.
+WM = {}
+p = f"blk.{NL}."
+WM[p + "hc_attn_norm.weight"] = nrm(HCD)
+WM[p + "hc_attn_up.weight"] = lin(HCD, LR)
+WM[p + "hc_attn_down_inject.weight"] = lin(LR + HC, HCD)
+WM[p + "hc_ffn_norm.weight"] = nrm(HCD)
+WM[p + "hc_ffn_up.weight"] = lin(HCD, LR)
+WM[p + "hc_ffn_down_inject.weight"] = lin(LR + HC, HCD)
+WM[p + "attn_q.weight"] = lin(2 * QH, E)
+WM[p + "attn_k.weight"] = lin(KVD, E)
+WM[p + "attn_v.weight"] = lin(KVD, E)
+WM[p + "attn_output.weight"] = lin(E, QH)
+WM[p + "attn_q_norm.weight"] = nrm(D)
+WM[p + "attn_k_norm.weight"] = nrm(D)
+WM[p + "indexer.q_proj.weight"] = lin(IDX_H * IDX_D, E)
+WM[p + "indexer.k_proj.weight"] = lin(IDX_D, E)
+WM[p + "indexer.q_norm.weight"] = nrm(IDX_D)
+WM[p + "indexer.k_norm.weight"] = nrm(IDX_D)
+WM[p + "ffn_gate_inp.weight"] = lin(NX, E)
+WM[p + "ffn_gate_exps.weight"] = lin(FF, E, NX)
+WM[p + "ffn_up_exps.weight"] = lin(FF, E, NX)
+WM[p + "ffn_down_exps.weight"] = lin(E, FF, NX)
+WM[p + "ffn_gate_inp_shexp.weight"] = lin(1, E)
+WM[p + "ffn_gate_shexp.weight"] = lin(FS, E)
+WM[p + "ffn_up_shexp.weight"] = lin(FS, E)
+WM[p + "ffn_down_shexp.weight"] = lin(E, FS)
+WM[p + "nextn.eh_proj.weight"] = lin(E, 2 * E)
+WM[p + "nextn.enorm.weight"] = nrm(E)
+WM[p + "nextn.hnorm.weight"] = nrm(HCD)
+WM[p + "nextn.hc_head_norm.weight"] = nrm(HCD)
+WM[p + "nextn.hc_head_down.weight"] = lin(LR, HCD)
+WM[p + "nextn.hc_head_up.weight"] = lin(HCD, LR)
+
 
 # ------------------------------------------------------------------ writer GGUF
 def s_(x):
@@ -121,11 +156,13 @@ def kv_a(k, etid, fmt, vals):
     return s_(k) + struct.pack("<I", 9) + struct.pack("<IQ", etid, len(vals)) + b"".join(struct.pack(fmt, v) for v in vals)
 
 
-def write_gguf(path):
+def write_gguf(path, with_mtp=False):
     P = "qwen4exp."
+    NA = NL + 1 if with_mtp else NL           # block_count (include il blocco MTP)
+    RA = RECR + [False] if with_mtp else RECR
     kvs = [
         kv_s("general.architecture", "qwen4exp"),
-        kv_x(P + "block_count", 4, "<I", NL), kv_x(P + "embedding_length", 4, "<I", E),
+        kv_x(P + "block_count", 4, "<I", NA), kv_x(P + "embedding_length", 4, "<I", E),
         kv_x(P + "attention.head_count", 4, "<I", NH), kv_x(P + "attention.head_count_kv", 4, "<I", NKV),
         kv_x(P + "attention.key_length", 4, "<I", D), kv_x(P + "attention.value_length", 4, "<I", D),
         kv_x(P + "attention.layer_norm_rms_epsilon", 6, "<f", EPS),
@@ -133,15 +170,15 @@ def write_gguf(path):
         kv_a(P + "rope.dimension_sections", 5, "<i", [2, 1, 1, 0]),
         kv_x(P + "expert_count", 4, "<I", NX), kv_x(P + "expert_used_count", 4, "<I", K),
         kv_x(P + "expert_feed_forward_length", 4, "<I", FF), kv_x(P + "expert_shared_feed_forward_length", 4, "<I", FS),
-        kv_x(P + "nextn_predict_layers", 4, "<I", 0),
+        kv_x(P + "nextn_predict_layers", 4, "<I", 1 if with_mtp else 0),
         kv_x(P + "ssm.conv_kernel", 4, "<I", KC), kv_x(P + "ssm.state_size", 4, "<I", S),
         kv_x(P + "ssm.group_count", 4, "<I", NK), kv_x(P + "ssm.time_step_rank", 4, "<I", NV),
         kv_x(P + "ssm.inner_size", 4, "<I", VD),
-        kv_a(P + "attention.recurrent_layers", 7, "<B", [int(r) for r in RECR]),
+        kv_a(P + "attention.recurrent_layers", 7, "<B", [int(r) for r in RA]),
         kv_x(P + "hyper_connection.count", 4, "<I", HC), kv_x(P + "hyper_connection.low_rank", 4, "<I", LR),
         kv_x(P + "attention.indexer.head_count", 4, "<I", IDX_H), kv_x(P + "attention.indexer.key_length", 4, "<I", IDX_D),
         kv_x(P + "attention.indexer.top_k", 4, "<I", 2048),
-        kv_a(P + "attention.compress_ratios", 5, "<i", [0 if r else 4 for r in RECR]),
+        kv_a(P + "attention.compress_ratios", 5, "<i", [0 if r else 4 for r in RA]),
         kv_a(P + "ple.layers", 5, "<i", [PLE_LAYER]), kv_x(P + "ple.ngram_size", 4, "<I", PLE_N),
         kv_x(P + "ple.heads_per_ngram", 4, "<I", PLE_PER), kv_x(P + "ple.conv_kernel", 4, "<I", PLE_KERN),
         kv_x(P + "ple.eos_token_id", 4, "<I", PLE_EOS), kv_x(P + "ple.image_token_id", 4, "<I", 0),
@@ -149,7 +186,7 @@ def write_gguf(path):
         kv_a(P + "ple.layer_multipliers", 10, "<Q", PLE_MULT), kv_a(P + "ple.head_offsets", 10, "<Q", PLE_OFF),
         kv_a(P + "ple.head_vocab_sizes", 10, "<Q", PLE_VOC),
     ]
-    items = list(W.items())
+    items = list(W.items()) + (list(WM.items()) if with_mtp else [])
     infos, off = b"", 0
     for name, a in items:
         ne = list(reversed(a.shape))
@@ -321,6 +358,7 @@ def main():
     out = sys.argv[1]
     os.makedirs(out, exist_ok=True)
     write_gguf(os.path.join(out, "mini.gguf"))
+    write_gguf(os.path.join(out, "mini_mtp.gguf"), with_mtp=True)   # stesso tronco + blocco MTP (test_gpu_forward: parte MTP)
     r = Ref()
     logits = np.stack([r.step(t) for t in TOKENS]).astype(np.float32)
     route = np.array(r.route, dtype=np.int32).reshape(len(TOKENS), NL, K)
