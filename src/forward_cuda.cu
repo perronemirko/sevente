@@ -1786,10 +1786,12 @@ void GpuForward::reset() { p_->reset_states_(); }
 int GpuForward::pos() const { return p_->pos; }
 
 void GpuForward::qsa_get_score(int il, float* out, int* n) const {
+    (void)il;   // d_iscore e' scratch condiviso: contiene lo score dell'ULTIMO layer full eseguito (con MTP attivo,
+                // dopo una mtp_step contiene invece quello del blocco di draft: leggere PRIMA di chiamarla)
     const Impl& I = *p_;
-    if (!I.qsa_on) { *n = 0; return; }
+    if (!I.qsa_on || I.pos <= 0) { *n = 0; return; }
     const int kp = I.idx_kpool;
-    const int np = (I.pos + kp) / kp;   // ceil((pos+1)/kp)
+    const int np = (I.pos - 1 + kp) / kp;   // step() ha gia' incrementato pos: il kernel ha usato pos-1
     *n = np;
     d2h(out, I.d_iscore, (size_t)np * sizeof(float));
 }
