@@ -26,12 +26,14 @@
 #         presence_penalty/repeat_penalty to the daemon in the JSON request. Default 0: the daemon
 #         must read these keys, otherwise they are ignored anyway.)
 import os
+import re
 import json
 import time
 import uuid
 import asyncio
 import threading
 import subprocess
+from collections import OrderedDict
 
 _MODEL = os.environ.get("Q4_MODEL", "")
 _BIN = os.environ.get("Q4_SERVE_BIN", "./build_cuda/q4_serve_cuda")
@@ -43,7 +45,19 @@ _LOGF = None                          # open handle for the log file
 # _MMAP must be defined BEFORE _MTP (it was used before assignment -> NameError at import).
 _MMAP = os.environ.get("Q4_MMAP", "0") == "1"
 # --mmap implies --gpu-full (bulk resident forward), so MTP is disabled in that case too.
-_MTP = os.environ.get("Q4_MTP", "1") == "1" and not _GPU_FULL and not _MMAP
+# MTP: CPU = acceso di default (Q4_MTP=0 lo spegne). GPU-full = SOLO con Q4_MTP=1 esplicito (--mtp imposta Q4_MTP_GPU=1 nel
+# daemon): senza verifica batch non da' speedup. --mmap: sempre spento.
+if _MMAP:
+    _MTP = False
+elif _GPU_FULL:
+    _MTP = os.environ.get("Q4_MTP", "0") == "1"
+else:
+    _MTP = os.environ.get("Q4_MTP", "1") == "1"
+# Il daemon riusa lo stato solo se il nuovo prompt ha come prefisso ESATTO i token gia' elaborati. La UI toglie <think>...</think>
+# dalla cronologia, quindi il prefisso si romperebbe a ogni turno: qui ricordiamo il testo grezzo generato e lo reinseriamo.
+# Costo: il ragionamento resta nel contesto (con Q4_CTX piccolo conviene Q4_KEEP_THINK=0).
+_KEEP_THINK = os.environ.get("Q4_KEEP_THINK", "1") == "1"
+_RAW = OrderedDict()          # testo senza <think> (come lo rimanda la UI) -> testo grezzo generato
 _EXPERT_LIST = os.environ.get("Q4_EXPERT_LIST", "")
 _EXPERT_VRAM_GB = os.environ.get("Q4_EXPERT_VRAM_GB", "")
 _KV_HOST = os.environ.get("Q4_KV_HOST", "0") == "1"
@@ -186,13 +200,33 @@ def _text(c):
     return "" if c is None else str(c)
 
 
+def _strip_think(s):
+    # stessa regola della UI (stripThink in index.html)
+    return re.sub(r"<think>[\s\S]*?(?:</think>|\Z)", "", s).strip()
+
+
+def _remember(raw):
+    if not _KEEP_THINK or "<think>" not in raw:
+        return
+    k = _strip_think(raw)
+    if not k:
+        return
+    _RAW.pop(k, None)
+    _RAW[k] = raw
+    while len(_RAW) > 32:
+        _RAW.popitem(last=False)
+
+
 def _chat_to_prompt(messages):
     # Qwen4 chat template: control tokens <|im_start|>/<|im_end|>.
     # Adjust if the GGUF ships an official chat_template.
     parts = []
     for m in messages:
         role = m.get("role", "user")
-        parts.append("<|im_start|>%s\n%s<|im_end|>\n" % (role, _text(m.get("content", ""))))
+        c = _text(m.get("content", ""))
+        if _KEEP_THINK and role == "assistant" and "<think>" not in c:
+            c = _RAW.get(c.strip(), c)   # ripristina il ragionamento: prefisso identico ai token gia' nel daemon
+        parts.append("<|im_start|>%s\n%s<|im_end|>\n" % (role, c))
     parts.append("<|im_start|>assistant\n")
     return "".join(parts)
 
@@ -275,6 +309,7 @@ async def _complete(prompt, mt, temp, stops, extra):
             return {"text": "ERR: " + str(e), "finish": "error", "usage": _usage(0, 0.0, 0.0)}
     st = _Stop(stops)
     text = st.feed(res.get("text", "")) + st.flush()
+    _remember(text)
     finish = "stop" if st.hit else _finish(res.get("finish_reason"))
     return {"text": text, "finish": finish,
             "usage": _usage(res.get("tokens", 0), res.get("prefill_ms", 0.0), res.get("decode_ms", 0.0))}
@@ -292,6 +327,7 @@ async def _stream(prompt, mt, temp, stops, extra):
         st = _Stop(stops)
         final = None
         n = 0
+        acc = []
         while True:
             obj = await run_in_threadpool(next, it, None)
             if obj is None:
@@ -304,12 +340,15 @@ async def _stream(prompt, mt, temp, stops, extra):
             n += 1
             piece = st.feed(obj.get("delta", ""))
             if piece:
+                acc.append(piece)
                 yield _chunk(cid, [{"index": 0, "delta": {"content": piece}, "finish_reason": None}])
             if st.hit:
                 break
         tail = st.flush()
         if tail:
+            acc.append(tail)
             yield _chunk(cid, [{"index": 0, "delta": {"content": tail}, "finish_reason": None}])
+        _remember("".join(acc))
         f = final or {}
         fin = "stop" if st.hit else _finish(f.get("finish_reason"))
         yield _chunk(cid, [{"index": 0, "delta": {}, "finish_reason": fin}])
