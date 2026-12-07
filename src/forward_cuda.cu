@@ -754,8 +754,9 @@ struct GpuForward::Impl {
     // memoria
     std::vector<void*> dev_allocs;       // da liberare con dfree
     std::vector<void*> host_allocs;      // da liberare con hostfree
-    size_t dense_bytes = 0, exp_dev_bytes = 0, exp_host_bytes = 0;
+    size_t dense_bytes = 0, exp_dev_bytes = 0, exp_host_bytes = 0, kv_host_bytes = 0;
     int n_res = 0, n_spill = 0;
+    bool kv_host = false;   // KV cache (kcache/vcache) in host pinned RAM (zero-copy) statt VRAM
 
     struct LayerDev {
         float *hc_attn_norm = nullptr, *hc_ffn_norm = nullptr;
@@ -807,7 +808,7 @@ struct GpuForward::Impl {
     std::vector<float> h_emb, h_ple_emb, h_logits, h_wts;
     std::vector<int32_t> h_ids;
 
-    Impl(const Model& mm, int ctx) : m(mm), h(mm.hp), max_ctx(ctx) {}
+    Impl(const Model& mm, int ctx, bool kvh) : m(mm), h(mm.hp), max_ctx(ctx), kv_host(kvh) {}
 
     // ---------------------------------------------------------------- upload
     float* dalloc_f(size_t n) {
@@ -815,6 +816,15 @@ struct GpuForward::Impl {
         dzero(p, n * sizeof(float));
         dev_allocs.push_back(p);
         return (float*)p;
+    }
+    // host pinned + mappata (zero-copy via PCIe): la GPU legge/lae lae memoria RAM con lo
+    // same puntatore (UVA). Returne la device pointer; la host pointer e' tracked in host_allocs.
+    float* hostalloc_f(size_t n) {
+        void* dptr = nullptr;
+        void* hp = hostalloc_mapped(n * sizeof(float), &dptr);
+        host_allocs.push_back(hp);
+        memset(hp, 0, n * sizeof(float));
+        return (float*)dptr;
     }
     Dev up(const TensorInfo* t) {
         Dev d;
@@ -1048,7 +1058,7 @@ struct GpuForward::Impl {
 };
 
 // ---------------------------------------------------------------------- costruttore
-GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const std::string& expert_list) : p_(new Impl(m, max_ctx)) {
+GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const std::string& expert_list, bool kv_host) : p_(new Impl(m, max_ctx, kv_host)) {
     Impl& I = *p_;
     const Hparams& h = I.h;
     try {
@@ -1128,6 +1138,12 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
             if (h.recr(il)) {
                 I.st_conv[il] = I.dalloc_f((size_t)(I.kc - 1) * I.conv_dim);
                 I.st_ssm[il] = I.dalloc_f((size_t)NV * S * S);
+            } else if (kv_host) {
+                // KV cache in host pinned RAM (zero-copy via PCIe): free VRAM, pay PCIe traffic per token.
+                const size_t nkv = (size_t)max_ctx * I.kvd;
+                I.kcache[il] = I.hostalloc_f(nkv);
+                I.vcache[il] = I.hostalloc_f(nkv);
+                I.kv_host_bytes += 2 * nkv * sizeof(float);
             } else {
                 I.kcache[il] = I.dalloc_f((size_t)max_ctx * I.kvd);
                 I.vcache[il] = I.dalloc_f((size_t)max_ctx * I.kvd);
@@ -1266,6 +1282,7 @@ GpuForward::Stats GpuForward::stats() const {
     st.expert_vram_gb = p_->exp_dev_bytes / 1e9;
     st.expert_pinned_gb = p_->exp_host_bytes / 1e9;
     st.dense_vram_gb = p_->dense_bytes / 1e9;
+    st.kv_host_gb = p_->kv_host_bytes / 1e9;
     return st;
 }
 

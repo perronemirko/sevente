@@ -11,6 +11,8 @@
 #   Env:  Q4_CTX=2048  Q4_MODEL_ID=q4  Q4_LOG=engine.log  Q4_MTP=1
 #   Env:  Q4_EXPERT_LIST=used.q4exp  Q4_EXPERT_VRAM_GB=10  (only with Q4_GPU=1 / --gpu-full:
 #         promote in VRAM only the experts from the calibration list; optional VRAM cap in GB)
+#   Env:  Q4_KV_HOST=1  (only with Q4_GPU=1 / --gpu-full: keep the KV cache in host RAM (pinned,
+#         zero-copy via PCIe) instead of VRAM; frees VRAM for more experts, costs PCIe traffic/token)
 import os
 import json
 import threading
@@ -26,6 +28,7 @@ _LOGF = None                          # open handle for the log file
 _MTP = os.environ.get("Q4_MTP", "1") == "1" and not _GPU_FULL
 _EXPERT_LIST = os.environ.get("Q4_EXPERT_LIST", "")
 _EXPERT_VRAM_GB = os.environ.get("Q4_EXPERT_VRAM_GB", "")
+_KV_HOST = os.environ.get("Q4_KV_HOST", "0") == "1"
 _proc = None
 _lock = threading.Lock()
 
@@ -42,6 +45,8 @@ def _start():
                 args += ["--expert-list", _EXPERT_LIST]
             if _EXPERT_VRAM_GB:
                 args += ["--expert-vram-gb", _EXPERT_VRAM_GB]
+            if _KV_HOST:
+                args.append("--kv-host")
         if _MTP:
             args.append("--mtp")
         # Route daemon stderr to a log file (Q4_LOG) or inherit it into the uvicorn log.

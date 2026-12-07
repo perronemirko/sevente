@@ -24,7 +24,9 @@ public:
     // expert_list: path to a binary list (see expert_list.h) of the experts ACTUALLY used per layer
     // (produced by tools/q4_experts.cpp). If non-empty, only those experts are promoted in VRAM; the
     // rest stay in host pinned (zero-copy via PCIe). If empty, fallback: whole layers in VRAM by budget.
-    GpuForward(const Model& m, int max_ctx = 2048, double expert_vram_gb = -1.0, const std::string& expert_list = std::string());
+    // kv_host: if true, the KV cache (kcache/vcache) of the full-attention layers stays in host pinned
+    // memory (zero-copy via PCIe) instead of VRAM. Frees VRAM for more experts; costs PCIe traffic per token.
+    GpuForward(const Model& m, int max_ctx = 2048, double expert_vram_gb = -1.0, const std::string& expert_list = std::string(), bool kv_host = false);
     ~GpuForward();
     GpuForward(const GpuForward&) = delete;
     GpuForward& operator=(const GpuForward&) = delete;
@@ -39,7 +41,7 @@ public:
     // Debug: se impostato, ogni layer fa un sync e copia la residua (lento).
     std::function<void(int il, const float* res_hc)> on_layer;
 
-    struct Stats { int layers_resident = 0, layers_spilled = 0; double expert_vram_gb = 0, expert_pinned_gb = 0, dense_vram_gb = 0; };
+    struct Stats { int layers_resident = 0, layers_spilled = 0; double expert_vram_gb = 0, expert_pinned_gb = 0, dense_vram_gb = 0, kv_host_gb = 0; };
     Stats stats() const;
 
     // Solo per test: matvec con i kernel di questo file su un tensore reale (upload temporaneo).
