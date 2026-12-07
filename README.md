@@ -14,6 +14,7 @@ Engine C++17/CUDA da zero per Qwen4-35B-A3B (GGUF Unsloth UD-Q4_K_XL). Stato: **
 | `src/ops_cuda.*` | kernel CUDA (RTX 4090 / CC 8.9): matvec dequantizate on-the-fly (F32/F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL), block-per-row + warp reduce | = CPU matvec a 1e-7 sul GGUF reale (0 fails, 8 dtype) |
 | `src/forward_cuda.*` + `src/cuda_rt.h` | forward GPU RESIDENTE (`--gpu-full`): 21 kernel, routing MoE sul device, un solo sync per token; esperti in VRAM o host pinned zero-copy | emulato = numpy a 1.8e-6, compila per sm_89 (clang+ptxas); **da provare su GPU vera** |
 | `src/cuda_emu.h` + `tests/test_gpu_forward.cpp` | emulatore CPU dei kernel + test (8 dtype vs CPU, forward vs numpy) | |
+| `src/forward_cuda.*` (QSA) + `src/forward_cpu.*` (QSA) + `tests/test_qsa_indexer.cpp` | indexer QSA stage 1: kerneli CUDA `k_idx_q`/`k_idx_pool`/`k_idx_score` (`Q4_QSA=1`) + oracolo CPU `qsa_indexer`; test = score CPU==GPU (3.1e-6) | side path: attention e mai densa, ctx <= 2048 unchanged |
 | `src/engine.h` | adattatore CPU / GPU-full per `run_cpu` e `q4_serve` | |
 | `tools/run_cpu.cpp` | inferenza su `--prompt` text (via tokenizer) ou id (`--ids`); `--detok` stampat i generated token su text; `--trace` registra routing | coherent sentence sul GGUF reale |
 | `tests/gen_mini_model.py` + `tests/test_forward.cpp` | mini-modello GGUF casuale + riferimento numpy indipendente | |
@@ -50,8 +51,15 @@ python3 tools/trace_to_npz.py /tmp/tr 40 8     # -> /tmp/tr.npz per expert_polic
 ```
 
 ## Build CUDA (Fase 4: kernel RTX 4090 / CC 8.9)
+NOTE: `/usr/bin/nvcc` is a wrapper that needs `$CUDAVER` set (empty -> tries `/usr/local/cuda-/bin/nvcc`).
+Point CMake at the real toolkit, and wipe any stale `build_cuda` cache from another workspace:
 ```bash
-cmake -S . -B build_cuda -DQ4_CUDA=ON && cmake --build build_cuda --target test_cuda_matvec -j
+rm -rf build_cuda
+cmake -S . -B build_cuda -DQ4_CUDA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
+```
+(Or `export CUDAVER=13.1` so the wrapper resolves; then plain `-DQ4_CUDA=ON` works.)
+```bash
+cmake --build build_cuda --target test_cuda_matvec -j
 ./build_cuda/test_cuda_matvec models/.../Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 # -> 8 dtype GPU matvec == CPU a 1e-7 (0 fails)
 
@@ -109,6 +117,21 @@ python3 tests/gen_mini_model.py /tmp/mini && python3 tools/gen_dequant_ref.py /t
 ./build_cuda/q4_serve_cuda models/.../...-00001-of-00002.gguf --gpu-full --expert-vram-gb 17
 ```
 Limiti: niente MTP con `--gpu-full` (il draft block gira solo su CpuForward); contesto <= 2048 (attention densa, come la CPU).
+NOTE: `Q4_MTP_GPU=1` abilita the MTP draft block ON the GPU (works WITH `--gpu-full`); the "niente MTP"
+above applies only to the plain `--mtp` CPU path. With `Q4_MTP_GPU=1` the draft KV cache lives on the device.
+
+## QSA indexer (stage 1: raw key + pooled key + score)
+The QSA indexer selects blocks of `compress_ratio`=`kpool`=4 tokens (max `top_k/kpool`=512 blocks + the
+incomplete tail). For context <= 2048 the selection covers everything, so DENSE attention is equivalent
+(see `ref/FORMULE.md` §4). Beyond 2048 the indexer is required; it is NOT implemented yet.
+Stage 1 computes the indexer as a SIDE path (raw key + pooled key + score) WITHOUT changing the attention:
+- GPU: `k_idx_q` / `k_idx_pool` / `k_idx_score` in `src/forward_cuda.cu`, gated by `Q4_QSA=1` (direct exec only).
+- CPU oracle: `qsa_indexer` in `src/forward_cpu.cpp` (always computed), getter `qsa_get_score`.
+- Test: `tests/test_qsa_indexer.cpp` -> score CPU==GPU (3.1e-6) and the side path never breaks the dense forward.
+Semantica letta da `ref/qwen4exp.cpp` `build_qsa_sel`: pooling PRECEDE norm e rope; the pooled key is
+rotated to the position of the FIRST member of the block. Still pending: `k_idx_topk` -> `sel_idx`, then
+`k_attn_sparse` (two-pass/split-K, no O(pos) shared) to lift the 2048 ceiling, then batched prefill.
+Roadmap + memory numbers (KV Q8 ~10.4 KB/token, indexer cache ~1.6-10 GB at 1M): see `plans/qsa-indexer-plan.md`.
 Senza GPU i kernel si provano con l'emulatore: `cmake --build build --target test_gpu_forward_emu && ./build/test_gpu_forward_emu /tmp/mini /tmp/dq`
 (oppure `sh tests/emu_build.sh /tmp/mini /tmp/dq`). L'emulatore verifica indici, riduzioni e barriere, non le prestazioni.
 
@@ -165,5 +188,8 @@ xdg-open http://localhost:8000/    # or any browser
 The page POSTs to `/v1/chat/completions` (same-origin, no CORS needed).
 
 ## Prossimo passo
-Confronto top-5 vs llama.cpp sul modello reale, then integrate matvec_gpu inside forward (expert
-streaming), then rmsnorm/softmax/rope CUDA.
+QSA indexer beyond stage 1 (see `plans/qsa-indexer-plan.md`): `k_idx_topk` -> `sel_idx`, then `k_attn_sparse`
+(two-pass/split-K, no O(pos) shared) to lift the 2048 ceiling, then batched prefill (3-6h -> minutes for 1M).
+Memory for 1M: KV Q8 ~10.4 GB + indexer cache ~1.6-10 GB -> competes with the experts; use `--kv-q8` +
+`--kv-host`/`--expert-list` rebalancing. Also: read GGUF `attention.indexer.types` to know which full layers
+have a "shared" indexer (reuse `last_top_k`) before computing one per layer.
