@@ -89,4 +89,11 @@ if(Q4_CUDA)
   target_link_libraries(run_cpu_cuda q4gpu)
   target_compile_definitions(q4_serve_cuda PRIVATE Q4_GPU_FULL)
   target_link_libraries(q4_serve_cuda q4gpu)
+
+  # GPU variant of the calibration tool: run the experts list on the GPU-resident forward (--gpu).
+  add_executable(q4_experts_cuda tools/q4_experts.cpp)
+  target_link_libraries(q4_experts_cuda q4core)
+  target_link_libraries(q4_experts_cuda "-Wl,--whole-archive" q4cuda "-Wl,--no-whole-archive")
+  target_compile_definitions(q4_experts_cuda PRIVATE Q4_GPU_FULL)
+  target_link_libraries(q4_experts_cuda q4gpu)
 endif()

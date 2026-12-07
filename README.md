@@ -129,6 +129,17 @@ Q4_MODEL=models/.../Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
 Q4_SERVE_BIN=./build/q4_serve Q4_MODEL_ID=qwen4-35b \
 uvicorn server.app:app --host 0.0.0.0 --port 8000
 
+# 3b) GPU-full + promote ONLY the calibrated experts in VRAM (needs the CUDA build)
+# first generate the list once (CPU):
+cmake --build build --target q4_experts -j
+./build/q4_experts "$Q4_MODEL" used.q4exp --ctx 2048 --prompts calib.txt
+# then serve with --gpu-full --expert-list:
+Q4_MODEL=models/.../Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+Q4_SERVE_BIN=./build_cuda/q4_serve_cuda Q4_GPU=1 Q4_EXPERT_LIST=used.q4exp \
+Q4_MODEL_ID=qwen4-35b \
+uvicorn server.app:app --host 0.0.0.0 --port 8000
+# optional hard VRAM cap for the promoted experts: Q4_EXPERT_VRAM_GB=10 (omit = auto free-minus-margin)
+
 # 4) call like OpenAI
 curl localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"qwen4-35b","messages":[{"role":"user","content":"The capital of France is"}],"max_tokens":16,"temperature":0}'

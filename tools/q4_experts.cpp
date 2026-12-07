@@ -3,12 +3,15 @@
 // Full text + terms: see LICENSE (aatel.org mirko perrone)
 // NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
 //
-// q4_experts: calibrazione "prerendering" dei experts. Loada la model, runna CpuForward over a set
-// of prompts, raccaila via on_route i experts ACTUALLY used per layer, and writa the list (binary)
-// to be letta at startup by GpuForward (--expert-list) to promote in VRAM only those experts.
-//   uso: q4_experts <shard1.gguf> <out.q4exp> [--ctx 2048] [--prompts FILE | --stdin]
+// q4_experts: calibrazione "prerendering" dei experts. Loada la model, runna forward (CPU oracolo,
+// or GPU residente with --gpu) over a set of prompts, raccaila via on_route i experts ACTUALLY used
+// per layer, and writa the list (binary) to be letta at startup by GpuForward (--expert-list) to
+// promote in VRAM only those experts.
+//   uso: q4_experts <shard1.gguf> <out.q4exp> [--ctx 2048] [--gpu] [--prompts FILE | --stdin]
 //   Prompts: one per line. If neither --prompts nor --stdin, reads prompts from stdin.
-//   C++14 only. Uses the CPU forward (oracolo) so the routing matches exactly the GPU one.
+//   --gpu: run the calibration on the GPU-resident forward (faster; needs the CUDA build target
+//   q4_experts_cuda). The routing is identical to the CPU path, so the list is the same.
+//   C++14 only.
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -26,15 +29,17 @@
 using namespace q4;
 
 int main(int argc, char** argv) {
-    if (argc < 3) { fprintf(stderr, "uso: %s <shard1.gguf> <out.q4exp> [--ctx 2048] [--prompts FILE | --stdin]\n", argv[0]); return 2; }
+    if (argc < 3) { fprintf(stderr, "uso: %s <shard1.gguf> <out.q4exp> [--ctx 2048] [--gpu] [--prompts FILE | --stdin]\n", argv[0]); return 2; }
     std::string path = argv[1];
     std::string out = argv[2];
     int ctx = 2048;
     std::string prompts_path;
     bool from_stdin = false;
+    bool gpu = false;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--ctx" && i + 1 < argc) ctx = atoi(argv[++i]);
+        else if (a == "--gpu") gpu = true;
         else if (a == "--prompts" && i + 1 < argc) prompts_path = argv[++i];
         else if (a == "--stdin") from_stdin = true;
     }
@@ -65,8 +70,9 @@ int main(int argc, char** argv) {
         catch (const std::exception& e) { fprintf(stderr, "WARN vocab absent: %s\n", e.what()); }
         if (!has_vocab) { fprintf(stderr, "ERRORE: serve needs vocab to encode prompts\n"); return 1; }
 
-        // CpuForward (via Engine, gpu_full=false) -> routing hook on_route.
-        Engine fw(m, ctx, false, -1.0);
+        // Engine: gpu_full=false -> CpuForward (oracolo); gpu_full=true -> GpuForward (same on_route hook).
+        Engine fw(m, ctx, gpu, -1.0);
+        if (gpu) fw.print_gpu_stats(stderr);
 
         ExpertList el;
         el.n_layer = h.n_layer;

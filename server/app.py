@@ -8,6 +8,9 @@
 #   just forwards JSON-lines requests and reads JSON-lines responses.
 #   Run:  uvicorn server.app:app --host 0.0.0.0 --port 8000
 #   Env:  Q4_MODEL=/path/to/shard1.gguf  Q4_SERVE_BIN=./build/q4_serve  Q4_GPU=0
+#   Env:  Q4_CTX=2048  Q4_MODEL_ID=q4  Q4_LOG=engine.log  Q4_MTP=1
+#   Env:  Q4_EXPERT_LIST=used.q4exp  Q4_EXPERT_VRAM_GB=10  (only with Q4_GPU=1 / --gpu-full:
+#         promote in VRAM only the experts from the calibration list; optional VRAM cap in GB)
 import os
 import json
 import threading
@@ -15,12 +18,14 @@ import subprocess
 
 _MODEL = os.environ.get("Q4_MODEL", "")
 _BIN = os.environ.get("Q4_SERVE_BIN", "./build_cuda/q4_serve_cuda")
-_GPU = os.environ.get("Q4_GPU", "0") == "1"
+_GPU_FULL = os.environ.get("Q4_GPU", "0") == "1"
 _CTX = int(os.environ.get("Q4_CTX", "2048"))
 _MODEL_ID = os.environ.get("Q4_MODEL_ID", "q4")
 _LOG = os.environ.get("Q4_LOG", "")   # optional: daemon stderr -> this file
 _LOGF = None                          # open handle for the log file
-_MTP = os.environ.get("Q4_MTP", "1") == "1" and not _GPU
+_MTP = os.environ.get("Q4_MTP", "1") == "1" and not _GPU_FULL
+_EXPERT_LIST = os.environ.get("Q4_EXPERT_LIST", "")
+_EXPERT_VRAM_GB = os.environ.get("Q4_EXPERT_VRAM_GB", "")
 _proc = None
 _lock = threading.Lock()
 
@@ -31,8 +36,12 @@ def _start():
         if _proc is not None and _proc.poll() is None:
             return
         args = [_BIN, _MODEL, "--ctx", str(_CTX)]
-        if _GPU:
+        if _GPU_FULL:
             args.append("--gpu-full")
+            if _EXPERT_LIST:
+                args += ["--expert-list", _EXPERT_LIST]
+            if _EXPERT_VRAM_GB:
+                args += ["--expert-vram-gb", _EXPERT_VRAM_GB]
         if _MTP:
             args.append("--mtp")
         # Route daemon stderr to a log file (Q4_LOG) or inherit it into the uvicorn log.
