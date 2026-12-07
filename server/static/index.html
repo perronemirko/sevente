@@ -196,6 +196,10 @@ const esc=s=>s.replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&q
 const stripThink=s=>s.replace(/<think>[\s\S]*?(<\/think>|$)/g,"").trim();
 const partialTag=/<\/?(t(h(i(n(k)?)?)?)?)?$/;
 
+/* LOG: riga de log del app (browser side). console.* -> devtools; mirrorra la server _log.
+   Show prefill_ms so the cache effect is visible: with a stable prefix it stays small. */
+function log(tag,...a){try{console.log("%c[app]","color:#5ee0c8",tag,...a)}catch{}}
+
 /* MARKDOWN: INLINE */
 function inline(t){
   const K=[],hold=h=>"\uE000"+(K.push(h)-1)+"\uE001";
@@ -389,6 +393,9 @@ async function run(){
   ctl=new AbortController();
   const t0=performance.now();
   let out="",ntok=0,pre=0,dec=0,err=null,raf=0,frames=0,tFirst=0,rOpen=0;
+  // tool_calls accumulated from the response (stream delta fragments or non-stream message).
+  let tcalls=[];
+  log("run: start request", {stream:cfg.stream, tools:(cfg.tools?JSON.parse(cfg.tools||"[]").length||0:0)});
   const draw=()=>{raf=0;paint(m,out,true);follow()};
   const kick=()=>{raf||(raf=requestAnimationFrame(draw))};
   const use=u=>{if(!u)return;pre=u.prefill_ms||pre;dec=u.decode_ms||dec;ntok=u.completion_tokens||ntok};
@@ -412,7 +419,9 @@ async function run(){
   const timer=setInterval(tick,200);
   tick();
   try{
-    const hist=msgs.map(x=>({role:x.role,content:x.role==="assistant"?stripThink(x.content):x.content})).filter(x=>x.content);
+    // Carry tool_calls through so the server re-renders the exact same <tool_call> block:
+    // the prompt prefix stays byte-identical -> the daemon reuses the cached prefill.
+    const hist=msgs.map(x=>{const o={role:x.role,content:x.role==="assistant"?stripThink(x.content):x.content};if(x.tool_calls)o.tool_calls=x.tool_calls;return o}).filter(x=>x.content||x.tool_calls);
     if(cfg.sys.trim())hist.unshift({role:"system",content:cfg.sys.trim()});
     const r=await fetch(endpoint(),{method:"POST",headers:hdr(true),signal:ctl.signal,body:JSON.stringify(payload(hist))});
     if(!r.ok)throw new Error("Il server ha risposto con errore HTTP "+r.status);
@@ -426,6 +435,14 @@ async function run(){
         if(j.finish_reason==="error"||j.error)throw new Error(j.error?.message||j.error||"Errore del motore");
         use(j.usage);
         const c=j.choices?.[0],dl=c?.delta,t=typeof dl==="string"?dl:dl?.content,rc=dl&&typeof dl==="object"?(dl.reasoning_content??dl.reasoning):null;
+        // tool_calls arrive as delta fragments; accumulate by index into tcalls.
+        if(dl&&dl.tool_calls)for(const f of dl.tool_calls){
+          const i=f.index??tcalls.length,cur=tcalls[i]||{id:"",type:"function",function:{name:"",arguments:""}};
+          if(f.id)cur.id=f.id;
+          if(f.function?.name)cur.function.name+=f.function.name;
+          if(f.function?.arguments)cur.function.arguments+=f.function.arguments;
+          tcalls[i]=cur;
+        }
         const add=s=>{if(!frames++)tFirst=performance.now();out+=s;kick()};
         if(rc){if(!rOpen){rOpen=1;out+="<think>"}add(rc)}
         if(t){if(rOpen===1){rOpen=2;out+="</think>"}add(t)}
@@ -441,6 +458,7 @@ async function run(){
       const j=await r.json(),c=j.choices?.[0];
       const rc=c?.message?.reasoning_content??c?.message?.reasoning;
       out=(rc?`<think>${rc}</think>`:"")+(c?.message?.content||"");
+      if(c?.message?.tool_calls)tcalls=c.message.tool_calls;
       use(j.usage);
       if(c?.finish_reason==="error"||out.startsWith("ERR:"))throw new Error(out.replace(/^ERR:\s*/,"")||"Errore del motore");
     }
@@ -456,13 +474,24 @@ async function run(){
     m.think.hidden=true;
     m.rp.textContent=err;
     m.ft.innerHTML=`<button class="act" data-act="retry">${I.re}Riprova</button>`;
-  }else if(!out.trim()){
+  }else if(!out.trim()&&!tcalls.length){
     m.el.remove();
   }else{
     m.raw=out;
     paint(m,out,false);
-    msgs.push({role:"assistant",content:out});
+    // Render any tool_calls as a visible block (name + args) so the user sees the call.
+    if(tcalls.length){
+      const items=tcalls.map(tc=>{
+        const fn=tc.function||{};
+        const args=typeof fn.arguments==="string"?fn.arguments:JSON.stringify(fn.arguments||{});
+        return `<div class="rp"><code>${esc(fn.name||"")}</code> <span class="chip">${esc(args)}</span></div>`;
+      }).join("");
+      m.rp.insertAdjacentHTML("beforeend",items);
+      log("run: tool_calls",tcalls.length);
+    }
+    msgs.push({role:"assistant",content:out,...(tcalls.length?{tool_calls:tcalls}:{})});
     const rate=dec>0&&ntok>0?ntok/(dec/1000):frames>1?(frames-1)/((performance.now()-tFirst)/1000):0;
+    log("run: done", {tokens:ntok||frames,prefill_ms:pre,decode_ms:dec,tool_calls:tcalls.length});
     foot(m,[`${ntok||frames||"?"} tok`,rate?`${rate.toFixed(1)} tok/s`:"",`${(ms/1000).toFixed(1)}s`,pre>0?`prefill ${pre.toFixed(0)}ms`:""].filter(Boolean).join(", "));
   }
   save();follow();setBusy(false);sync();
@@ -471,6 +500,7 @@ async function run(){
 function send(text){
   text=clean(text??inEl.value).normalize("NFC").trim();
   if(!text||busy)return;
+  log("send: user turn accepted");
   inEl.value="";fit();
   msgs.push({role:"user",content:text});
   addUser(text);save();run();
@@ -511,7 +541,8 @@ const F=[
   ["Campionamento",[["temp","number","Temperatura","0"],["top_p","number","Top P"],["top_k","number","Top K"],["min_p","number","Min P"],["seed","number","Seed"]]],
   ["Penalità",[["fp","number","Penalità di frequenza"],["pp","number","Penalità di presenza"],["rp","number","Penalità di ripetizione"]]],
   ["Output",[["max","number","Token massimi (0 = illimitati)","256"],["stop","area","Sequenze di stop, una per riga (\\n per l'a capo)"],["json","check","Risposta in JSON"],["stream","check","Streaming"],["usage","check","Chiedi i token al server (stream_options)"]]],
-  ["Istruzioni di sistema",[["sys","area","","Facoltative"]]]
+  ["Istruzioni di sistema",[["sys","area","","Facoltative"]]],
+  ["Tools",[["tools","area","","JSON array: [{\"type\":\"function\",\"function\":{\"name\":..,\"description\":..,\"parameters\":{..}}}]"]]]
 ];
 const fld=([k,t,l,p])=>{
   const ph=p?` placeholder="${esc(p)}"`:"";
@@ -544,6 +575,7 @@ function hdr(json){
 function payload(messages){
   const num=v=>{const n=parseFloat(v);return Number.isFinite(n)?n:null};
   const b={model:String(cfg.model||"").trim()||"q4",messages,stream:!!cfg.stream};
+  log("payload: build request", {model:b.model,stream:b.stream,msgs:messages.length});
   const mx=num(cfg.max);
   if(mx>0)b.max_tokens=Math.floor(mx); // 0 o vuoto = nessun limite
   for(const[k,key]of[["temperature","temp"],["top_p","top_p"],["top_k","top_k"],["min_p","min_p"],["frequency_penalty","fp"],["presence_penalty","pp"],["repeat_penalty","rp"]]){
@@ -556,6 +588,11 @@ function payload(messages){
   if(stop.length)b.stop=stop;
   if(cfg.json)b.response_format={type:"json_object"};
   if(cfg.stream&&cfg.usage)b.stream_options={include_usage:true};
+  // tools: parse the JSON array from the textarea. The server renders a byte-stable block
+  // at the top of the prompt, so the daemon keeps it in the KV cache and only prefills the
+  // new tail -> prefill does not grow with the context.
+  const rawTools=String(cfg.tools||"").trim();
+  if(rawTools){try{const t=JSON.parse(rawTools);if(Array.isArray(t)&&t.length)b.tools=t;else log("tools: not an array, ignored")}catch(e){log("tools: bad JSON, ignored",e)}}
   return b;
 }
 // Elenco modelli da /models, caricato quando si seleziona il campo Modello.
