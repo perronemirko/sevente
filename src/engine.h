@@ -40,6 +40,9 @@ public:
     bool is_gpu_full() const { return !cpu_; }
     void reset() { if (cpu_) cpu_->reset(); else gpu_reset(); }
     int pos() const { return cpu_ ? cpu_->pos() : gpu_pos(); }
+    // Snapshot dello stato ricorrente per il riuso del prefisso del prompt (solo GPU; sul CPU ritorna false).
+    bool save_state() { return cpu_ ? false : gpu_save_state(); }
+    bool restore_state(int n) { return cpu_ ? false : gpu_restore_state(n); }
     const float* step(int token, bool want_logits = true) {
         if (cpu_) {
             cpu_->on_route = on_route;
@@ -76,6 +79,8 @@ private:
 #ifdef Q4_GPU_FULL
     void gpu_reset() { gpu_->reset(); }
     int gpu_pos() const { return gpu_->pos(); }
+    bool gpu_save_state() { return gpu_->save_state(); }
+    bool gpu_restore_state(int n) { return gpu_->restore_state(n); }
     const float* gpu_step(int t, bool want_logits) {
         gpu_->on_route = on_route;
         gpu_->on_layer = on_layer;
@@ -91,6 +96,8 @@ private:
 #else
     void gpu_reset() {}
     int gpu_pos() const { return 0; }
+    bool gpu_save_state() { return false; }
+    bool gpu_restore_state(int) { return false; }
     const float* gpu_step(int, bool) { return nullptr; }
     bool gpu_mtp_available() const { return false; }
     const float* gpu_mtp_step(int, const float*) { return nullptr; }

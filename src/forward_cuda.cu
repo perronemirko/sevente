@@ -613,7 +613,120 @@ __global__ void k_attn_prep(const float* qf, const float* kraw, const float* vra
 // decode di un token contro la cache [0..pos]. grid = nh. smem: scap + Dh + 32 float, con scap >= pos+1
 // (senza graph scap = pos+1; con graph scap = limite del bucket di lunghezza, fisso per tutto il graph)
 
-constexpr int kAttnTile = 1024;   // punteggi per tile in shared (4 KB)
+// constexpr int kAttnTile = 1024;   // punteggi per tile in shared (4 KB)
+constexpr int kAttnChunk = 512;   // token per blocco nello split-K
+
+// grid = (nh, ns). Ogni blocco fa l'attention su un chunk di token e scrive (max, somma, acc) parziali. smem: chunk + Dh + 32 float
+__global__ void k_attn_part(const float* q, const float* kcache, const float* vcache, float* pm, float* pl, float* pacc,
+                            int nh, int nkv, int Dh, int kvd, int pos_arg, const int* dpos, int ns, float scale) {
+    Q4_DYN_SMEM(float, sm);
+    const int pos = dpos ? *dpos : pos_arg;
+    float* sc = sm;
+    float* qs = sm + kAttnChunk;
+    float* red = qs + Dh;
+    const int h = blockIdx.x, s = blockIdx.y, kh = h / (nh / nkv);
+    const int t0 = s * kAttnChunk;
+    const size_t o = (size_t)h * ns + s;
+    if (t0 > pos) {   // chunk vuoto (uniforme per tutto il blocco)
+        if (threadIdx.x == 0) { pm[o] = -1e30f; pl[o] = 0.0f; }
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) pacc[o * Dh + d] = 0.0f;
+        return;
+    }
+    const int n = (pos + 1 - t0 < kAttnChunk) ? (pos + 1 - t0) : kAttnChunk;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) qs[d] = q[(size_t)h * Dh + d];
+    __syncthreads();
+    float mx = -1e30f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float* kt = kcache + (size_t)(t0 + i) * kvd + (size_t)kh * Dh;
+        float a = 0.0f;
+        for (int d = 0; d < Dh; ++d) a += qs[d] * kt[d];
+        sc[i] = a * scale;
+        mx = fmaxf(mx, sc[i]);
+    }
+    mx = block_max(mx, red);
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) { sc[i] = expf(sc[i] - mx); sum += sc[i]; }
+    sum = block_sum(sum, red);
+    __syncthreads();
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+        float a = 0.0f;
+        for (int t = 0; t < n; ++t) a += sc[t] * vcache[(size_t)(t0 + t) * kvd + (size_t)kh * Dh + d];
+        pacc[o * Dh + d] = a;
+    }
+    if (threadIdx.x == 0) { pm[o] = mx; pl[o] = sum; }
+}
+
+// come k_attn_part ma con la cache quantizzata Q8
+__global__ void k_attn_part_q8(const float* q, const uint8_t* kq, const uint8_t* vq, float* pm, float* pl, float* pacc,
+                               int nh, int nkv, int Dh, int pos_arg, const int* dpos, int ns, float scale, int seg) {
+    Q4_DYN_SMEM(float, sm);
+    const int pos = dpos ? *dpos : pos_arg;
+    float* sc = sm;
+    float* qs = sm + kAttnChunk;
+    float* red = qs + Dh;
+    const int h = blockIdx.x, s = blockIdx.y, kh = h / (nh / nkv);
+    const int t0 = s * kAttnChunk;
+    const size_t o = (size_t)h * ns + s;
+    if (t0 > pos) {
+        if (threadIdx.x == 0) { pm[o] = -1e30f; pl[o] = 0.0f; }
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) pacc[o * Dh + d] = 0.0f;
+        return;
+    }
+    const int n = (pos + 1 - t0 < kAttnChunk) ? (pos + 1 - t0) : kAttnChunk;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) qs[d] = q[(size_t)h * Dh + d];
+    __syncthreads();
+    float mx = -1e30f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const uint8_t* kseg = kq + ((size_t)(t0 + i) * nkv + kh) * seg;
+        const float ks = *(const float*)kseg;
+        const int8_t* k8 = (const int8_t*)(kseg + 4);
+        float a = 0.0f;
+        for (int d = 0; d < Dh; ++d) a += qs[d] * ((float)k8[d] * ks);
+        sc[i] = a * scale;
+        mx = fmaxf(mx, sc[i]);
+    }
+    mx = block_max(mx, red);
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) { sc[i] = expf(sc[i] - mx); sum += sc[i]; }
+    sum = block_sum(sum, red);
+    __syncthreads();
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+        float a = 0.0f;
+        for (int t = 0; t < n; ++t) {
+            const uint8_t* vseg = vq + ((size_t)(t0 + t) * nkv + kh) * seg;
+            const float vs = *(const float*)vseg;
+            const int8_t* v8 = (const int8_t*)(vseg + 4);
+            a += sc[t] * ((float)v8[d] * vs);
+        }
+        pacc[o * Dh + d] = a;
+    }
+    if (threadIdx.x == 0) { pm[o] = mx; pl[o] = sum; }
+}
+
+// grid = nh. Combina i parziali di tutti i chunk. smem: ns + 32 float
+__global__ void k_attn_comb(const float* pm, const float* pl, const float* pacc, const float* gate, float* out, int Dh, int ns) {
+    Q4_DYN_SMEM(float, sm);
+    float* w = sm;
+    float* red = sm + ns;
+    const int h = blockIdx.x;
+    float mx = -1e30f;
+    for (int s = threadIdx.x; s < ns; s += blockDim.x) mx = fmaxf(mx, pm[(size_t)h * ns + s]);
+    mx = block_max(mx, red);
+    float l = 0.0f;
+    for (int s = threadIdx.x; s < ns; s += blockDim.x) {
+        const size_t o = (size_t)h * ns + s;
+        const float e = expf(pm[o] - mx);
+        w[s] = e;
+        l += pl[o] * e;
+    }
+    l = block_sum(l, red);
+    __syncthreads();
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+        float a = 0.0f;
+        for (int s = 0; s < ns; ++s) a += pacc[((size_t)h * ns + s) * Dh + d] * w[s];
+        out[(size_t)h * Dh + d] = a / l * sigm(gate[(size_t)h * Dh + d]);
+    }
+}
 
 // grid = nh. smem: tile + 2*Dh + 32 float. Softmax online (running max/sum), nessun limite su pos.
 __global__ void k_attn_decode(const float* q, const float* kcache, const float* vcache, const float* gate, float* out,
@@ -1117,6 +1230,8 @@ struct GpuForward::Impl {
         *d_o, *d_fin, *d_qf, *d_q, *d_gattn, *d_kraw, *d_vraw, *d_att, *d_rl, *d_hgu, *d_oexp, *d_gs, *d_us, *d_osh,
         *d_sg, *d_ple_emb, *d_key, *d_value, *d_gated, *d_norm, *d_convp, *d_logits, *d_wts;
     int* d_ids;
+    float *d_pm = nullptr, *d_pl = nullptr, *d_pacc = nullptr;   // parziali dello split-K dell'attention
+    int attn_ns = 0;
     // QSA indexer scratch: raw key (idx_dim), query (n_idx_h*idx_dim), score (n_pool_cap).
     float *d_iqraw = nullptr, *d_iq = nullptr, *d_iscore = nullptr;
     std::vector<float> h_emb, h_ple_emb, h_logits, h_wts;
@@ -1304,13 +1419,16 @@ struct GpuForward::Impl {
         if (kv_q8) {
             Q4_LAUNCH(gk::k_attn_prep_q8, nh + nkv, kSmBlock, (size_t)(2 * Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
                       d_q, d_gattn, kq8[il], vq8[il], nh, Dh, kvd, h.rope_dim, pos, dp, h.rope_base, h.rms_eps, nkv, kv_seg);
-            Q4_LAUNCH(gk::k_attn_decode_q8, nh, kSmBlock, (size_t)(gk::kAttnTile + 2 * Dh + 32) * sizeof(float), d_q, kq8[il], vq8[il],
-                      d_gattn, d_att, nh, nkv, Dh, kvd, pos, dp, gk::kAttnTile, 1.0f / sqrtf((float)Dh), kv_seg);
+            Q4_LAUNCH(gk::k_attn_part_q8, dim3(nh, attn_ns), kSmBlock, (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float), d_q, kq8[il], vq8[il],
+                      d_pm, d_pl, d_pacc, nh, nkv, Dh, pos, dp, attn_ns, 1.0f / sqrtf((float)Dh), kv_seg);
+            Q4_LAUNCH(gk::k_attn_comb, nh, kSmBlock, (size_t)(attn_ns + 32) * sizeof(float), d_pm, d_pl, d_pacc, d_gattn, d_att, Dh, attn_ns);
         } else {
             Q4_LAUNCH(gk::k_attn_prep, nh + nkv, kSmBlock, (size_t)(Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
                       d_q, d_gattn, kcache[il], vcache[il], nh, Dh, kvd, h.rope_dim, pos, dp, h.rope_base, h.rms_eps);
-            Q4_LAUNCH(gk::k_attn_decode, nh, kSmBlock, (size_t)(gk::kAttnTile + 2 * Dh + 32) * sizeof(float), d_q, kcache[il], vcache[il],
-                      d_gattn, d_att, nh, nkv, Dh, kvd, pos, dp, gk::kAttnTile, 1.0f / sqrtf((float)Dh));        }
+            Q4_LAUNCH(gk::k_attn_part, dim3(nh, attn_ns), kSmBlock, (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float), d_q, kcache[il], vcache[il],
+                      d_pm, d_pl, d_pacc, nh, nkv, Dh, kvd, pos, dp, attn_ns, 1.0f / sqrtf((float)Dh));
+            Q4_LAUNCH(gk::k_attn_comb, nh, kSmBlock, (size_t)(attn_ns + 32) * sizeof(float), d_pm, d_pl, d_pacc, d_gattn, d_att, Dh, attn_ns);
+        }
         mv(L.attn_o, d_att, d_blk, E);
     }
 
@@ -1420,6 +1538,44 @@ struct GpuForward::Impl {
     }
 #endif
 
+    // Snapshot dello stato ricorrente (DeltaNet conv+ssm, ple_ring, pos, prev) a fine prefill del prompt. Serve a riusare il
+    // prefisso del prompt anche quando il testo generato non coincide con quello che il client rimanda. La KV cache e'
+    // posizionale (le posizioni >= pos non vengono lette), quindi non si copia: basta riportare pos.
+    std::vector<float*> sn_conv, sn_ssm;
+    float* sn_ple = nullptr;
+    int sn_pos = -1, sn_mtp_pos = 0;
+    long long sn_prev1 = -1, sn_prev2 = -1;
+    size_t conv_elems() const { return (size_t)(kc - 1) * conv_dim; }
+    size_t ssm_elems() const { return (size_t)h.ssm_dt_rank * h.ssm_state * h.ssm_state; }
+    bool save_state_() {
+        if (qsa_on) return false;   // le pool dell'indexer QSA non sono coperte dallo snapshot
+        if (sn_conv.empty()) {
+            sn_conv.assign(st_conv.size(), nullptr);
+            sn_ssm.assign(st_ssm.size(), nullptr);
+            for (size_t i = 0; i < st_conv.size(); ++i) {
+                if (st_conv[i]) sn_conv[i] = dalloc_f(conv_elems());
+                if (st_ssm[i]) sn_ssm[i] = dalloc_f(ssm_elems());
+            }
+            if (ple_ring) sn_ple = dalloc_f((size_t)ple_L * HC);
+        }
+        for (size_t i = 0; i < st_conv.size(); ++i) {
+            if (st_conv[i]) d2d(sn_conv[i], st_conv[i], conv_elems() * sizeof(float));
+            if (st_ssm[i]) d2d(sn_ssm[i], st_ssm[i], ssm_elems() * sizeof(float));
+        }
+        if (ple_ring) d2d(sn_ple, ple_ring, (size_t)ple_L * HC * sizeof(float));
+        sn_pos = pos; sn_mtp_pos = mtp_pos; sn_prev1 = prev1; sn_prev2 = prev2;
+        return true;
+    }
+    bool restore_state_(int n) {
+        if (sn_pos < 0 || sn_pos != n || sn_conv.empty()) return false;
+        for (size_t i = 0; i < st_conv.size(); ++i) {
+            if (st_conv[i]) d2d(st_conv[i], sn_conv[i], conv_elems() * sizeof(float));
+            if (st_ssm[i]) d2d(st_ssm[i], sn_ssm[i], ssm_elems() * sizeof(float));
+        }
+        if (ple_ring) d2d(ple_ring, sn_ple, (size_t)ple_L * HC * sizeof(float));
+        pos = sn_pos; mtp_pos = sn_mtp_pos; prev1 = sn_prev1; prev2 = sn_prev2;
+        return true;
+    }
     void reset_states_() {
         for (float* p : st_conv) if (p) dzero(p, (size_t)(kc - 1) * conv_dim * sizeof(float));
         for (float* p : st_ssm) if (p) dzero(p, (size_t)h.ssm_dt_rank * h.ssm_state * h.ssm_state * sizeof(float));
@@ -1680,6 +1836,10 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
         I.d_norm = I.dalloc_f(HC);     I.d_convp = I.dalloc_f(HC);    I.d_logits = I.dalloc_f(h.n_vocab);
         I.d_wts = I.dalloc_f((size_t)NLm * K);
         I.d_ids = (int*)I.dalloc_f((size_t)NLm * K);
+        I.attn_ns = (max_ctx + gk::kAttnChunk - 1) / gk::kAttnChunk;
+        I.d_pm = I.dalloc_f((size_t)h.n_head * I.attn_ns);
+        I.d_pl = I.dalloc_f((size_t)h.n_head * I.attn_ns);
+        I.d_pacc = I.dalloc_f((size_t)h.n_head * I.attn_ns * h.head_dim);
         // QSA indexer scratch: raw key (idx_dim), query (n_idx_h*idx_dim), score (n_pool_cap).
         if (I.qsa_on) {
             const int n_pool_cap = (max_ctx + I.idx_kpool - 1) / I.idx_kpool;
@@ -1877,6 +2037,8 @@ const float* GpuForward::step(int token, bool want_logits) {
 // ---------------------------------------------------------------------- MTP
 bool GpuForward::mtp_available() const { return p_->mtp_on; }
 int GpuForward::mtp_pos() const { return p_->mtp_pos; }
+bool GpuForward::save_state() { return p_->save_state_(); }
+bool GpuForward::restore_state(int n) { return p_->restore_state_(n); }
 void GpuForward::mtp_reset() {
     // la cache di draft non va azzerata: le posizioni > mtp_pos non vengono lette
     p_->mtp_pos = 0;

@@ -344,6 +344,9 @@ int main(int argc, char** argv) {
         // ESATTO del nuovo prompt (e con almeno un token nuovo, che serve per i logits).
         std::vector<int> fed;
         bool fed_spec = false;
+        // Token del prompt (senza il testo generato) a cui corrisponde l'ultimo snapshot dello stato ricorrente. Il prompt
+        // della richiesta successiva lo contiene sempre come prefisso, anche se il testo generato viene riscritto diversamente.
+        std::vector<int> snap;
         while (next_request(req_id, line)) {
             auto cancelled = [&]() { return g_cancel_upto.load() >= req_id; };
             std::string prompt; std::vector<int> ids; int max_tokens; double temperature; bool stream = false;
@@ -374,12 +377,17 @@ int main(int argc, char** argv) {
 
             const bool spec_now = use_mtp && temperature <= 0.0 && !sp.penalties();
             size_t reuse = 0;
+            const char* src = "nessuno";
             if (!fed.empty() && fed.size() < seq.size() && fed_spec == spec_now && (int)fed.size() == fw.pos() &&
-                std::equal(fed.begin(), fed.end(), seq.begin()))
-                reuse = fed.size();
-            if (reuse == 0) { fw.reset(); fed.clear(); }
+                std::equal(fed.begin(), fed.end(), seq.begin())) {
+                reuse = fed.size(); src = "fed";
+            } else if (!snap.empty() && snap.size() < seq.size() && fed_spec == spec_now &&
+                       std::equal(snap.begin(), snap.end(), seq.begin()) && fw.restore_state((int)snap.size())) {
+                reuse = snap.size(); fed = snap; src = "snapshot";
+            }
+            if (reuse == 0) { fw.reset(); fed.clear(); snap.clear(); }
             fed_spec = spec_now;
-            fprintf(stderr, "[prefix] riuso %zu / %d token del prompt\n", reuse, n_prompt);
+            fprintf(stderr, "[prefix] riuso %zu / %d token del prompt (%s)\n", reuse, n_prompt, src);
             std::vector<int> out;
             const int eos = h.eos_id;
             std::string finish = "max_tokens";
@@ -418,6 +426,14 @@ int main(int argc, char** argv) {
                 fflush(stderr);
             }
             const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_prefill0).count();
+            // Snapshot dello stato a fine prompt (prima di generare): il prossimo turno riparte da qui se il suo prompt comincia
+            // con questo, anche quando il testo generato non e' riproducibile byte per byte.
+            if (!cancelled() && fed.size() == (size_t)n_prompt) {
+                bool ok = false;
+                try { ok = fw.save_state(); }
+                catch (const std::exception& e) { fprintf(stderr, "[prefix] snapshot non salvato: %s\n", e.what()); }
+                if (ok) snap = seq; else snap.clear();
+            }
             const auto t_decode0 = std::chrono::steady_clock::now();
 
             // ---- Streaming: emit only the bytes of the single newly-accepted token.

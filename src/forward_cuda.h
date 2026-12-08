@@ -42,6 +42,10 @@ public:
     void reset();
     const float* step(int token, bool want_logits = true);   // want_logits=false: prefill, ritorna nullptr;  logits [n_vocab] sull'host, validi fino al prossimo step()
     int pos() const;
+    // Snapshot dello stato ricorrente (DeltaNet, ple_ring, pos) a fine prefill del prompt; la KV cache e' posizionale e non si copia.
+    // save_state(): false se non supportato (Q4_QSA=1). restore_state(n): ripristina lo snapshot solo se e' stato preso a pos()==n.
+    bool save_state();
+    bool restore_state(int n);
     // MTP (draft head) sulla GPU: attivo solo con Q4_MTP_GPU=1 e se il modello ha il blocco nextn. Stessa semantica di
     // CpuForward: mtp_step(token, res) esegue il blocco di draft alla posizione mtp_pos(), accoda K/V alla cache di draft,
     // avanza mtp_pos() e ritorna i logits [n_vocab]; NON tocca stato/KV/pos del tronco.
