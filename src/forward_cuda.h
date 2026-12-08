@@ -42,6 +42,12 @@ public:
     void reset();
     const float* step(int token, bool want_logits = true);   // want_logits=false: prefill, ritorna nullptr;  logits [n_vocab] sull'host, validi fino al prossimo step()
     int pos() const;
+    // Batched prefill (port from Strata): process a chunk of prompt tokens at once.
+    // Uses batched matvec (k_matvec_batch) for all projection layers, reducing kernel launch
+    // overhead. Sequential parts (DeltaNet state, causal attention, PLE) remain per-token.
+    // chunk_size: max tokens per internal chunk (0 = auto: 256). Returns logits of the LAST token.
+    // If want_logits=false, skips the final LM head and d2h (pure prefill, no sync).
+    const float* prefill(const int* tokens, int n, bool want_logits = true, int chunk_size = 0);
     // Snapshot dello stato ricorrente (DeltaNet, ple_ring, pos) a fine prefill del prompt; la KV cache e' posizionale e non si copia.
     // save_state(): false se non supportato (Q4_QSA=1). restore_state(n): ripristina lo snapshot solo se e' stato preso a pos()==n.
     bool save_state();

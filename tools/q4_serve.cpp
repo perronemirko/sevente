@@ -471,6 +471,13 @@ int main(int argc, char** argv) {
             // ---- Prefill: trunk + (if MTP) warm the draft KV over the SAME accepted prefix ----
             const float* lg = nullptr;
             const auto t_prefill0 = std::chrono::steady_clock::now();
+            // Batched prefill fast path (port from Strata): when MTP warm and checkpoints are
+            // off, process the whole prompt in one batched call (k_matvec_batch per layer).
+            if (!spec && !ck_on && !cancelled()) {
+                const int n_new = n_prompt - (int)reuse;
+                lg = fw.prefill(seq.data() + reuse, n_new, true, 0);
+                for (int i = (int)reuse; i < n_prompt; ++i) fed.push_back(seq[i]);
+            } else {
             auto t_last = t_prefill0;
             int i_last = (int)reuse;
             for (int i = (int)reuse; i < n_prompt && !cancelled(); ++i) {
@@ -494,6 +501,7 @@ int main(int argc, char** argv) {
                     fflush(stderr);
                     t_last = now; i_last = i + 1;
                 }
+            }
             }
             {
                 const double tot = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_prefill0).count();

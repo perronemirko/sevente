@@ -78,6 +78,9 @@ _CORS = [o.strip() for o in os.environ.get("Q4_CORS", "*").split(",") if o.strip
 # graph capture path, so when mmap is set we leave graph/fuse off.
 _GRAPH = os.environ.get("Q4_GRAPH", "1") == "1"
 _FUSE = os.environ.get("Q4_FUSE", "1") == "1"
+# Batched prefill chunk size (port from Strata): tokens per batched-matvec launch.
+# 0 = use engine default (256). Only affects the GPU-resident forward.
+_PREFILL_CHUNK = os.environ.get("Q4_PREFILL_CHUNK", "0")
 _SAMPLING = ("top_p", "top_k", "min_p", "seed",
              "frequency_penalty", "presence_penalty", "repeat_penalty")
 _proc = None
@@ -138,6 +141,7 @@ def _start():
         _env = os.environ.copy()
         _env["Q4_PROMOTE_EVERY"] = _PROMOTE_EVERY
         _env["Q4_PROMOTE_PATH"] = _PROMOTE_PATH
+        _env["Q4_PREFILL_CHUNK"] = _PREFILL_CHUNK
         _proc = subprocess.Popen(args, stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=err,
                                  bufsize=1, encoding="utf-8", errors="replace",
