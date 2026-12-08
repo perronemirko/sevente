@@ -344,9 +344,36 @@ int main(int argc, char** argv) {
         // ESATTO del nuovo prompt (e con almeno un token nuovo, che serve per i logits).
         std::vector<int> fed;
         bool fed_spec = false;
-        // Token del prompt (senza il testo generato) a cui corrisponde l'ultimo snapshot dello stato ricorrente. Il prompt
-        // della richiesta successiva lo contiene sempre come prefisso, anche se il testo generato viene riscritto diversamente.
-        std::vector<int> snap;
+        // Checkpoint dello stato ricorrente (DeltaNet) in RAM host, presi durante il prefill ogni ck_every token e a fine prompt.
+        // Permettono di riusare il prefisso COMUNE col turno precedente anche se il prompt cambia in coda (data/ora, contatori
+        // di contesto, ...) o il client riscrive il testo generato in modo diverso. Q4_CKPT_EVERY=0 li spegne;
+        // Q4_CKPT_MB = budget di RAM per i checkpoint.
+        struct Ckpt { int pos; StateBlob b; };
+        std::vector<Ckpt> ckpts;
+        std::vector<int> ck_seq;   // prompt a cui corrispondono i checkpoint
+        const char* ck_e1 = getenv("Q4_CKPT_EVERY");
+        const char* ck_e2 = getenv("Q4_CKPT_MB");
+        const int ck_every = ck_e1 ? atoi(ck_e1) : 2048;
+        const size_t ck_budget = (size_t)((ck_e2 ? atof(ck_e2) : 2048.0) * 1048576.0);
+        const size_t ck_bytes = fw.state_bytes();
+        const bool ck_on = ck_every > 0 && ck_bytes > 0;
+        const size_t ck_max = ck_on ? std::max<size_t>(2, ck_budget / ck_bytes) : 0;
+        if (ck_on) fprintf(stderr, "[ckpt] ogni %d token, %.1f MB l'uno, max %zu in RAM\n", ck_every, ck_bytes / 1048576.0, ck_max);
+        else fprintf(stderr, "[ckpt] spenti (Q4_CKPT_EVERY=%d, stato=%zu byte)\n", ck_every, ck_bytes);
+        auto ck_save = [&](int at) {
+            for (const Ckpt& c : ckpts) if (c.pos == at) return;
+            Ckpt c; c.pos = at;
+            bool ok = false;
+            try { ok = fw.state_get(c.b); }
+            catch (const std::exception& e) { fprintf(stderr, "[ckpt] non salvato: %s\n", e.what()); }
+            if (!ok) return;
+            if (ckpts.size() >= ck_max) {   // pieno: via il piu' vecchio (posizione minima)
+                size_t lo = 0;
+                for (size_t k = 1; k < ckpts.size(); ++k) if (ckpts[k].pos < ckpts[lo].pos) lo = k;
+                ckpts.erase(ckpts.begin() + lo);
+            }
+            ckpts.push_back(std::move(c));
+        };
         while (next_request(req_id, line)) {
             auto cancelled = [&]() { return g_cancel_upto.load() >= req_id; };
             std::string prompt; std::vector<int> ids; int max_tokens; double temperature; bool stream = false;
@@ -378,16 +405,34 @@ int main(int argc, char** argv) {
             const bool spec_now = use_mtp && temperature <= 0.0 && !sp.penalties();
             size_t reuse = 0;
             const char* src = "nessuno";
+            if (fed_spec != spec_now) ckpts.clear();   // i checkpoint includono la KV di draft solo in modalita' spec
+            // lunghezza del prefisso comune tra il prompt dei checkpoint e il nuovo
+            size_t lcp = 0;
+            {
+                const size_t lim = std::min(ck_seq.size(), seq.size());
+                while (lcp < lim && ck_seq[lcp] == seq[lcp]) ++lcp;
+            }
             if (!fed.empty() && fed.size() < seq.size() && fed_spec == spec_now && (int)fed.size() == fw.pos() &&
                 std::equal(fed.begin(), fed.end(), seq.begin())) {
                 reuse = fed.size(); src = "fed";
-            } else if (!snap.empty() && snap.size() < seq.size() && fed_spec == spec_now &&
-                       std::equal(snap.begin(), snap.end(), seq.begin()) && fw.restore_state((int)snap.size())) {
-                reuse = snap.size(); fed = snap; src = "snapshot";
+            } else if (!ckpts.empty()) {
+                int best = -1;
+                for (size_t k = 0; k < ckpts.size(); ++k)
+                    if ((size_t)ckpts[k].pos <= lcp && (size_t)ckpts[k].pos < seq.size() &&
+                        (best < 0 || ckpts[k].pos > ckpts[(size_t)best].pos)) best = (int)k;
+                if (best >= 0) {
+                    bool ok = false;
+                    try { ok = fw.state_put(ckpts[(size_t)best].b); }
+                    catch (const std::exception& e) { fprintf(stderr, "[ckpt] ripristino fallito: %s\n", e.what()); }
+                    if (ok) { reuse = (size_t)ckpts[(size_t)best].pos; fed.assign(seq.begin(), seq.begin() + reuse); src = "checkpoint"; }
+                }
             }
-            if (reuse == 0) { fw.reset(); fed.clear(); snap.clear(); }
+            if (reuse == 0) { fw.reset(); fed.clear(); ckpts.clear(); }
+            else ckpts.erase(std::remove_if(ckpts.begin(), ckpts.end(), [&](const Ckpt& c) { return (size_t)c.pos > lcp; }), ckpts.end());
+            if (ck_on) ck_seq = seq;
             fed_spec = spec_now;
-            fprintf(stderr, "[prefix] riuso %zu / %d token del prompt (%s)\n", reuse, n_prompt, src);
+            fprintf(stderr, "[prefix] riuso %zu / %d token del prompt (%s) | prefisso comune col turno prima: %zu token, checkpoint: %zu\n",
+                    reuse, n_prompt, src, lcp, ckpts.size());
             std::vector<int> out;
             const int eos = h.eos_id;
             std::string finish = "max_tokens";
@@ -400,11 +445,13 @@ int main(int argc, char** argv) {
             auto t_last = t_prefill0;
             int i_last = (int)reuse;
             for (int i = (int)reuse; i < n_prompt && !cancelled(); ++i) {
+                // i logits servono solo dopo l'ultimo token del prompt: gli altri passi li saltano (testa LM + d2h)
                 const float* l = fw.step(seq[i], i == n_prompt - 1);
                 fed.push_back(seq[i]);
                 if (i == n_prompt - 1) lg = l;
-                if (spec) fw.mtp_warm(seq[i]);
-            
+                if (spec) fw.mtp_warm(seq[i]);  // solo K/V di draft, niente logits; keeps mtp_pos_ == pos_
+                if (ck_on && (i + 1) % ck_every == 0 && i + 1 < n_prompt) ck_save(i + 1);
+
                 const auto now = std::chrono::steady_clock::now();
                 const double dt = std::chrono::duration<double>(now - t_last).count();
                 if (dt >= 1.0) {
@@ -426,14 +473,8 @@ int main(int argc, char** argv) {
                 fflush(stderr);
             }
             const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_prefill0).count();
-            // Snapshot dello stato a fine prompt (prima di generare): il prossimo turno riparte da qui se il suo prompt comincia
-            // con questo, anche quando il testo generato non e' riproducibile byte per byte.
-            if (!cancelled() && fed.size() == (size_t)n_prompt) {
-                bool ok = false;
-                try { ok = fw.save_state(); }
-                catch (const std::exception& e) { fprintf(stderr, "[prefix] snapshot non salvato: %s\n", e.what()); }
-                if (ok) snap = seq; else snap.clear();
-            }
+            // checkpoint a fine prompt (prima di generare): il turno dopo riparte da qui se il suo prompt comincia con questo
+            if (ck_on && !cancelled() && fed.size() == (size_t)n_prompt) ck_save(n_prompt);
             const auto t_decode0 = std::chrono::steady_clock::now();
 
             // ---- Streaming: emit only the bytes of the single newly-accepted token.
@@ -525,8 +566,6 @@ int main(int argc, char** argv) {
         }
     } catch (const std::exception& e) {
         fprintf(stderr, "ERRORE: %s\n", e.what());
-        std::string esc; json_escape(e.what(), esc);
-        printf("{\"error\":\"%s\"}\n", esc.c_str()); fflush(stdout);   // Python legge questa riga prima della chiusura
         if (g) delete g;
         return 1;
     }

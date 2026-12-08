@@ -1576,6 +1576,38 @@ struct GpuForward::Impl {
         pos = sn_pos; mtp_pos = sn_mtp_pos; prev1 = sn_prev1; prev2 = sn_prev2;
         return true;
     }
+    size_t state_floats() const {
+        size_t n = 0;
+        for (size_t i = 0; i < st_conv.size(); ++i) {
+            if (st_conv[i]) n += conv_elems();
+            if (st_ssm[i]) n += ssm_elems();
+        }
+        if (ple_ring) n += (size_t)ple_L * HC;
+        return n;
+    }
+    bool state_get_(StateBlob& o) {
+        if (qsa_on) return false;
+        o.data.resize(state_floats());
+        float* p = o.data.data();
+        for (size_t i = 0; i < st_conv.size(); ++i) {
+            if (st_conv[i]) { d2h(p, st_conv[i], conv_elems() * sizeof(float)); p += conv_elems(); }
+            if (st_ssm[i]) { d2h(p, st_ssm[i], ssm_elems() * sizeof(float)); p += ssm_elems(); }
+        }
+        if (ple_ring) d2h(p, ple_ring, (size_t)ple_L * HC * sizeof(float));
+        o.pos = pos; o.mtp_pos = mtp_pos; o.prev1 = prev1; o.prev2 = prev2;
+        return true;
+    }
+    bool state_put_(const StateBlob& in) {
+        if (qsa_on || in.data.size() != state_floats()) return false;
+        const float* p = in.data.data();
+        for (size_t i = 0; i < st_conv.size(); ++i) {
+            if (st_conv[i]) { h2d(st_conv[i], p, conv_elems() * sizeof(float)); p += conv_elems(); }
+            if (st_ssm[i]) { h2d(st_ssm[i], p, ssm_elems() * sizeof(float)); p += ssm_elems(); }
+        }
+        if (ple_ring) h2d(ple_ring, p, (size_t)ple_L * HC * sizeof(float));
+        pos = in.pos; mtp_pos = in.mtp_pos; prev1 = in.prev1; prev2 = in.prev2;
+        return true;
+    }
     void reset_states_() {
         for (float* p : st_conv) if (p) dzero(p, (size_t)(kc - 1) * conv_dim * sizeof(float));
         for (float* p : st_ssm) if (p) dzero(p, (size_t)h.ssm_dt_rank * h.ssm_state * h.ssm_state * sizeof(float));
@@ -1789,10 +1821,21 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
                 // Halte la VRAM (~3.7x) vs fp32; negligible error on attention.
                 const size_t nseg = (size_t)max_ctx * h.n_head_kv;
                 const size_t nbytes = nseg * (size_t)I.kv_seg;
-                void* kp = dmalloc(nbytes); dzero(kp, nbytes); I.dev_allocs.push_back(kp);
-                void* vp = dmalloc(nbytes); dzero(vp, nbytes); I.dev_allocs.push_back(vp);
-                I.kq8[il] = (uint8_t*)kp;
-                I.vq8[il] = (uint8_t*)vp;
+                if (kv_host) {
+                    // Q8 + host: il KV quantizzato sta in RAM pinned+mappata (zero-copy via PCIe): ~3.7x meno RAM e meno
+                    // traffico PCIe per token rispetto al KV fp32 in host.
+                    void* dk = nullptr; void* dv = nullptr;
+                    void* hk = hostalloc_mapped(nbytes, &dk); I.host_allocs.push_back(hk); memset(hk, 0, nbytes);
+                    void* hv = hostalloc_mapped(nbytes, &dv); I.host_allocs.push_back(hv); memset(hv, 0, nbytes);
+                    I.kq8[il] = (uint8_t*)dk;
+                    I.vq8[il] = (uint8_t*)dv;
+                    I.kv_host_bytes += 2 * nbytes;
+                } else {
+                    void* kp = dmalloc(nbytes); dzero(kp, nbytes); I.dev_allocs.push_back(kp);
+                    void* vp = dmalloc(nbytes); dzero(vp, nbytes); I.dev_allocs.push_back(vp);
+                    I.kq8[il] = (uint8_t*)kp;
+                    I.vq8[il] = (uint8_t*)vp;
+                }
                 I.kv_q8_bytes += 2 * nbytes;
             } else if (kv_host) {
                 // KV cache in host pinned RAM (zero-copy via PCIe): free VRAM, pay PCIe traffic per token.
@@ -2039,6 +2082,9 @@ bool GpuForward::mtp_available() const { return p_->mtp_on; }
 int GpuForward::mtp_pos() const { return p_->mtp_pos; }
 bool GpuForward::save_state() { return p_->save_state_(); }
 bool GpuForward::restore_state(int n) { return p_->restore_state_(n); }
+size_t GpuForward::state_bytes() const { return p_->qsa_on ? 0 : p_->state_floats() * sizeof(float); }
+bool GpuForward::state_get(StateBlob& out) { return p_->state_get_(out); }
+bool GpuForward::state_put(const StateBlob& in) { return p_->state_put_(in); }
 void GpuForward::mtp_reset() {
     // la cache di draft non va azzerata: le posizioni > mtp_pos non vengono lette
     p_->mtp_pos = 0;
