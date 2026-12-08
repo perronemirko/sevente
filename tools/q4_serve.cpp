@@ -389,12 +389,33 @@ int main(int argc, char** argv) {
             // ---- Prefill: trunk + (if MTP) warm the draft KV over the SAME accepted prefix ----
             const float* lg = nullptr;
             const auto t_prefill0 = std::chrono::steady_clock::now();
+            auto t_last = t_prefill0;
+            int i_last = (int)reuse;
             for (int i = (int)reuse; i < n_prompt && !cancelled(); ++i) {
-                // i logits servono solo dopo l'ultimo token del prompt: gli altri passi li saltano (testa LM + d2h)
                 const float* l = fw.step(seq[i], i == n_prompt - 1);
                 fed.push_back(seq[i]);
                 if (i == n_prompt - 1) lg = l;
-                if (spec) fw.mtp_warm(seq[i]);  // solo K/V di draft, niente logits; keeps mtp_pos_ == pos_
+                if (spec) fw.mtp_warm(seq[i]);
+            
+                const auto now = std::chrono::steady_clock::now();
+                const double dt = std::chrono::duration<double>(now - t_last).count();
+                if (dt >= 1.0) {
+                    const double tot  = std::chrono::duration<double>(now - t_prefill0).count();
+                    const int    done = i + 1 - (int)reuse;
+                    const double inst = (i + 1 - i_last) / dt;          // tok/s nell'ultimo secondo
+                    const double avg  = done / tot;                     // tok/s medio dall'inizio
+                    const double eta  = avg > 0 ? (n_prompt - i - 1) / avg : 0.0;
+                    fprintf(stderr, "[prefill] %d/%d (%.1f%%) inst=%.0f tok/s avg=%.0f tok/s eta=%.0fs\n",
+                            i + 1, n_prompt, 100.0 * (i + 1) / n_prompt, inst, avg, eta);
+                    fflush(stderr);
+                    t_last = now; i_last = i + 1;
+                }
+            }
+            {
+                const double tot = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_prefill0).count();
+                const int done = (int)fed.size() - (int)reuse;
+                fprintf(stderr, "[prefill] done %d tok in %.2fs = %.0f tok/s\n", done, tot, tot > 0 ? done / tot : 0.0);
+                fflush(stderr);
             }
             const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_prefill0).count();
             const auto t_decode0 = std::chrono::steady_clock::now();
@@ -488,6 +509,8 @@ int main(int argc, char** argv) {
         }
     } catch (const std::exception& e) {
         fprintf(stderr, "ERRORE: %s\n", e.what());
+        std::string esc; json_escape(e.what(), esc);
+        printf("{\"error\":\"%s\"}\n", esc.c_str()); fflush(stdout);   // Python legge questa riga prima della chiusura
         if (g) delete g;
         return 1;
     }

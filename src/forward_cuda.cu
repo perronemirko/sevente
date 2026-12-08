@@ -612,37 +612,52 @@ __global__ void k_attn_prep(const float* qf, const float* kraw, const float* vra
 }
 // decode di un token contro la cache [0..pos]. grid = nh. smem: scap + Dh + 32 float, con scap >= pos+1
 // (senza graph scap = pos+1; con graph scap = limite del bucket di lunghezza, fisso per tutto il graph)
+
+constexpr int kAttnTile = 1024;   // punteggi per tile in shared (4 KB)
+
+// grid = nh. smem: tile + 2*Dh + 32 float. Softmax online (running max/sum), nessun limite su pos.
 __global__ void k_attn_decode(const float* q, const float* kcache, const float* vcache, const float* gate, float* out,
-                              int nh, int nkv, int Dh, int kvd, int pos_arg, const int* dpos, int scap, float scale) {
+                              int nh, int nkv, int Dh, int kvd, int pos_arg, const int* dpos, int tile, float scale) {
     Q4_DYN_SMEM(float, sm);
     const int pos = dpos ? *dpos : pos_arg;
-    float* sc = sm;
-    float* qs = sm + scap;
-    float* red = qs + Dh;
+    float* sc  = sm;            // [tile]
+    float* qs  = sm + tile;     // [Dh]
+    float* acc = qs + Dh;       // [Dh]
+    float* red = acc + Dh;      // [32]
     const int h = blockIdx.x, kh = h / (nh / nkv);
-    for (int d = threadIdx.x; d < Dh; d += blockDim.x) qs[d] = q[(size_t)h * Dh + d];
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) { qs[d] = q[(size_t)h * Dh + d]; acc[d] = 0.0f; }
     __syncthreads();
-    float mx = -1e30f;
-    for (int t = threadIdx.x; t <= pos; t += blockDim.x) {
-        const float* kt = kcache + (size_t)t * kvd + (size_t)kh * Dh;
-        float a = 0.0f;
-        for (int d = 0; d < Dh; ++d) a += qs[d] * kt[d];
-        sc[t] = a * scale;
-        mx = fmaxf(mx, sc[t]);
+    float m_run = -1e30f, l_run = 0.0f;   // uguali in tutti i thread (block_max/block_sum fanno broadcast)
+    for (int t0 = 0; t0 <= pos; t0 += tile) {
+        const int n = (pos + 1 - t0 < tile) ? (pos + 1 - t0) : tile;//const int n = min(tile, pos + 1 - t0);
+        float mx = -1e30f;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            const float* kt = kcache + (size_t)(t0 + i) * kvd + (size_t)kh * Dh;
+            float a = 0.0f;
+            for (int d = 0; d < Dh; ++d) a += qs[d] * kt[d];
+            sc[i] = a * scale;
+            mx = fmaxf(mx, sc[i]);
+        }
+        mx = block_max(mx, red);
+        const float m_new = fmaxf(m_run, mx);
+        const float corr = expf(m_run - m_new);
+        float sum = 0.0f;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) { sc[i] = expf(sc[i] - m_new); sum += sc[i]; }
+        sum = block_sum(sum, red);
+        __syncthreads();
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+            float a = acc[d] * corr;
+            for (int t = 0; t < n; ++t) a += sc[t] * vcache[(size_t)(t0 + t) * kvd + (size_t)kh * Dh + d];
+            acc[d] = a;
+        }
+        l_run = l_run * corr + sum;
+        m_run = m_new;
+        __syncthreads();
     }
-    mx = block_max(mx, red);
-    float sum = 0.0f;
-    for (int t = threadIdx.x; t <= pos; t += blockDim.x) { sc[t] = expf(sc[t] - mx); sum += sc[t]; }
-    sum = block_sum(sum, red);
-    const float inv = 1.0f / sum;
-    __syncthreads();
-    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
-        float a = 0.0f;
-        for (int t = 0; t <= pos; ++t) a += sc[t] * vcache[(size_t)t * kvd + (size_t)kh * Dh + d];
-        out[(size_t)h * Dh + d] = a * inv * sigm(gate[(size_t)h * Dh + d]);
-    }
+    const float inv = 1.0f / l_run;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x)
+        out[(size_t)h * Dh + d] = acc[d] * inv * sigm(gate[(size_t)h * Dh + d]);
 }
-
 // ------------------------------------------------------------------ KV quantizzato (Q8 per segment)
 // Format per segment di SEG=Dh float: [float scale][int8 qs[SEG]] -> SEG+4 byte. scale = amax/127.
 // Quantizza SEG floati (src) a dst; red: >=32 float di scratch. ALL the threadi computes the same amax.
@@ -744,45 +759,58 @@ __global__ void k_attn_prep_q8(const float* qf, const float* kraw, const float* 
     quant_seg(vec, vq + (size_t)(pos * nkv + kh) * seg, red, Dh);
 }
 // decode di un token against the quantized cache [0..pos]. grid = nh. smem: scap + Dh + 32 float.
+// decode di un token contro la cache quantizzata [0..pos]. grid = nh.
+// smem: tile + 2*Dh + 32 float. Softmax online: nessun limite su pos.
 __global__ void k_attn_decode_q8(const float* q, const uint8_t* kq, const uint8_t* vq, const float* gate, float* out,
-                                  int nh, int nkv, int Dh, int kvd, int pos_arg, const int* dpos, int scap, float scale,
-                                  int seg) {
+                                 int nh, int nkv, int Dh, int kvd, int pos_arg, const int* dpos, int tile, float scale,
+                                 int seg) {
     Q4_DYN_SMEM(float, sm);
     const int pos = dpos ? *dpos : pos_arg;
-    float* sc = sm;
-    float* qs = sm + scap;
-    float* red = qs + Dh;
+    float* sc  = sm;            // [tile]
+    float* qs  = sm + tile;     // [Dh]
+    float* acc = qs + Dh;       // [Dh]
+    float* red = acc + Dh;      // [32]
     const int h = blockIdx.x, kh = h / (nh / nkv);
-    for (int d = threadIdx.x; d < Dh; d += blockDim.x) qs[d] = q[(size_t)h * Dh + d];
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) { qs[d] = q[(size_t)h * Dh + d]; acc[d] = 0.0f; }
     __syncthreads();
-    float mx = -1e30f;
-    for (int t = threadIdx.x; t <= pos; t += blockDim.x) {
-        const uint8_t* kseg = kq + (size_t)(t * nkv + kh) * seg;
-        const float ks = *(const float*)kseg;
-        const int8_t* kq8 = (const int8_t*)(kseg + 4);
-        float a = 0.0f;
-        for (int d = 0; d < Dh; ++d) a += qs[d] * ((float)kq8[d] * ks);
-        sc[t] = a * scale;
-        mx = fmaxf(mx, sc[t]);
-    }
-    mx = block_max(mx, red);
-    float sum = 0.0f;
-    for (int t = threadIdx.x; t <= pos; t += blockDim.x) { sc[t] = expf(sc[t] - mx); sum += sc[t]; }
-    sum = block_sum(sum, red);
-    const float inv = 1.0f / sum;
-    __syncthreads();
-    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
-        float a = 0.0f;
-        for (int t = 0; t <= pos; ++t) {
-            const uint8_t* vseg = vq + (size_t)(t * nkv + kh) * seg;
-            const float vs = *(const float*)vseg;
-            const int8_t* vq8 = (const int8_t*)(vseg + 4);
-            a += sc[t] * ((float)vq8[d] * vs);
+    float m_run = -1e30f, l_run = 0.0f;   // identici in tutti i thread (block_max/block_sum fanno broadcast)
+    for (int t0 = 0; t0 <= pos; t0 += tile) {
+        const int n = (pos + 1 - t0 < tile) ? (pos + 1 - t0) : tile;
+        float mx = -1e30f;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            const uint8_t* kseg = kq + ((size_t)(t0 + i) * nkv + kh) * seg;
+            const float ks = *(const float*)kseg;
+            const int8_t* k8 = (const int8_t*)(kseg + 4);
+            float a = 0.0f;
+            for (int d = 0; d < Dh; ++d) a += qs[d] * ((float)k8[d] * ks);
+            sc[i] = a * scale;
+            mx = fmaxf(mx, sc[i]);
         }
-        out[(size_t)h * Dh + d] = a * inv * sigm(gate[(size_t)h * Dh + d]);
+        mx = block_max(mx, red);
+        const float m_new = fmaxf(m_run, mx);
+        const float corr = expf(m_run - m_new);
+        float sum = 0.0f;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) { sc[i] = expf(sc[i] - m_new); sum += sc[i]; }
+        sum = block_sum(sum, red);
+        __syncthreads();
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+            float a = acc[d] * corr;
+            for (int t = 0; t < n; ++t) {
+                const uint8_t* vseg = vq + ((size_t)(t0 + t) * nkv + kh) * seg;
+                const float vs = *(const float*)vseg;
+                const int8_t* v8 = (const int8_t*)(vseg + 4);
+                a += sc[t] * ((float)v8[d] * vs);
+            }
+            acc[d] = a;
+        }
+        l_run = l_run * corr + sum;
+        m_run = m_new;
+        __syncthreads();
     }
+    const float inv = 1.0f / l_run;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x)
+        out[(size_t)h * Dh + d] = acc[d] * inv * sigm(gate[(size_t)h * Dh + d]);
 }
-
 // ------------------------------------------------------------------ QSA indexer (stage 1: score only)
 // Semantica letta da ref/qwen4exp.cpp build_qsa_sel. idx_dim = indexer_head_size (128), n_idx_h = indexer_n_head (4),
 // kpool = indexer_kpool (4). Pooling PRECEDE norm e rope: la raw key ne get ne norm ne rope; la pooled key
@@ -1276,14 +1304,13 @@ struct GpuForward::Impl {
         if (kv_q8) {
             Q4_LAUNCH(gk::k_attn_prep_q8, nh + nkv, kSmBlock, (size_t)(2 * Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
                       d_q, d_gattn, kq8[il], vq8[il], nh, Dh, kvd, h.rope_dim, pos, dp, h.rope_base, h.rms_eps, nkv, kv_seg);
-            Q4_LAUNCH(gk::k_attn_decode_q8, nh, kSmBlock, (size_t)(scap + Dh + 32) * sizeof(float), d_q, kq8[il], vq8[il],
-                      d_gattn, d_att, nh, nkv, Dh, kvd, pos, dp, scap, 1.0f / sqrtf((float)Dh), kv_seg);
+            Q4_LAUNCH(gk::k_attn_decode_q8, nh, kSmBlock, (size_t)(gk::kAttnTile + 2 * Dh + 32) * sizeof(float), d_q, kq8[il], vq8[il],
+                      d_gattn, d_att, nh, nkv, Dh, kvd, pos, dp, gk::kAttnTile, 1.0f / sqrtf((float)Dh), kv_seg);
         } else {
             Q4_LAUNCH(gk::k_attn_prep, nh + nkv, kSmBlock, (size_t)(Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
                       d_q, d_gattn, kcache[il], vcache[il], nh, Dh, kvd, h.rope_dim, pos, dp, h.rope_base, h.rms_eps);
-            Q4_LAUNCH(gk::k_attn_decode, nh, kSmBlock, (size_t)(scap + Dh + 32) * sizeof(float), d_q, kcache[il], vcache[il],
-                      d_gattn, d_att, nh, nkv, Dh, kvd, pos, dp, scap, 1.0f / sqrtf((float)Dh));
-        }
+            Q4_LAUNCH(gk::k_attn_decode, nh, kSmBlock, (size_t)(gk::kAttnTile + 2 * Dh + 32) * sizeof(float), d_q, kcache[il], vcache[il],
+                      d_gattn, d_att, nh, nkv, Dh, kvd, pos, dp, gk::kAttnTile, 1.0f / sqrtf((float)Dh));        }
         mv(L.attn_o, d_att, d_blk, E);
     }
 
@@ -1358,7 +1385,7 @@ struct GpuForward::Impl {
     // Esegue il token con un CUDA graph del bucket di pos (catturato alla prima volta che il bucket serve).
     void run_graph() {
         if (!gstream) ck(cudaStreamCreate(&gstream), "cudaStreamCreate");   // bloccante: ordinato con gli h2d/d2h di default
-        const size_t bi = (size_t)(pos / kBucket);
+        const size_t bi = 0; // (size_t)(pos / kBucket);
         if (gexec.size() <= bi) gexec.resize(bi + 1, nullptr);
         if (!gexec[bi]) {
             q4::cur_stream() = gstream;

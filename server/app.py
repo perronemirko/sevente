@@ -65,6 +65,13 @@ _KV_HOST = os.environ.get("Q4_KV_HOST", "0") == "1"
 _KV_Q8 = os.environ.get("Q4_KV_Q8", "0") == "1"
 _FWD = os.environ.get("Q4_FORWARD_PARAMS", "0") == "1"
 _CORS = [o.strip() for o in os.environ.get("Q4_CORS", "*").split(",") if o.strip()]
+# Prefill throughput: the forward is launch-bound (hundreds of tiny kernels per token). The CUDA
+# graph (Q4_GRAPH) replays the whole per-token body as ONE launch per pos-bucket, and Q4_FUSE
+# fuses the matvec. Together they push prefill toward the hardware ceiling (~8460 tok/s on a
+# 4090). Default ON: prefill is the hot path. --mmap (bulk resident) is incompatible with the
+# graph capture path, so when mmap is set we leave graph/fuse off.
+_GRAPH = os.environ.get("Q4_GRAPH", "1") == "1"
+_FUSE = os.environ.get("Q4_FUSE", "1") == "1"
 _SAMPLING = ("top_p", "top_k", "min_p", "seed",
              "frequency_penalty", "presence_penalty", "repeat_penalty")
 _proc = None
@@ -105,6 +112,12 @@ def _start():
             args.append("--kv-q8")
         if _MTP:
             args.append("--mtp")
+        # Prefill throughput: graph + fuse collapse the per-token launch overhead. Skip when
+        # --mmap (bulk resident) is active: that path bypasses the graph capture.
+        if _GRAPH and not _MMAP:
+            args.append("--graph")
+        if _FUSE and not _MMAP:
+            args.append("--fuse")
         # Route daemon stderr to a log file (Q4_LOG) or inherit it into the uvicorn log.
         if _LOG and _LOGF is None:
             try:
@@ -160,7 +173,10 @@ def _read():
         raise RuntimeError("engine daemon produced no output (rc=%s) | log tail: %s"
                            % (_proc.poll(), _tail()))
     try:
-        return json.loads(resp)
+        obj = json.loads(resp)
+        if "error" in obj and "text" not in obj and "delta" not in obj and not obj.get("done"):
+            raise RuntimeError("engine: " + obj["error"])
+        return obj
     except ValueError:
         raise RuntimeError("bad engine response: %r" % resp[:200])
 

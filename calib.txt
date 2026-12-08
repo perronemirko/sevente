@@ -1,0 +1,200 @@
+Spiega in termini semplici come funziona un'architettura Transformer e descrivi il ruolo di attenzione, token ed embedding.
+Confronta reti neurali convoluzionali, reti ricorrenti e Transformer, indicando per ciascuna un caso d'uso adatto.
+Progetta una pipeline di machine learning per prevedere l'abbandono dei clienti di un servizio online. Specifica dati, preparazione, modello e metriche.
+Spiega overfitting e underfitting con un esempio e proponi almeno tre tecniche per affrontarli.
+Confronta apprendimento supervisionato, non supervisionato e per rinforzo, includendo un esempio concreto per ciascuno.
+Descrivi come funziona la tokenizzazione nei modelli linguistici e quali conseguenze può avere su costo e accuratezza.
+Spiega cosa sono gli embedding e come possono rappresentare parole, frasi e documenti in uno spazio vettoriale.
+Progetta un classificatore per distinguere email legittime e spam. Indica dati, fasi di addestramento e criteri di valutazione.
+Spiega la differenza tra accuracy, precision, recall e F1-score usando una matrice di confusione di esempio.
+Analizza le cause delle allucinazioni nei modelli linguistici e proponi controlli per ridurne frequenza e impatto.
+Spiega il fine-tuning di un modello pre-addestrato e confrontalo con l'addestramento da zero.
+Confronta Retrieval-Augmented Generation (RAG) e fine-tuning: obiettivi, costi, vantaggi e limiti.
+Progetta un esperimento per verificare se un nuovo modello classifica le recensioni meglio del modello attualmente in uso.
+Spiega la discesa del gradiente e il ruolo del learning rate con un'analogia intuitiva.
+Descrivi come funziona una rete neurale: neuroni artificiali, pesi, funzioni di attivazione e backpropagation.
+Illustra le differenze tra modelli generativi e discriminativi e proponi due applicazioni per ciascuno.
+Definisci una strategia per individuare e mitigare bias in un dataset usato per selezionare candidati a un lavoro.
+Spiega cosa sono gli alberi decisionali, le random forest e il gradient boosting, mettendone a confronto punti di forza e debolezze.
+Progetta un sistema di raccomandazione di film e confronta approcci basati sul contenuto e sul filtraggio collaborativo.
+Descrivi come monitorare in produzione un modello AI, rilevando data drift, cali di prestazione e problemi di affidabilità.
+Scrivi una funzione Python che restituisca l'n-esimo numero di Fibonacci usando memoizzazione. Spiega complessità temporale e spaziale.
+Implementa in C++ una ricerca binaria su un vettore ordinato e gestisci il caso in cui l'elemento non sia presente.
+Scrivi una funzione JavaScript che inverta una stringa senza usare il metodo reverse().
+Analizza questo codice Python e correggilo: `def f(x): return x/0`. Spiega perché genera un errore e come gestire l'input.
+Scrivi una funzione Python che individui tutti i numeri primi in un intervallo e includi test per i casi limite.
+Progetta una classe Python `ContoBancario` con deposito, prelievo, saldo e validazione degli importi.
+Spiega la differenza tra programmazione procedurale, orientata agli oggetti e funzionale, con esempi brevi.
+Scrivi un programma che legga un file CSV, gestisca righe malformate e calcoli media, minimo e massimo di una colonna.
+Implementa in C++ una funzione che trovi la coppia di numeri con prodotto massimo in un vettore, considerando numeri negativi e duplicati.
+Scrivi test unitari Python per una funzione che somma due numeri, includendo casi normali, valori negativi e input non validi.
+Spiega la differenza tra stack e queue e scrivi un esempio pratico di utilizzo di ciascuna struttura.
+Descrivi come funziona una hash table e spiega complessità media e caso pessimo di inserimento, ricerca e cancellazione.
+Scrivi una funzione che rimuova i duplicati da una lista mantenendo l'ordine originale degli elementi.
+Progetta un'API REST per gestire attività: definisci endpoint, metodi HTTP, codici di risposta e formato dei dati.
+Spiega cosa sono le eccezioni e mostra come progettare una gestione degli errori chiara in Python.
+Analizza la complessità temporale di tre algoritmi per ordinare una lista e confrontane i compromessi.
+Scrivi uno script che rinomini in modo sicuro tutti i file di una cartella secondo uno schema numerato, evitando sovrascritture.
+Descrivi il flusso Git con branch, commit, merge e pull request; includi un esempio di collaborazione tra due sviluppatori.
+Spiega cosa fa `git rebase`, confrontalo con `git merge` e indica quando evitare un rebase.
+Progetta una strategia di debugging per un'applicazione che diventa lentamente più lenta durante l'esecuzione.
+Dimostra che la somma dei primi n numeri dispari è uguale a n², usando un ragionamento intuitivo e una dimostrazione formale.
+Dimostra che la radice quadrata di 2 è irrazionale, esplicitando ogni passaggio della dimostrazione per assurdo.
+Risolvi l'equazione 3x + 11 = 5 e verifica il risultato sostituendolo nell'equazione iniziale.
+Risolvi x² - 5x + 6 = 0 con due metodi diversi e confronta i passaggi.
+Calcola la derivata di x³ + 2x e spiega quale regola viene applicata a ciascun termine.
+Calcola la derivata di una funzione composta a scelta e illustra la regola della catena con tutti i passaggi.
+Dimostra per induzione matematica che 1 + 2 + ... + n = n(n+1)/2.
+Un treno viaggia a 120 km/h per 45 minuti. Calcola la distanza percorsa mostrando la conversione delle unità.
+Spiega la differenza tra media, mediana e moda e costruisci un esempio in cui descrivono diversamente lo stesso insieme di dati.
+Calcola la probabilità di ottenere almeno una testa lanciando tre volte una moneta equilibrata; mostra il procedimento.
+Spiega la differenza tra eventi indipendenti ed eventi mutuamente esclusivi, usando un esempio per ciascuno.
+Risolvi un sistema di tre equazioni lineari con tre incognite e verifica la soluzione.
+Un prodotto costa 80 euro e riceve uno sconto del 15%. Calcola il prezzo finale e spiega il calcolo percentuale.
+Spiega permutazioni, disposizioni e combinazioni, indicando quando si usa ciascun conteggio.
+Un test ha sensibilità del 95% e specificità del 90%. Spiega perché la probabilità di essere malati dopo un risultato positivo dipende anche dalla prevalenza.
+Individua l'errore nel seguente ragionamento: «Dopo cinque uscite di rosso alla roulette, il nero è più probabile perché è in ritardo».
+Calcola varianza e deviazione standard di un piccolo insieme di numeri e interpreta il risultato.
+Spiega il teorema di Bayes con un esempio quotidiano e chiarisci il ruolo delle probabilità a priori.
+Risolvi un problema di ottimizzazione con vincolo semplice e spiega come hai individuato il massimo o il minimo.
+Valuta la validità logica di un'argomentazione distinguendo premesse, conclusione e possibili fallacie.
+Descrivi il ciclo dell'acqua passo dopo passo, con un linguaggio comprensibile a un bambino.
+Spiega come avviene la fotosintesi clorofilliana e quali sostanze entrano ed escono dal processo.
+Descrivi il funzionamento del sistema immunitario, distinguendo immunità innata e adattativa.
+Spiega come il DNA conserva e trasmette le informazioni genetiche e descrivi la replicazione.
+Confronta virus e batteri per struttura, riproduzione e modalità di trattamento delle infezioni.
+Spiega come si formano i buchi neri e quali osservazioni permettono agli astronomi di studiarli.
+Descrivi le leggi di Newton con un esempio concreto per ciascuna legge.
+Spiega il principio della relatività generale usando l'analogia di una superficie deformata, chiarendo anche i limiti dell'analogia.
+Descrivi come funziona il sistema nervoso e il ruolo di neuroni, sinapsi e neurotrasmettitori.
+Illustra il ciclo del carbonio e spiega come le attività umane ne alterano gli equilibri.
+Spiega la differenza tra materia, elemento, composto e miscela, con esempi quotidiani.
+Descrivi come avviene un'eclissi solare e spiega perché non si verifica a ogni luna nuova.
+Confronta conduzione, convezione e irraggiamento del calore attraverso situazioni osservabili.
+Spiega come si formano i terremoti e quali sono le principali tecniche per monitorare l'attività sismica.
+Descrivi il processo di evoluzione per selezione naturale e distinguilo dall'idea di evoluzione come progresso intenzionale.
+Spiega come le piante trasportano acqua e nutrienti dalle radici alle foglie.
+Descrivi la struttura dell'atomo e chiarisci il ruolo di protoni, neutroni ed elettroni.
+Spiega perché il cielo appare blu durante il giorno e rossastro al tramonto.
+Confronta energia solare, eolica e nucleare considerando emissioni, continuità di produzione, costi e limiti.
+Descrivi il metodo scientifico e applicalo a un esperimento per verificare quale materiale isoli meglio il calore.
+Riassumi le principali cause della Prima guerra mondiale in cinque punti, distinguendo cause profonde e fattore scatenante.
+Spiega le conseguenze politiche, economiche e territoriali della Prima guerra mondiale in Europa.
+Riassumi in un paragrafo la storia dell'Impero romano, dalla fondazione alla caduta dell'Impero d'Occidente.
+Descrivi le cause e le conseguenze della Rivoluzione industriale, considerando lavoro, città e produzione.
+Spiega quali fattori contribuirono alla caduta dell'Impero romano d'Occidente e distingui le interpretazioni degli storici.
+Riassumi la trama di Romeo e Giulietta in tre frasi, senza perdere il conflitto centrale.
+Descrivi le principali caratteristiche del Rinascimento italiano e il suo impatto su arte e scienza.
+Spiega le cause della Rivoluzione francese e le sue principali fasi.
+Confronta democrazia ateniese e democrazie rappresentative contemporanee, evidenziando differenze e somiglianze.
+Descrivi le tappe principali dell'unificazione italiana e il ruolo dei diversi protagonisti.
+Spiega le cause della Guerra fredda e descrivi come influenzò la politica internazionale.
+Analizza l'impatto economico e sociale della colonizzazione europea in un territorio a tua scelta, distinguendo prospettive diverse.
+Descrivi la posizione geografica, il clima e le principali caratteristiche fisiche del bacino del Mediterraneo.
+Spiega come latitudine, altitudine e correnti marine influenzano il clima di una regione.
+Confronta le caratteristiche dei principali biomi terrestri e indica gli adattamenti tipici degli organismi che li abitano.
+Descrivi come si formano le montagne attraverso la tettonica delle placche.
+Spiega le differenze tra Stato, nazione, governo e regime politico, con esempi.
+Analizza le cause e gli effetti della migrazione dalle aree rurali verso le città.
+Descrivi il funzionamento dell'Unione europea e distingui i compiti delle sue principali istituzioni.
+Spiega come valutare l'affidabilità di una fonte storica e perché è importante confrontare documenti diversi.
+Traduci «Buongiorno, come stai?» in francese e tedesco, indicando le differenze tra registro formale e informale.
+Traduci un breve testo tecnico dall'italiano all'inglese mantenendo coerenti termini e significato.
+Scrivi un dialogo in inglese tra un cliente e un consulente aziendale, usando un tono professionale ma cordiale.
+Correggi gli errori grammaticali e sintattici di un testo in francese e spiega ogni correzione.
+Spiega cinque differenze lessicali e ortografiche tra inglese britannico e americano.
+Traduci un'email commerciale dall'inglese all'italiano mantenendo tono, intenzione e formule di cortesia.
+Scrivi dieci frasi in spagnolo per una situazione di viaggio e fornisci la traduzione italiana.
+Riformula un testo burocratico in italiano semplice, senza modificare obblighi, condizioni o significato.
+Individua ambiguità e falsi amici in una traduzione automatica dall'italiano all'inglese e proponi una versione corretta.
+Scrivi una presentazione personale in inglese di circa 120 parole per un colloquio di lavoro.
+Traduci «Piacere di conoscerti, spero che la giornata stia andando bene» in giapponese e spiega il livello di formalità.
+Spiega la differenza tra indicativo, congiuntivo e condizionale in italiano con esempi.
+Riassumi un articolo in 100 parole mantenendo fatti, tesi principale e tono neutrale.
+Riscrivi un messaggio diretto e brusco in modo diplomatico, senza perdere la richiesta originale.
+Crea un glossario bilingue italiano-inglese di 20 termini specialistici relativi alla sicurezza informatica.
+Spiega come cambiano saluti e formule di cortesia in italiano, francese e tedesco in base al contesto.
+Correggi punteggiatura, concordanze e ripetizioni in un testo italiano, motivando gli interventi principali.
+Scrivi un breve testo argomentativo a favore e uno contrario al lavoro da remoto, usando argomenti solidi.
+Individua il tono, il pubblico e lo scopo comunicativo di un testo e suggerisci come adattarlo a un pubblico diverso.
+Traduci un proverbio italiano in inglese, francese e tedesco, spiegando perché una traduzione letterale potrebbe non funzionare.
+Spiega la differenza tra inflazione, deflazione e stagflazione con esempi concreti.
+Descrivi come domanda e offerta determinano il prezzo di equilibrio in un mercato semplice.
+Spiega la differenza tra PIL nominale e PIL reale e perché è importante correggere per l'inflazione.
+Analizza come un aumento dei tassi di interesse può influenzare famiglie, imprese e investimenti.
+Prepara un budget mensile per una famiglia con entrate e spese date, evidenziando possibili risparmi.
+Spiega la differenza tra ricavi, costi, utile, margine e flusso di cassa.
+Costruisci un semplice business plan per un piccolo negozio online, indicando clienti, proposta di valore, costi e ricavi.
+Analizza i rischi principali di una startup nei primi due anni e proponi misure per gestirli.
+Spiega il concetto di costo opportunità con tre esempi relativi a decisioni personali e aziendali.
+Descrivi come funziona un bilancio d'esercizio e quali informazioni si ricavano da stato patrimoniale e conto economico.
+Confronta imposte dirette e indirette e spiega come incidono su cittadini e imprese.
+Calcola il margine lordo di un prodotto venduto a 50 euro con costo diretto di 30 euro e interpreta il risultato.
+Spiega diversificazione, rischio e rendimento nel contesto degli investimenti, senza formulare raccomandazioni personalizzate.
+Progetta un sistema di indicatori KPI per misurare le prestazioni di un servizio clienti.
+Analizza le cause di un calo delle vendite e costruisci un piano di indagine basato sui dati.
+Spiega la differenza tra modello di business, strategia aziendale e piano operativo.
+Descrivi come una variazione del tasso di cambio può influenzare un'impresa che importa materie prime.
+Prepara una previsione finanziaria annuale per una piccola attività, esplicitando ipotesi e incertezze.
+Spiega il concetto di elasticità della domanda rispetto al prezzo e mostra come si interpreta.
+Valuta una proposta commerciale confrontando benefici, costi, rischi e alternative disponibili.
+Spiega la differenza tra HTTP e HTTPS e descrivi il ruolo dei certificati digitali.
+Scrivi una query SQL per trovare i dieci prodotti più venduti, specificando ipotesi su tabelle e colonne.
+Progetta uno schema relazionale per gestire clienti, ordini, prodotti e righe d'ordine.
+Spiega cosa sono chiave primaria, chiave esterna, indice e vincolo di unicità in un database.
+Descrivi come funziona l'autenticazione a più fattori e perché è più sicura della sola password.
+Analizza un'email sospetta e costruisci una checklist per riconoscere tentativi di phishing.
+Spiega la differenza tra cifratura simmetrica e asimmetrica e indica un uso tipico per ciascuna.
+Descrivi il funzionamento di DNS, indirizzo IP e router quando un utente apre un sito web.
+Progetta una strategia di backup per un piccolo studio professionale, includendo frequenza, copie e test di ripristino.
+Spiega il principio del minimo privilegio e mostra come applicarlo agli account di un'azienda.
+Scrivi una query SQL che calcoli il fatturato mensile per cliente, gestendo correttamente date e valori nulli.
+Descrivi le differenze tra database relazionali e database NoSQL e valuta quale scegliere per tre scenari.
+Spiega che cosa sono container e macchine virtuali e confrontane isolamento e utilizzo delle risorse.
+Prepara una checklist per revisionare la sicurezza di un'applicazione web prima del rilascio.
+Descrivi il ciclo di vita di un dato, dalla raccolta alla cancellazione, considerando qualità e protezione.
+Spiega come individuare duplicati, valori mancanti e anomalie in un dataset prima dell'analisi.
+Progetta una dashboard per monitorare vendite e assistenza clienti: definisci utenti, grafici e KPI.
+Descrivi un piano di risposta a un incidente informatico, dalla rilevazione al ripristino e alla revisione.
+Spiega il versionamento semantico e come comunicare modifiche incompatibili in un'API.
+Confronta fogli di calcolo, database e data warehouse in base al tipo di problema da risolvere.
+Scrivi una poesia breve sul mare di notte, usando immagini sensoriali e un tono contemplativo.
+Scrivi un haiku originale sulla pioggia che scorre su una finestra, rispettando la struttura tradizionale 5-7-5 sillabe.
+Crea un racconto breve su un robot che impara a coltivare un giardino e affronta un imprevisto.
+Inventa tre concept per una campagna pubblicitaria di un prodotto sostenibile, specificando pubblico e messaggio.
+Trasforma una descrizione tecnica complessa in un testo promozionale chiaro, credibile e privo di promesse non dimostrate.
+Proponi la struttura di una presentazione di dieci slide per presentare un nuovo servizio a potenziali clienti.
+Scrivi un dialogo realistico tra due persone che devono risolvere un malinteso sul lavoro.
+Crea il profilo di un personaggio per un romanzo: obiettivo, paura, contraddizione, storia e cambiamento.
+Scrivi tre titoli alternativi per un articolo sul risparmio energetico, con stili informativo, creativo e provocatorio.
+Progetta il testo e la gerarchia di una pagina iniziale per un sito di consulenza, indicando titolo, sottotitolo e invito all'azione.
+Riscrivi un paragrafo prolisso in modo più chiaro e incisivo, conservando tutte le informazioni importanti.
+Elabora un piano editoriale di quattro settimane per un'organizzazione culturale, con temi e formati diversi.
+Crea una storia per bambini che insegni il valore della collaborazione senza risultare moralistica.
+Descrivi un concept visivo per un poster dedicato alla tutela degli oceani, includendo composizione e messaggio.
+Scrivi una risposta empatica a un cliente insoddisfatto, riconoscendo il problema e proponendo passi concreti.
+Proponi cinque nomi per un'app di gestione del tempo e motiva brevemente ciascuna scelta.
+Crea una metafora semplice per spiegare il cloud computing a una persona senza competenze informatiche.
+Scrivi una scena di dialogo in cui un investigatore scopre un indizio senza che il lettore lo noti subito.
+Trasforma una riunione descritta in appunti disordinati in un verbale con decisioni, responsabili e scadenze.
+Progetta un breve questionario per valutare la soddisfazione degli utenti di un servizio, evitando domande ambigue o orientate.
+Analizza un problema complesso scomponendolo in sotto-problemi, ipotesi verificabili e passi operativi.
+Ricevi due fonti che riportano dati contraddittori: descrivi come verificheresti quale informazione è più affidabile.
+Prepara un piano per organizzare un evento per 100 persone con budget limitato, indicando priorità, rischi e alternative.
+Valuta tre possibili soluzioni a un problema, costruendo una matrice con criteri, pesi e motivazioni.
+Individua le assunzioni nascoste in una proposta aziendale e spiega quali dati servirebbero per verificarle.
+Spiega come distingueresti correlazione e causalità in un'analisi di dati osservazionali.
+Un progetto è in ritardo di tre settimane: prepara un piano di recupero senza compromettere qualità e sicurezza.
+Riassumi un documento lungo in una pagina, separando fatti, interpretazioni, decisioni e questioni ancora aperte.
+Simula una negoziazione tra fornitore e cliente con interessi differenti e individua un accordo sostenibile.
+Progetta un processo decisionale per scegliere un fornitore considerando prezzo, qualità, affidabilità e impatto ambientale.
+Analizza un errore operativo ricostruendo cause immediate, cause profonde e misure preventive.
+Spiega un concetto specialistico a tre pubblici diversi: bambino, professionista non tecnico ed esperto del settore.
+Ricevi una richiesta incompleta: identifica le informazioni davvero indispensabili e formula una sola domanda di chiarimento mirata.
+Controlla la coerenza interna di un rapporto e segnala numeri, date o affermazioni che sembrano contraddirsi.
+Proponi un piano di apprendimento di 30 giorni per acquisire una nuova competenza, con obiettivi misurabili e verifiche.
+Valuta i rischi etici di un sistema automatizzato che assegna priorità alle richieste di assistenza e suggerisci salvaguardie.
+Risolvi un caso pratico con informazioni limitate: separa ciò che è noto, ciò che è ipotizzato e ciò che resta da verificare.
+Crea una procedura operativa standard per un'attività ripetitiva, includendo controlli di qualità e gestione delle eccezioni.
+Esamina una risposta generata da un'AI e valuta accuratezza, completezza, chiarezza, fonti e possibili affermazioni inventate.
+Affronta un problema aperto proponendo almeno due strategie alternative, confrontandone costi, benefici, rischi e criteri di successo.
