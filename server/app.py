@@ -11,6 +11,10 @@
 #   Env:  Q4_CTX=2048  Q4_MODEL_ID=q4  Q4_LOG=engine.log  Q4_MTP=1
 #   Env:  Q4_EXPERT_LIST=used.q4exp  Q4_EXPERT_VRAM_GB=10  (only with Q4_GPU=1 / --gpu-full:
 #         promote in VRAM only the experts from the calibration list; optional VRAM cap in GB)
+#   Env:  Q4_PROMOTE_EVERY=4096  (runtime expert promotion: after every N tokens served, rebalance
+#         experts between VRAM and host pinned RAM by usage count; writes updated used.q4exp.
+#         0 = disabled (default). Only with --gpu-full.)
+#   Env:  Q4_PROMOTE_PATH=used.q4exp  (path to write the updated expert list; default "used.q4exp")
 #   Env:  Q4_KV_HOST=1  (only with Q4_GPU=1 / --gpu-full: keep the KV cache in host RAM (pinned,
 #         zero-copy via PCIe) instead of VRAM; frees VRAM for more experts, costs PCIe traffic/token)
 #   Env:  Q4_KV_Q8=1  (any path: store the KV cache quantized Q8 per segment (head_dim): one float
@@ -61,6 +65,8 @@ _KEEP_THINK = os.environ.get("Q4_KEEP_THINK", "1") == "1"
 _RAW = OrderedDict()          # testo senza <think> (come lo rimanda la UI) -> testo grezzo generato
 _EXPERT_LIST = os.environ.get("Q4_EXPERT_LIST", "")
 _EXPERT_VRAM_GB = os.environ.get("Q4_EXPERT_VRAM_GB", "")
+_PROMOTE_EVERY = os.environ.get("Q4_PROMOTE_EVERY", "0")
+_PROMOTE_PATH = os.environ.get("Q4_PROMOTE_PATH", "used.q4exp")
 _KV_HOST = os.environ.get("Q4_KV_HOST", "0") == "1"
 _KV_Q8 = os.environ.get("Q4_KV_Q8", "0") == "1"
 _FWD = os.environ.get("Q4_FORWARD_PARAMS", "0") == "1"
@@ -128,9 +134,14 @@ def _start():
         # errors="replace": the C++ daemon emits raw bytes (json_escape passes
         # any byte >=0x20 through). A malformed/split multi-byte token must not
         # crash the pipe; decode bad bytes as U+FFFD instead of raising.
+        # Pass promote settings to the daemon via environment (the C++ reads them with getenv).
+        _env = os.environ.copy()
+        _env["Q4_PROMOTE_EVERY"] = _PROMOTE_EVERY
+        _env["Q4_PROMOTE_PATH"] = _PROMOTE_PATH
         _proc = subprocess.Popen(args, stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=err,
-                                 bufsize=1, encoding="utf-8", errors="replace")
+                                 bufsize=1, encoding="utf-8", errors="replace",
+                                 env=_env)
         line = _proc.stdout.readline()
         if not line or not line.startswith("READY"):
             rc = _proc.poll()

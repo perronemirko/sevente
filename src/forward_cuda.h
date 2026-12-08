@@ -72,6 +72,12 @@ public:
     struct Stats { int layers_resident = 0, layers_spilled = 0; double expert_vram_gb = 0, expert_pinned_gb = 0, dense_vram_gb = 0, kv_host_gb = 0, kv_q8_gb = 0; bool kv_q8 = false; };
     Stats stats() const;
 
+    // Runtime expert promotion: given a new ExpertList (most-used experts) and usage priority
+    // counts per layer/expert, move experts between VRAM and host pinned RAM. Frees old blocks,
+    // allocates new ones, copies data from the original GGUF source, updates pointer tables.
+    // Skips bulk_vram (--mmap) mode. Priority sorts experts by usage count (desc) for VRAM fill.
+    void rebalance_experts(const ExpertList& elist, const std::vector<std::vector<int>>& priority);
+
     // Solo per test: matvec con i kernel di questo file su un tensore reale (upload temporaneo).
     static void test_matvec(const TensorInfo& w, int64_t row0, int64_t nrows, const float* x, float* y);
 
