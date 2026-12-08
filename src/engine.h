@@ -62,6 +62,18 @@ public:
         }
         return gpu_step(token, want_logits);
     }
+    // Batched prefill (port from Strata): GPU path uses k_matvec_batch; CPU falls back to per-token loop.
+    const float* prefill(const int* tokens, int n, bool want_logits = true, int chunk_size = 0) {
+        if (cpu_) {
+            cpu_->on_route = on_route;
+            cpu_->on_layer = on_layer;
+            const float* r = nullptr;
+            for (int i = 0; i < n; ++i)
+                r = cpu_->step(tokens[i]);
+            return r;
+        }
+        return gpu_prefill(tokens, n, want_logits, chunk_size);
+    }
     // MTP: CPU sempre (se il modello ha il blocco); GPU solo con Q4_MTP_GPU=1 (vedi forward_cuda.h)
     bool mtp_available() const { return cpu_ ? cpu_->mtp_available() : gpu_mtp_available(); }
     const float* mtp_step(int token, const float* res) { return cpu_ ? cpu_->mtp_step(token, res) : gpu_mtp_step(token, res); }
@@ -110,6 +122,11 @@ private:
         gpu_->on_layer = on_layer;
         return gpu_->step(t, want_logits);
     }
+    const float* gpu_prefill(const int* tokens, int n, bool wl, int cs) {
+        gpu_->on_route = on_route;
+        gpu_->on_layer = on_layer;
+        return gpu_->prefill(tokens, n, wl, cs);
+    }
     bool gpu_mtp_available() const { return gpu_->mtp_available(); }
     const float* gpu_mtp_step(int t, const float* r) { return gpu_->mtp_step(t, r); }
     const float* gpu_trunk_res() { return gpu_->trunk_res(); }
@@ -126,6 +143,7 @@ private:
     bool gpu_state_get(StateBlob&) { return false; }
     bool gpu_state_put(const StateBlob&) { return false; }
     const float* gpu_step(int, bool) { return nullptr; }
+    const float* gpu_prefill(const int*, int, bool, int) { return nullptr; }
     bool gpu_mtp_available() const { return false; }
     const float* gpu_mtp_step(int, const float*) { return nullptr; }
     const float* gpu_trunk_res() { return nullptr; }
