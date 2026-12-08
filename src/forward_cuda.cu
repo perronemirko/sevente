@@ -1153,6 +1153,7 @@ struct GpuForward::Impl {
     int n_res = 0, n_spill = 0;
     bool kv_host = false;   // KV cache (kcache/vcache) in host pinned RAM (zero-copy) statt VRAM
     bool kv_q8 = false;     // KV cache quantizzato Q8 per segment (head_dim): 1 float scale + int8 per element
+    double expert_vram_gb = -1.0;  // stored for runtime rebalance
     int kv_seg = 0;         // byte di un segment = head_dim + 4
     std::vector<uint8_t*> kq8, vq8;   // per layer full: [max_ctx * n_head_kv * kv_seg]
     // QSA indexer caches (only for full-attention layers):
@@ -1199,6 +1200,12 @@ struct GpuForward::Impl {
         const uint8_t** dtab = nullptr;
         int tg = 0, tu = 0, td = 0;
         int64_t rbg = 0, rbu = 0, rbd = 0;
+        // expert placement tracking (for runtime rebalance)
+        const uint8_t* exp_src[3];       // original GGUF tensor data (source for re-copy)
+        int64_t exp_per[3];              // bytes per expert per tensor
+        uint8_t* exp_dev[3];             // current device block (nullptr if none)
+        uint8_t* exp_host[3];            // current host pinned block (nullptr if none)
+        std::vector<uint8_t> exp_slot[3]; // 1=device, 0=host per expert
         // MTP (solo blocco n_layer)
         Dev eh_proj, hh_down, hh_up;
         float *enorm = nullptr, *hnorm = nullptr, *hh_norm = nullptr;
@@ -1659,6 +1666,7 @@ struct GpuForward::Impl {
 // ---------------------------------------------------------------------- costruttore
 GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const std::string& expert_list, bool kv_host, bool kv_q8, bool bulk_vram) : p_(new Impl(m, max_ctx, kv_host, kv_q8, bulk_vram)) {
     Impl& I = *p_;
+    I.expert_vram_gb = expert_vram_gb;
     const Hparams& h = I.h;
     try {
         // --- bulk-upload --mmap: ONE cudaMemcpyAsync of the whole GGUF into a single device buffer,
@@ -1969,10 +1977,12 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
                         dev = (uint8_t*)dmalloc(n_dev * per_expert);
                         I.dev_allocs.push_back(dev);
                     }
+                    uint8_t* hp = nullptr;
                     if (n_host) {
                         void* dptr = nullptr;
-                        void* hp = hostalloc_mapped(n_host * per_expert, &dptr);
-                        I.host_allocs.push_back(hp);
+                        void* hptr = hostalloc_mapped(n_host * per_expert, &dptr);
+                        hp = (uint8_t*)hptr;
+                        I.host_allocs.push_back(hptr);
                         host_devptr = (uint8_t*)dptr;
                     }
                     size_t di = 0, hi = 0;
@@ -1989,6 +1999,11 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
                             I.exp_host_bytes += per_expert;
                         }
                     }
+                    D.exp_src[k] = tt[k]->data;
+                    D.exp_per[k] = per_expert;
+                    D.exp_dev[k] = dev;
+                    D.exp_host[k] = hp;
+                    D.exp_slot[k] = std::move(dev_slot);
                 }
                 const uint8_t** dt = (const uint8_t**)dmalloc(NE * sizeof(void*));
                 I.dev_allocs.push_back((void*)dt);
@@ -2014,6 +2029,139 @@ GpuForward::~GpuForward() { delete p_; }
 
 void GpuForward::reset() { p_->reset_states_(); }
 int GpuForward::pos() const { return p_->pos; }
+
+// ---------------------------------------------------------------------- rebalance_experts
+// Runtime expert promotion: given a new ExpertList (most-used experts), move experts between
+// VRAM and host pinned RAM. Frees old blocks, allocates new ones, copies data from the
+// original GGUF source, updates pointer tables. Skips bulk_vram (--mmap) mode.
+void GpuForward::rebalance_experts(const ExpertList& elist, const std::vector<std::vector<int>>& priority) {
+    Impl& I = *p_;
+    if (I.bulk_vram) return;  // all in VRAM, nothing to rebalance
+    const Hparams& h = I.h;
+    const int NL = h.n_layer, NE = h.n_expert;
+    const int NLm = NL + (I.mtp_on ? 1 : 0);
+    // recompute budget
+    size_t budget;
+    if (I.expert_vram_gb >= 0) {
+        budget = (size_t)(I.expert_vram_gb * 1e9);
+    } else {
+        size_t f = 0, t = 0;
+        dfree_info(&f, &t);
+        const char* env = getenv("Q4_VRAM_MARGIN_MB");
+        size_t margin = (size_t)(env ? atoi(env) : 256) << 20;
+        if (I.graph_on) {
+            const char* genv = getenv("Q4_GRAPH_MARGIN_MB");
+            const size_t gm = (size_t)(genv ? atoi(genv) : 1024) << 20;
+            if (margin < gm) margin = gm;
+        }
+        budget = f > margin ? f - margin : 0;
+    }
+    // subtract non-expert device usage already accounted (dense weights, states, etc.)
+    // The constructor budget was computed BEFORE expert allocation, so we use the same formula.
+    // However, we must subtract what's already used by non-expert device allocations.
+    // The free VRAM now already accounts for those, so dfree_info gives us the correct remaining.
+    size_t used = 0;
+    I.exp_dev_bytes = 0;
+    I.exp_host_bytes = 0;
+    I.n_res = 0;
+    I.n_spill = 0;
+    for (int il = 0; il < NLm; ++il) {
+        Impl::LayerDev& D = I.ld[il];
+        int n_dev_layer = 0, n_host_layer = 0;
+        for (int k = 0; k < 3; ++k) {
+            const int64_t per_expert = D.exp_per[k];
+            if (per_expert == 0) continue;  // no experts in this layer
+            // determine want
+            std::vector<uint8_t> want((size_t)NE, 0);
+            if (il < NL) {
+                for (int e = 0; e < NE; ++e) want[e] = elist.used[il][e];
+            } else {
+                for (int e = 0; e < NE; ++e) want[e] = 1;
+            }
+            // compute new dev_slot: sort by priority (usage count desc), then greedy fill
+            std::vector<uint8_t> new_slot((size_t)NE, 0);
+            size_t n_dev = 0;
+            {
+                std::vector<int> order((size_t)NE);
+                for (int e = 0; e < NE; ++e) order[e] = e;
+                // sort: want first, then by priority desc
+                const std::vector<int>& pri = (il < (int)priority.size()) ? priority[il] : std::vector<int>();
+                std::sort(order.begin(), order.end(), [&](int a, int b) {
+                    if (want[a] != want[b]) return want[a] > want[b];
+                    int pa = (!pri.empty() && a < (int)pri.size()) ? pri[a] : 0;
+                    int pb = (!pri.empty() && b < (int)pri.size()) ? pri[b] : 0;
+                    if (pa != pb) return pa > pb;
+                    return a < b;
+                });
+                for (int e : order) {
+                    if (want[e] && used + (size_t)per_expert <= budget) {
+                        new_slot[e] = 1;
+                        ++n_dev;
+                        used += (size_t)per_expert;
+                    }
+                }
+            }
+            const size_t n_host = (size_t)NE - n_dev;
+            // check if placement changed
+            bool changed = false;
+            for (int e = 0; e < NE; ++e) {
+                if (D.exp_slot[k][e] != new_slot[e]) { changed = true; break; }
+            }
+            if (!changed) {
+                // same placement: just account bytes
+                if (k == 0) { n_dev_layer = (int)n_dev; n_host_layer = NE - (int)n_dev; }
+                I.exp_dev_bytes += n_dev * (size_t)per_expert;
+                I.exp_host_bytes += n_host * (size_t)per_expert;
+                continue;
+            }
+            // free old blocks
+            if (D.exp_dev[k]) { dfree(D.exp_dev[k]); D.exp_dev[k] = nullptr; }
+            if (D.exp_host[k]) { hostfree(D.exp_host[k]); D.exp_host[k] = nullptr; }
+            // allocate new blocks
+            uint8_t* dev = nullptr;
+            uint8_t* hp = nullptr;
+            uint8_t* host_devptr = nullptr;
+            if (n_dev) {
+                dev = (uint8_t*)dmalloc(n_dev * (size_t)per_expert);
+                I.dev_allocs.push_back(dev);
+            }
+            if (n_host) {
+                void* dptr = nullptr;
+                void* hptr = hostalloc_mapped(n_host * (size_t)per_expert, &dptr);
+                hp = (uint8_t*)hptr;
+                I.host_allocs.push_back(hptr);
+                host_devptr = (uint8_t*)dptr;
+            }
+            // copy data from original source to new locations
+            std::vector<const uint8_t*> tab((size_t)NE, nullptr);
+            size_t di = 0, hi = 0;
+            for (int e = 0; e < NE; ++e) {
+                const uint8_t* src = D.exp_src[k] + (size_t)e * per_expert;
+                if (new_slot[e]) {
+                    h2d(dev + di * per_expert, src, (size_t)per_expert);
+                    tab[e] = dev + di * per_expert;
+                    ++di;
+                } else {
+                    memcpy(host_devptr + hi * per_expert, src, (size_t)per_expert);
+                    tab[e] = host_devptr + hi * per_expert;
+                    ++hi;
+                }
+            }
+            // update pointer table in-place (reuse existing device allocation)
+            const uint8_t** dt = (k == 0) ? D.gtab : (k == 1) ? D.utab : D.dtab;
+            h2d((void*)dt, tab.data(), NE * sizeof(void*));
+            // store new tracking
+            D.exp_dev[k] = dev;
+            D.exp_host[k] = hp;
+            D.exp_slot[k] = std::move(new_slot);
+            if (k == 0) { n_dev_layer = (int)n_dev; n_host_layer = NE - (int)n_dev; }
+            I.exp_dev_bytes += n_dev * (size_t)per_expert;
+            I.exp_host_bytes += n_host * (size_t)per_expert;
+        }
+        if (n_dev_layer) ++I.n_res;
+        if (n_host_layer) ++I.n_spill;
+    }
+}
 
 void GpuForward::qsa_get_score(int il, float* out, int* n) const {
     (void)il;   // d_iscore e' scratch condiviso: contiene lo score dell'ULTIMO layer full eseguito (con MTP attivo,

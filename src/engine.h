@@ -13,6 +13,7 @@
 #include <stdexcept>
 
 #include "forward_cpu.h"
+#include "expert_list.h"
 #ifdef Q4_GPU_FULL
 #include "forward_cuda.h"
 #endif
@@ -70,6 +71,15 @@ public:
     const float* trunk_res() { return cpu_ ? cpu_->trunk_res() : gpu_trunk_res(); }
     void mtp_reset() { if (cpu_) cpu_->mtp_reset(); else gpu_mtp_reset(); }
     int mtp_pos() const { return cpu_ ? cpu_->mtp_pos() : gpu_mtp_pos(); }
+
+    // Runtime expert promotion (GPU only; no-op on CPU path).
+    void rebalance_experts(const ExpertList& elist, const std::vector<std::vector<int>>& priority) {
+#ifdef Q4_GPU_FULL
+        if (gpu_) gpu_->rebalance_experts(elist, priority);
+#else
+        (void)elist; (void)priority;
+#endif
+    }
 
     void print_gpu_stats(FILE* f) const {
 #ifdef Q4_GPU_FULL

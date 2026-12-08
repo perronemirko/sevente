@@ -37,6 +37,7 @@
 #include "../src/engine.h"
 #include "../src/tokenizer.h"
 #include "../src/ops.h"
+#include "../src/expert_list.h"
 
 using namespace q4;
 
@@ -322,6 +323,34 @@ int main(int argc, char** argv) {
         if (gpu) { register_gpu_matvec(); }
         Engine fw(m, ctx, gpu_full, evram, expert_list, kv_host, kv_q8, mmap);
         if (gpu_full) fw.print_gpu_stats(stderr);
+
+        // --- expert promotion tracking (runtime rebalance) ---
+        // Count expert usage per layer per expert via on_route hook. After every Q4_PROMOTE_EVERY
+        // tokens, promote most-used experts to VRAM and demote least-used to host pinned RAM.
+        // Writes updated used.q4exp for persistence across restarts.
+        const int NL = h.n_layer, NE = h.n_expert;
+        const int promote_every = [] {
+            const char* e = getenv("Q4_PROMOTE_EVERY");
+            return e ? atoi(e) : 0;  // 0 = disabled
+        }();
+        const std::string promote_path = [] {
+            const char* e = getenv("Q4_PROMOTE_PATH");
+            return e ? std::string(e) : std::string("used.q4exp");
+        }();
+        std::vector<std::vector<int>> exp_counts((size_t)NL, std::vector<int>((size_t)NE, 0));
+        long long total_tokens_served = 0;
+        if (promote_every > 0 && gpu_full) {
+            fw.on_route = [&](int il, const int32_t* ids, const float* /*w*/, int k) {
+                if (il < 0 || il >= NL) return;
+                std::vector<int>& cnt = exp_counts[(size_t)il];
+                for (int j = 0; j < k; ++j) {
+                    const int e = ids[j];
+                    if (e >= 0 && e < NE) ++cnt[e];
+                }
+            };
+            fprintf(stderr, "[promote] active: every %d tokens, path=%s\n", promote_every, promote_path.c_str());
+        }
+
         // MTP speculative decoding requires the model to ship the draft block.
         bool use_mtp = mtp && fw.mtp_available();
         if (mtp && !use_mtp) fprintf(stderr, gpu_full ? "WARN: --mtp con --gpu-full: il GGUF non ha il blocco MTP (tensori nextn_*) o Q4_MTP_GPU=0; decode normale\n"
@@ -561,6 +590,31 @@ int main(int argc, char** argv) {
                 const double MB = 1048576.0;
                 fprintf(stderr, "[gpu] pinned=%.1fMB free=%.1fMB total=%.1fMB used=%.1fMB\n",
                         pinned / MB, freeb / MB, total / MB, (total - freeb) / MB);
+                fflush(stderr);
+            }
+            // --- expert promotion: rebalance after every promote_every tokens ---
+            total_tokens_served += (long long)(fed.size() - reuse) + (long long)out.size();
+            if (promote_every > 0 && gpu_full && total_tokens_served >= (long long)promote_every) {
+                total_tokens_served = 0;
+                // Build ExpertList: mark all experts with count > 0 as want=1
+                ExpertList elist;
+                elist.n_layer = NL;
+                elist.n_expert = NE;
+                elist.used.assign((size_t)NL, std::vector<uint8_t>((size_t)NE, 0));
+                for (int il = 0; il < NL; ++il)
+                    for (int e = 0; e < NE; ++e)
+                        if (exp_counts[(size_t)il][(size_t)e] > 0)
+                            elist.used[il][e] = 1;
+                // Write updated used.q4exp
+                if (!expert_list_save(promote_path, elist))
+                    fprintf(stderr, "[promote] WARN: cannot write %s\n", promote_path.c_str());
+                // Rebalance: move most-used to VRAM, least-used to host pinned
+                fw.rebalance_experts(elist, exp_counts);
+                // Decay counts: halve to allow adaptation to new patterns
+                for (int il = 0; il < NL; ++il)
+                    for (int e = 0; e < NE; ++e)
+                        exp_counts[(size_t)il][(size_t)e] /= 2;
+                fprintf(stderr, "[promote] rebalanced experts (VRAM/RAM)\n");
                 fflush(stderr);
             }
         }
