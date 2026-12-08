@@ -28,7 +28,7 @@ public:
     // memory (zero-copy via PCIe) instead of VRAM. Frees VRAM for more experts; costs PCIe traffic per token.
     // kv_q8: if true, the KV cache of the full-attention layers is stored quantized Q8 per segment (head_dim):
     // one float scale + int8 per element (head_dim+4 bytes vs 4*head_dim). ~3.7x less VRAM, negligible error.
-    // Takes priority over kv_host when both are set.
+    // Se anche kv_host e' attivo, il KV quantizzato Q8 sta in host pinned RAM (zero-copy via PCIe) invece che in VRAM.
     // bulk_vram (--mmap): push the WHOLE model in VRAM with ONE bulk transfer. cudaHostRegister the
     // mmap'd GGUF data region, cudaMemcpyAsync the entire block into a single device buffer, then repoint
     // every quantized tensor to it. This is the fastest load path (no per-tensor H2D). token_embd and
@@ -46,6 +46,12 @@ public:
     // save_state(): false se non supportato (Q4_QSA=1). restore_state(n): ripristina lo snapshot solo se e' stato preso a pos()==n.
     bool save_state();
     bool restore_state(int n);
+    // Checkpoint dello stato ricorrente su host (piu' checkpoint, anche a posizioni diverse). La KV cache e' posizionale e non
+    // si copia: dopo state_put basta che le posizioni < pos contengano la KV degli stessi token.
+    struct StateBlob { std::vector<float> data; int pos = -1, mtp_pos = 0; long long prev1 = -1, prev2 = -1; };
+    size_t state_bytes() const;               // dimensione di un blob in byte; 0 se non supportato (Q4_QSA=1)
+    bool state_get(StateBlob& out);           // copia lo stato dal device (e' un sync)
+    bool state_put(const StateBlob& in);      // lo riporta sul device e ripristina pos
     // MTP (draft head) sulla GPU: attivo solo con Q4_MTP_GPU=1 e se il modello ha il blocco nextn. Stessa semantica di
     // CpuForward: mtp_step(token, res) esegue il blocco di draft alla posizione mtp_pos(), accoda K/V alla cache di draft,
     // avanza mtp_pos() e ritorna i logits [n_vocab]; NON tocca stato/KV/pos del tronco.

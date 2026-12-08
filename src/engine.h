@@ -19,6 +19,13 @@
 
 namespace q4 {
 
+// Checkpoint dello stato ricorrente (vedi GpuForward::StateBlob). Senza build CUDA e' un tipo vuoto: state_* ritornano false.
+#ifdef Q4_GPU_FULL
+using StateBlob = GpuForward::StateBlob;
+#else
+struct StateBlob { std::vector<float> data; int pos = -1, mtp_pos = 0; long long prev1 = -1, prev2 = -1; };
+#endif
+
 class Engine {
 public:
     std::function<void(int il, const int32_t* ids, const float* w, int k)> on_route;
@@ -43,6 +50,9 @@ public:
     // Snapshot dello stato ricorrente per il riuso del prefisso del prompt (solo GPU; sul CPU ritorna false).
     bool save_state() { return cpu_ ? false : gpu_save_state(); }
     bool restore_state(int n) { return cpu_ ? false : gpu_restore_state(n); }
+    size_t state_bytes() { return cpu_ ? 0 : gpu_state_bytes(); }
+    bool state_get(StateBlob& b) { return cpu_ ? false : gpu_state_get(b); }
+    bool state_put(const StateBlob& b) { return cpu_ ? false : gpu_state_put(b); }
     const float* step(int token, bool want_logits = true) {
         if (cpu_) {
             cpu_->on_route = on_route;
@@ -68,7 +78,8 @@ public:
             fprintf(f, "[gpu-full] pesi densi %.2f GB in VRAM | experts: %d layer in VRAM (%.2f GB), %d layer in host pinned (%.2f GB, via PCIe) | KV in host RAM: %.2f GB (via PCIe)\n",
                     s.dense_vram_gb, s.layers_resident, s.expert_vram_gb, s.layers_spilled, s.expert_pinned_gb, s.kv_host_gb);
             if (s.kv_q8)
-                fprintf(f, "[gpu-full] KV quantizzato Q8 per segment in VRAM: %.2f GB (head_dim+4 byte/seg)\n", s.kv_q8_gb);
+                fprintf(f, "[gpu-full] KV quantizzato Q8 per segment in %s: %.2f GB (head_dim+4 byte/seg)\n",
+                        s.kv_host_gb > 0 ? "host RAM pinned (via PCIe)" : "VRAM", s.kv_q8_gb);
         }
 #else
         (void)f;
@@ -81,6 +92,9 @@ private:
     int gpu_pos() const { return gpu_->pos(); }
     bool gpu_save_state() { return gpu_->save_state(); }
     bool gpu_restore_state(int n) { return gpu_->restore_state(n); }
+    size_t gpu_state_bytes() { return gpu_->state_bytes(); }
+    bool gpu_state_get(StateBlob& b) { return gpu_->state_get(b); }
+    bool gpu_state_put(const StateBlob& b) { return gpu_->state_put(b); }
     const float* gpu_step(int t, bool want_logits) {
         gpu_->on_route = on_route;
         gpu_->on_layer = on_layer;
@@ -98,6 +112,9 @@ private:
     int gpu_pos() const { return 0; }
     bool gpu_save_state() { return false; }
     bool gpu_restore_state(int) { return false; }
+    size_t gpu_state_bytes() { return 0; }
+    bool gpu_state_get(StateBlob&) { return false; }
+    bool gpu_state_put(const StateBlob&) { return false; }
     const float* gpu_step(int, bool) { return nullptr; }
     bool gpu_mtp_available() const { return false; }
     const float* gpu_mtp_step(int, const float*) { return nullptr; }
