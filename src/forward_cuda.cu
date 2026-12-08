@@ -1276,6 +1276,10 @@ struct GpuForward::Impl {
     float *pb_wts = nullptr;
     int *pb_ids = nullptr;
     float *pb_ple = nullptr;
+    // embeddings del WHOLE prompt in VRAM: lae uploadada once (bulk H2D) before the chunk loop,
+    // then the chunk loop reads from here. Avoids one H2D sync per chunk.
+    float *pb_prompt_emb = nullptr;
+    int pb_prompt_n = 0;  // riga de' pb_prompt_emb ([pb_prompt_n * E])
 
     // MTP (Q4_MTP_GPU=1): il blocco di draft e' il layer di indice n_layer (ld/kcache/vcache/kq8/vq8/d_ids hanno n_layer+1 voci).
     // Usa gli stessi scratch del tronco (d_res ecc.): il residuo del tronco va copiato in d_tres a fine step().
@@ -2334,25 +2338,36 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
         I.pb_alloc = true;
     }
 
-    // host embedding staging
-    std::vector<float> h_emb_all((size_t)CS * E, 0.0f);
+    // 1. dequant the WHOLE prompt on host, then upload to VRAM in ONE bulk H2D transfer.
+    // The chunk loop below reads the embeddings from device memory (pb_prompt_emb), so there is
+    // no per-chunk H2D sync. This is the "move all context to VRAM, then start the prefill" path.
+    if (I.pb_prompt_n < n) {
+        if (I.pb_prompt_emb) dfree(I.pb_prompt_emb);
+        I.pb_prompt_emb = (float*)dmalloc((size_t)n * E * sizeof(float));
+        I.dev_allocs.push_back((void*)I.pb_prompt_emb);
+        I.pb_prompt_n = n;
+    }
+    {
+        std::vector<float> h_emb_all((size_t)n * E, 0.0f);
+        for (int t = 0; t < n; ++t) {
+            const int tok = tokens[t];
+            if (tok < 0 || tok >= h.n_vocab) throw std::runtime_error("prefill: token out of vocab");
+            dequant_tensor_row(*I.m.tok_embd, tok, h_emb_all.data() + (size_t)t * E);
+        }
+        h2d(I.pb_prompt_emb, h_emb_all.data(), (size_t)n * E * sizeof(float));
+    }
 
     for (int off = 0; off < n; off += CS) {
         const int T = std::min(CS, n - off);  // tokens in this chunk
 
-        // 1. dequant all embeddings on host, upload in one batch
-        for (int t = 0; t < T; ++t) {
-            const int tok = tokens[off + t];
-            if (tok < 0 || tok >= h.n_vocab) throw std::runtime_error("prefill: token out of vocab");
-            dequant_tensor_row(*I.m.tok_embd, tok, h_emb_all.data() + (size_t)t * E);
-        }
-        h2d(I.pb_emb, h_emb_all.data(), (size_t)T * E * sizeof(float));
+        // embeddings del t-esim token di quest chunk, sull device
+        const float* emb = I.pb_prompt_emb + (size_t)off * E;
 
         // 2. broadcast embeddings to residual [T * HC]
         // k_bcast: res[i] = emb[i % E] for i < E*hc. Batched: grid.y = T
         for (int t = 0; t < T; ++t)
             Q4_LAUNCH(gk::k_bcast, cdiv(HC, kSmBlock), kSmBlock, 0,
-                      I.pb_emb + (size_t)t * E, I.pb_res + (size_t)t * HC, E, h.hc);
+                      emb + (size_t)t * E, I.pb_res + (size_t)t * HC, E, h.hc);
 
         // 3. PLE gather (sequential per token, needs n-gram history)
         // done inside the layer loop below (at ple_layer)
