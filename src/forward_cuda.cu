@@ -431,6 +431,128 @@ __global__ void k_silu_mul(float* g, const float* u, int n) {
     if (i < n) g[i] = silu(g[i]) * u[i];
 }
 
+// ================================================================
+// Batched MoE prefill: asse Z = token del chunk.
+// IDs e weights hanno stride NL*K tra token consecutivi.
+// ================================================================
+
+__global__ void k_moe_gate_up_batch(
+    int tg, int tu,
+    const uint8_t* const* gtab,
+    const uint8_t* const* utab,
+    const int* ids, int ids_stride,
+    int E, int FF,
+    int64_t rbg, int64_t rbu,
+    const float* x, float* h, int nl)
+{
+    Q4_DYN_SMEM(float, xs);
+
+    const int t = blockIdx.z;
+    xload(xs, x + (size_t)t * E, E);
+    __syncthreads();
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int rpw = 32 / nl;
+    const int rpb = (blockDim.x >> 5) * rpw;
+    const int r0 = blockIdx.x * rpb + warp * rpw;
+
+    if (r0 >= FF) return;
+
+    const int r = r0 + lane / nl;
+    const int sub = lane & (nl - 1);
+    const int slot = blockIdx.y;
+    const int e = ids[(size_t)t * ids_stride + slot];
+
+    float g = 0.0f, u = 0.0f;
+
+    if (r < FF) {
+        g = row_dot(tg, gtab[e] + (int64_t)r * rbg, E, xs, sub, nl);
+        u = row_dot(tu, utab[e] + (int64_t)r * rbu, E, xs, sub, nl);
+    }
+
+    for (int off = nl >> 1; off > 0; off >>= 1) {
+        g += __shfl_xor_sync(0xffffffffu, g, off);
+        u += __shfl_xor_sync(0xffffffffu, u, off);
+    }
+
+    if (sub == 0 && r < FF) {
+        h[((size_t)t * gridDim.y + slot) * FF + r] = silu(g) * u;
+    }
+}
+
+__global__ void k_moe_down_batch(
+    int td,
+    const uint8_t* const* dtab,
+    const int* ids, int ids_stride,
+    int FF, int E, int64_t rbd,
+    const float* h, float* o, int nl)
+{
+    Q4_DYN_SMEM(float, xs);
+
+    const int t = blockIdx.z;
+    const int slot = blockIdx.y;
+    const size_t selected = (size_t)gridDim.y;
+
+    xload(xs, h + ((size_t)t * selected + slot) * FF, FF);
+    __syncthreads();
+
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int rpw = 32 / nl;
+    const int rpb = (blockDim.x >> 5) * rpw;
+    const int r0 = blockIdx.x * rpb + warp * rpw;
+
+    if (r0 >= E) return;
+
+    const int r = r0 + lane / nl;
+    const int sub = lane & (nl - 1);
+    const int e = ids[(size_t)t * ids_stride + slot];
+
+    float s = 0.0f;
+    if (r < E)
+        s = row_dot(td, dtab[e] + (int64_t)r * rbd, FF, xs, sub, nl);
+
+    for (int off = nl >> 1; off > 0; off >>= 1)
+        s += __shfl_xor_sync(0xffffffffu, s, off);
+
+    if (sub == 0 && r < E)
+        o[((size_t)t * selected + slot) * E + r] = s;
+}
+
+__global__ void k_silu_mul_batch(float* g, const float* u, int n)
+{
+    const int t = blockIdx.z;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const size_t p = (size_t)t * n + i;
+        g[p] = silu(g[p]) * u[p];
+    }
+}
+
+__global__ void k_moe_combine_batch(
+    const float* o,
+    const float* wts, int wts_stride,
+    const float* osh, const float* sg,
+    float* out, int E, int K)
+{
+    const int t = blockIdx.z;
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= E) return;
+
+    const float* ot = o + (size_t)t * K * E;
+    const float* wt = wts + (size_t)t * wts_stride;
+
+    float a = 0.0f;
+    for (int i = 0; i < K; ++i)
+        a += wt[i] * ot[(size_t)i * E + d];
+
+    out[(size_t)t * E + d] =
+        a + osh[(size_t)t * E + d] * sigm(sg[t]);
+}
+
+
+
 // router: softmax su NE logits, top-K (spareggio: indice minore), pesi normalizzati. 1 blocco. smem: NE + 96 float
 __global__ void k_router_topk(const float* logits, int NE, int K, int* ids, float* wts) {
     Q4_DYN_SMEM(float, sm);
@@ -462,6 +584,75 @@ __global__ void k_router_topk(const float* logits, int NE, int K, int* ids, floa
         for (int k = 0; k < K; ++k) s += wts[k];
         s = fmaxf(s, 6.103515625e-5f);
         for (int k = 0; k < K; ++k) wts[k] /= s;
+    }
+}
+
+
+// Router top-k batch: un blocco CUDA per token.
+// logits [batch][NE]
+// ids/wts [token][layer][K], con stride tra token = NL*K.
+__global__ void k_router_topk_batch(
+    const float* logits, int NE, int K,
+    int* ids, float* wts, int stride, int batch
+) {
+    const int t = blockIdx.x;
+    if (t >= batch) return;
+
+    Q4_DYN_SMEM(float, sm);
+    float* p = sm;
+    float* shv = sm + NE;
+    int* shi = (int*)(sm + NE + 32);
+    float* red = sm + NE + 64;
+
+    const int tid = threadIdx.x, bd = blockDim.x;
+    const float* lg = logits + (size_t)t * NE;
+    int* idt = ids + (size_t)t * stride;
+    float* wt = wts + (size_t)t * stride;
+
+    float mx = -1e30f;
+    for (int i = tid; i < NE; i += bd) {
+        p[i] = lg[i];
+        mx = fmaxf(mx, p[i]);
+    }
+    mx = block_max(mx, red);
+
+    float sum = 0.0f;
+    for (int i = tid; i < NE; i += bd) {
+        p[i] = expf(p[i] - mx);
+        sum += p[i];
+    }
+    sum = block_sum(sum, red);
+    const float inv = 1.0f / sum;
+
+    for (int i = tid; i < NE; i += bd) p[i] *= inv;
+    __syncthreads();
+
+    for (int k = 0; k < K; ++k) {
+        float bv = -1e30f;
+        int bi = 0x7fffffff;
+
+        for (int i = tid; i < NE; i += bd) {
+            if (p[i] > bv || (p[i] == bv && i < bi)) {
+                bv = p[i];
+                bi = i;
+            }
+        }
+
+        block_argmax(bv, bi, shv, shi);
+
+        if (tid == 0) {
+            idt[k] = bi;
+            wt[k] = bv;
+            p[bi] = -1.0f;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        float s = 0.0f;
+        for (int k = 0; k < K; ++k) s += wt[k];
+        s = fmaxf(s, 6.103515625e-5f);
+        for (int k = 0; k < K; ++k) wt[k] /= s;
     }
 }
 
@@ -2851,40 +3042,64 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                           L.gate_inp_shexp.type, L.gate_inp_shexp.p, L.gate_inp_shexp.rb, E, 1,
                           I.pb_cur, I.pb_sg, T, nl);
             }
-            // router per token
-            for (int t = 0; t < T; ++t) {
-                int* ids_t = I.pb_ids + (size_t)(t * NL + il) * K;
-                float* wts_t = I.pb_wts + (size_t)(t * NL + il) * K;
-                Q4_LAUNCH(gk::k_router_topk, 1, kSmBlock, (size_t)(NE + 96) * sizeof(float),
-                          I.pb_rl + (size_t)t * NE, NE, K, ids_t, wts_t);
+            // Router batch: un lancio per l'intero chunk.
+            {
+                int* ids_base = I.pb_ids + (size_t)il * K;
+                float* wts_base = I.pb_wts + (size_t)il * K;
+                Q4_LAUNCH(gk::k_router_topk_batch, T, kSmBlock,
+                          (size_t)(NE + 96) * sizeof(float),
+                          I.pb_rl, NE, K, ids_base, wts_base, NL * K, T);
             }
-            // MoE gate/up + down per token (different expert IDs)
-            for (int t = 0; t < T; ++t) {
-                int* ids_t = I.pb_ids + (size_t)(t * NL + il) * K;
-                float* wts_t = I.pb_wts + (size_t)(t * NL + il) * K;
+            // MoE batched: tutti i token del chunk in un singolo lancio.
+            {
+                const int* ids_base = I.pb_ids + (size_t)il * K;
+                const int ids_stride = NL * K;
+
+                const float* wts_base = I.pb_wts + (size_t)il * K;
+                const int wts_stride = NL * K;
+
                 const int nlg = std::min(pick_nl(L.tg, E), pick_nl(L.tu, E));
                 const int nld = pick_nl(L.td, FF);
-                const int rpbg = (kMvBlock / 32) * (32 / nlg);
-                const int rpbd = (kMvBlock / 32) * (32 / nld);
-                Q4_LAUNCH(gk::k_moe_gate_up, dim3(cdiv(FF, rpbg), K), kMvBlock, xs_bytes(E),
-                          L.tg, L.tu, L.gtab, L.utab, ids_t, E, FF, L.rbg, L.rbu,
-                          I.pb_cur + (size_t)t * E, I.pb_hgu + (size_t)t * K * FF, nlg);
-                Q4_LAUNCH(gk::k_moe_down, dim3(cdiv(E, rpbd), K), kMvBlock, xs_bytes(FF),
-                          L.td, L.dtab, ids_t, FF, E, L.rbd,
-                          I.pb_hgu + (size_t)t * K * FF, I.pb_oexp + (size_t)t * K * E, nld);
-                Q4_LAUNCH(gk::k_silu_mul, cdiv(FS, kSmBlock), kSmBlock, 0,
-                          I.pb_gs + (size_t)t * FS, I.pb_us + (size_t)t * FS, FS);
-                // shared expert down (per token)
-                {
-                    const int nl = pick_nl(L.down_shexp.type, FS);
-                    const int rpb = (kMvBlock / 32) * (32 / nl);
-                    Q4_LAUNCH(gk::k_matvec, cdiv(E, rpb), kMvBlock, xs_bytes(FS),
-                              L.down_shexp.type, L.down_shexp.p, L.down_shexp.rb, FS, E,
-                              I.pb_gs + (size_t)t * FS, I.pb_osh + (size_t)t * E, nl);
-                }
-                Q4_LAUNCH(gk::k_moe_combine, cdiv(E, kSmBlock), kSmBlock, 0,
-                          I.pb_oexp + (size_t)t * K * E, wts_t, I.pb_osh + (size_t)t * E,
-                          I.pb_sg + (size_t)t, I.pb_blk + (size_t)t * E, E, K);
+
+                const int rpbg = (kMvBlock >> 5) * (32 / nlg);
+                const int rpbd = (kMvBlock >> 5) * (32 / nld);
+
+                Q4_LAUNCH(gk::k_moe_gate_up_batch,
+                    dim3(cdiv(FF, rpbg), K, T),
+                    kMvBlock, xs_bytes(E),
+                    L.tg, L.tu, L.gtab, L.utab,
+                    ids_base, ids_stride,
+                    E, FF, L.rbg, L.rbu,
+                    I.pb_cur, I.pb_hgu, nlg);
+
+                Q4_LAUNCH(gk::k_moe_down_batch,
+                    dim3(cdiv(E, rpbd), K, T),
+                    kMvBlock, xs_bytes(FF),
+                    L.td, L.dtab,
+                    ids_base, ids_stride,
+                    FF, E, L.rbd,
+                    I.pb_hgu, I.pb_oexp, nld);
+
+                Q4_LAUNCH(gk::k_silu_mul_batch,
+                    dim3(cdiv(FS, kSmBlock), 1, T),
+                    kSmBlock, 0,
+                    I.pb_gs, I.pb_us, FS);
+
+                const int nl_shared = pick_nl(L.down_shexp.type, FS);
+
+                Q4_LAUNCH(gk::k_matvec_batch,
+                    dim3(cdiv(E, (kMvBlock >> 5) * (32 / nl_shared)), T),
+                    kMvBlock, xs_bytes(FS),
+                    L.down_shexp.type,
+                    L.down_shexp.p, L.down_shexp.rb,
+                    FS, E,
+                    I.pb_gs, I.pb_osh, T, nl_shared);
+
+                Q4_LAUNCH(gk::k_moe_combine_batch,
+                    dim3(cdiv(E, kSmBlock), 1, T),
+                    kSmBlock, 0,
+                    I.pb_oexp, wts_base, wts_stride,
+                    I.pb_osh, I.pb_sg, I.pb_blk, E, K);
             }
 
             // --- HC ffn combine ---
