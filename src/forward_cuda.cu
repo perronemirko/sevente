@@ -520,6 +520,57 @@ __global__ void k_moe_down_batch(
         o[((size_t)t * selected + slot) * E + r] = s;
 }
 
+
+// Down projection + weighted combine + shared expert: un kernel per token.
+__global__ void k_moe_down_combine_batch(
+    int td,
+    const uint8_t* const* dtab,
+    const int* ids, int ids_stride,
+    const float* wts, int wts_stride,
+    int FF, int E, int K, int64_t rbd,
+    const float* h, const float* osh, const float* sg,
+    float* out, int nl)
+{
+    Q4_DYN_SMEM(float, xs);
+
+    const int t = blockIdx.z;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int rpw = 32 / nl;
+    const int rpb = (blockDim.x >> 5) * rpw;
+    const int r0 = blockIdx.x * rpb + warp * rpw;
+
+    if (r0 >= E) return;
+
+    const int r = r0 + lane / nl;
+    const int sub = lane & (nl - 1);
+
+    float acc = 0.0f;
+
+    for (int slot = 0; slot < K; ++slot) {
+        const int e = ids[(size_t)t * ids_stride + slot];
+
+        xload(xs, h + ((size_t)t * K + slot) * FF, FF);
+        __syncthreads();
+
+        float v = 0.0f;
+        if (r < E)
+            v = row_dot(td, dtab[e] + (int64_t)r * rbd,
+                        FF, xs, sub, nl);
+
+        for (int off = nl >> 1; off > 0; off >>= 1)
+            v += __shfl_xor_sync(0xffffffffu, v, off);
+
+        if (sub == 0)
+            acc += wts[(size_t)t * wts_stride + slot] * v;
+    }
+
+    if (sub == 0 && r < E) {
+        out[(size_t)t * E + r] =
+            acc + osh[(size_t)t * E + r] * sigm(sg[t]);
+    }
+}
+
 __global__ void k_silu_mul_batch(float* g, const float* u, int n)
 {
     const int t = blockIdx.z;
@@ -3072,13 +3123,6 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                     E, FF, L.rbg, L.rbu,
                     I.pb_cur, I.pb_hgu, nlg);
 
-                Q4_LAUNCH(gk::k_moe_down_batch,
-                    dim3(cdiv(E, rpbd), K, T),
-                    kMvBlock, xs_bytes(FF),
-                    L.td, L.dtab,
-                    ids_base, ids_stride,
-                    FF, E, L.rbd,
-                    I.pb_hgu, I.pb_oexp, nld);
 
                 Q4_LAUNCH(gk::k_silu_mul_batch,
                     dim3(cdiv(FS, kSmBlock), 1, T),
@@ -3095,11 +3139,15 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                     FS, E,
                     I.pb_gs, I.pb_osh, T, nl_shared);
 
-                Q4_LAUNCH(gk::k_moe_combine_batch,
-                    dim3(cdiv(E, kSmBlock), 1, T),
-                    kSmBlock, 0,
-                    I.pb_oexp, wts_base, wts_stride,
-                    I.pb_osh, I.pb_sg, I.pb_blk, E, K);
+                Q4_LAUNCH(gk::k_moe_down_combine_batch,
+                    dim3(cdiv(E, rpbd), 1, T),
+                    kMvBlock, xs_bytes(FF),
+                    L.td, L.dtab,
+                    ids_base, ids_stride,
+                    wts_base, wts_stride,
+                    FF, E, K, L.rbd,
+                    I.pb_hgu, I.pb_osh, I.pb_sg,
+                    I.pb_blk, nld);
             }
 
             // --- HC ffn combine ---
