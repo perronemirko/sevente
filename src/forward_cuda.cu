@@ -1168,6 +1168,12 @@ struct GpuForward::Impl {
 
     // memoria
     std::vector<void*> dev_allocs;       // da liberare con dfree
+    // libera un blocco e lo toglie da dev_allocs (altrimenti il distruttore fa double free)
+    void release(void* ptr) {
+        if (!ptr) return;
+        dev_allocs.erase(std::remove(dev_allocs.begin(), dev_allocs.end(), ptr), dev_allocs.end());
+        dfree(ptr);
+    }
     std::vector<void*> host_allocs;      // da liberare con hostfree
     size_t dense_bytes = 0, exp_dev_bytes = 0, exp_host_bytes = 0, kv_host_bytes = 0, kv_q8_bytes = 0;
     int n_res = 0, n_spill = 0;
@@ -1538,22 +1544,22 @@ struct GpuForward::Impl {
                 (*on_layer)(il, dbg.data());
             }
         }
-        if (!head) return;   // prefill senza logits (solo senza graph: il graph e' catturato con la testa LM)
+        if (!head) return;   // prefill senza logits
         hc_mix(out_hc_norm, nullptr, &out_down, out_up, d_cur, nullptr);
         mv(out_w, d_cur, d_logits, h.n_vocab);
     }
 
 #ifndef Q4_CUDA_EMU
     // Esegue il token con un CUDA graph del bucket di pos (catturato alla prima volta che il bucket serve).
-    void run_graph() {
+    void run_graph(bool head) {
         if (!gstream) ck(cudaStreamCreate(&gstream), "cudaStreamCreate");   // bloccante: ordinato con gli h2d/d2h di default
-        const size_t bi = 0; // (size_t)(pos / kBucket);
+        const size_t bi = head ? 1 : 0;   // 0 = senza testa LM (prefill), 1 = con
         if (gexec.size() <= bi) gexec.resize(bi + 1, nullptr);
         if (!gexec[bi]) {
             q4::cur_stream() = gstream;
             ck(cudaStreamBeginCapture(gstream, cudaStreamCaptureModeThreadLocal), "BeginCapture");
             try {
-                body(nullptr);
+                body(nullptr, head);
             } catch (...) {
                 cudaGraph_t gg = nullptr;
                 cudaStreamEndCapture(gstream, &gg);
@@ -1574,7 +1580,7 @@ struct GpuForward::Impl {
                 fprintf(stderr, "[gpu] Q4_GRAPH: instantiate failed (OOM); fallback direct exec\n");
                 graph_on = false;
                 q4::cur_stream() = nullptr;
-                body(nullptr);
+                body(nullptr, head);
                 return;
             }
         }
@@ -2152,8 +2158,13 @@ void GpuForward::rebalance_experts(const ExpertList& elist, const std::vector<st
                 continue;
             }
             // free old blocks
-            if (D.exp_dev[k]) { dfree(D.exp_dev[k]); D.exp_dev[k] = nullptr; }
-            if (D.exp_host[k]) { hostfree(D.exp_host[k]); D.exp_host[k] = nullptr; }
+            if (D.exp_dev[k]) { I.release(D.exp_dev[k]); D.exp_dev[k] = nullptr; }
+            if (D.exp_host[k]) {
+                void* old = D.exp_host[k];
+                I.host_allocs.erase(std::remove(I.host_allocs.begin(), I.host_allocs.end(), old), I.host_allocs.end());
+                hostfree(old);
+                D.exp_host[k] = nullptr;
+            }
             // allocate new blocks
             uint8_t* dev = nullptr;
             uint8_t* hp = nullptr;
@@ -2241,11 +2252,11 @@ const float* GpuForward::step(int token, bool want_logits) {
     if (I.graph_on) h2d(I.d_pos, &I.pos, sizeof(int));
 
 #ifndef Q4_CUDA_EMU
-    if (I.graph_on && !on_layer) I.run_graph();
+    if (I.graph_on && !on_layer) I.run_graph(want_logits);
     else
 #endif
         I.body(on_layer ? &on_layer : nullptr, want_logits);
-    // want_logits=false (prefill): niente testa LM (se non in graph) ne' d2h dei logits. NB: senza d2h bloccante il token
+    // want_logits=false (prefill): niente testa LM ne' d2h dei logits. NB: senza d2h bloccante il token
     // non ha sync; l'ordine sullo stream di default e' comunque garantito dai lanci/copie successivi.
     if (want_logits)
         d2h(I.h_logits.data(), I.d_logits, (size_t)h.n_vocab * sizeof(float));   // unico sync per token
@@ -2287,8 +2298,8 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
     // layout: [CS * size] for each buffer
     if (I.pb_alloc && I.pb_cs < CS) {
         float* pp_list[] = {I.pb_emb,I.pb_res,I.pb_xn,I.pb_cur,I.pb_blk,I.pb_li,I.pb_lo,I.pb_inj,I.pb_gate,I.pb_qkvz,I.pb_ba,I.pb_beta,I.pb_g,I.pb_conv,I.pb_o,I.pb_fin,I.pb_qf,I.pb_q,I.pb_gattn,I.pb_kraw,I.pb_vraw,I.pb_att,I.pb_rl,I.pb_hgu,I.pb_oexp,I.pb_gs,I.pb_us,I.pb_osh,I.pb_sg,I.pb_wts,I.pb_ple};
-        for (int i = 0; i < 31; ++i) if (pp_list[i]) dfree(pp_list[i]);
-        if (I.pb_ids) dfree(I.pb_ids);
+        for (int i = 0; i < 31; ++i) I.release(pp_list[i]);
+        I.release(I.pb_ids);
         I.pb_alloc = false; I.pb_cs = 0;
     }
     if (!I.pb_alloc || I.pb_cs < CS) {
@@ -2342,7 +2353,8 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
     // The chunk loop below reads the embeddings from device memory (pb_prompt_emb), so there is
     // no per-chunk H2D sync. This is the "move all context to VRAM, then start the prefill" path.
     if (I.pb_prompt_n < n) {
-        if (I.pb_prompt_emb) dfree(I.pb_prompt_emb);
+        I.release(I.pb_prompt_emb);
+        I.pb_prompt_emb = nullptr; I.pb_prompt_n = 0;   // se dmalloc lancia, niente puntatore appeso
         I.pb_prompt_emb = (float*)dmalloc((size_t)n * E * sizeof(float));
         I.dev_allocs.push_back((void*)I.pb_prompt_emb);
         I.pb_prompt_n = n;
@@ -2378,6 +2390,10 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
 
             // PLE block (sequential: updates res per token with n-gram state)
             if (il == h.ple_layer) {
+                const auto pos0 = I.pos;
+                const auto p1 = I.prev1, p2 = I.prev2;
+                const bool graph = I.graph_on;
+                I.graph_on = false;   // ple_block deve usare la pos dell'host, non d_pos
                 for (int t = 0; t < T; ++t) {
                     const int tok = tokens[off + t];
                     I.ple_gather(tok);  // uploads to d_ple_emb (single token)
@@ -2385,7 +2401,13 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                     d2d(I.d_res, I.pb_res + (size_t)t * HC, (size_t)HC * sizeof(float));
                     I.ple_block(il);   // writes into d_res
                     d2d(I.pb_res + (size_t)t * HC, I.d_res, (size_t)HC * sizeof(float));
+                    I.prev2 = I.prev1;
+                    I.prev1 = tok;
+                    ++I.pos;
                 }
+                // ripristina: gli altri layer e il passo 5 partono dall'inizio del chunk
+                I.pos = pos0; I.prev1 = p1; I.prev2 = p2;
+                I.graph_on = graph;
             }
 
             // --- HC attn mix (batched) ---
@@ -2648,11 +2670,11 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
     // 6. final LM head: only last token's residual
     if (!want_logits) return nullptr;
     // copy last token's residual to d_res for the output head
-    d2d(I.d_res, I.pb_res + (size_t)(std::min(CS, n) - 1) * HC, (size_t)HC * sizeof(float));
+    d2d(I.d_res, I.pb_res + (size_t)((n - 1) % CS) * HC, (size_t)HC * sizeof(float));
     // HC output mix
     {
         Q4_LAUNCH(gk::k_rmsnorm_g, h.hc, kSmBlock, gk::kRed, I.d_res, I.out_hc_norm, I.d_xn, E, E, h.rms_eps);
-        I.mv(I.out_down, I.d_xn, I.d_li, hc_lr + h.hc);
+        I.mv(I.out_down, I.d_xn, I.d_li, hc_lr);
         Q4_LAUNCH(gk::k_hc_lo, 1, kSmBlock, 0, I.d_li, I.d_lo, nullptr, hc_lr, 0, 1.0f / (float)h.hc);
         I.mv(I.out_up, I.d_lo, I.d_gate, HC);
         Q4_LAUNCH(gk::k_hc_mix, cdiv(E, kSmBlock), kSmBlock, 0, I.d_xn, I.d_gate, I.d_cur, E, h.hc);

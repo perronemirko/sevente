@@ -65,61 +65,111 @@ static bool bl_to_bytes(const std::string& s, const int cp_to_byte[0x200], std::
     return true;
 }
 
-// ---- GPT-2 pre-tokenizer (regex GPT-2, byte-level approximation).
-static int byte_class(unsigned char c) {
-    if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0B || c == 0x0C) return 0; // WS
-    if (c >= '0' && c <= '9') return 1;   // NUM
-    if (c >= 0x80) return 2;              // LET (multibyte UTF-8)
-    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') return 2; // LET
-    return 3;                            // OTH
+// ---- pre-tokenizer di Qwen (pretokenize_regex di tokenizer_config.json), scritto a mano:
+// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+// Per il non-ASCII le categorie sono approssimate a intervalli (spazi, punteggiatura, simboli; il resto = lettera).
+enum Cls { LET, NUM, SPC, OTH };
+
+static Cls cp_class(unsigned cp) {
+    if (cp < 0x80) {
+        if (cp == ' ' || (cp >= 9 && cp <= 13)) return SPC;
+        if (cp >= '0' && cp <= '9') return NUM;
+        if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')) return LET;
+        return OTH;
+    }
+    if (cp == 0x85 || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 ||
+        cp == 0x202F || cp == 0x205F || cp == 0x3000) return SPC;
+    if (cp == 0xB2 || cp == 0xB3 || cp == 0xB9 || (cp >= 0xBC && cp <= 0xBE)) return NUM;
+    if (cp == 0xAA || cp == 0xB5 || cp == 0xBA) return LET;
+    if (cp < 0xC0 || cp == 0xD7 || cp == 0xF7) return OTH;
+    if ((cp >= 0x200B && cp <= 0x206F) || (cp >= 0x20A0 && cp <= 0x20CF) || (cp >= 0x2190 && cp <= 0x245F) ||
+        (cp >= 0x2500 && cp <= 0x2775) || (cp >= 0x2794 && cp <= 0x2BFF) || (cp >= 0x3001 && cp <= 0x3004) ||
+        (cp >= 0x3008 && cp <= 0x3020) || (cp >= 0xFF01 && cp <= 0xFF0F) || (cp >= 0x1F000 && cp <= 0x1FAFF)) return OTH;
+    return LET;
 }
 
-static bool is_contraction_at(const std::string& t, size_t i, size_t& len) {
-    static const char* suf[] = {"s", "t", "re", "ve", "m", "ll", "d"};
-    if (i >= t.size() || t[i] != '\'') return false;
-    for (const char* s : suf) {
-        size_t L = std::strlen(s);
-        if (i + 1 + L <= t.size() && std::memcmp(t.data() + i + 1, s, L) == 0) {
-            // next char must not be a letter (word boundary)
-            if (i + 1 + L < t.size()) {
-                unsigned char nx = (unsigned char)t[i + 1 + L];
-                if (byte_class(nx) == 2) continue;
-            }
-            len = 1 + L;
-            return true;
-        }
+// Classe del carattere UTF-8 che inizia in i; len = byte occupati (byte non validi: 1 byte, OTH).
+static Cls class_at(const std::string& t, size_t i, size_t end, size_t& len) {
+    const unsigned char c = (unsigned char)t[i];
+    unsigned cp = c;
+    len = 1;
+    if (c >= 0x80) {
+        size_t L = (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 0;
+        if (!L || i + L > end) return OTH;
+        cp = c & (0xFF >> (L + 1));
+        for (size_t k = 1; k < L; ++k) cp = (cp << 6) | ((unsigned char)t[i + k] & 0x3F);
+        len = L;
     }
-    return false;
+    return cp_class(cp);
 }
 
-static std::vector<std::string> pre_split(const std::string& text) {
-    std::vector<std::string> pieces;
-    size_t i = 0, n = text.size();
-    while (i < n) {
-        size_t clen;
-        if (is_contraction_at(text, i, clen)) { pieces.push_back(text.substr(i, clen)); i += clen; continue; }
-        int cls = byte_class((unsigned char)text[i]);
-        if (cls == 0) {
-            size_t j = i;
-            while (j < n && byte_class((unsigned char)text[j]) == 0) ++j;
-            if (j < n) {
-                int c2 = byte_class((unsigned char)text[j]);
-                size_t k = j;
-                while (k < n && byte_class((unsigned char)text[k]) == c2) ++k;
-                pieces.push_back(text.substr(i, k - i));
-                i = k;
-            } else {
-                pieces.push_back(text.substr(i, j - i));
-                i = j;
-            }
-            continue;
+// Fine del pezzo che inizia in i (i < end).
+static size_t next_piece(const std::string& t, size_t i, size_t end) {
+    if (t[i] == '\'') {
+        static const char* suf[] = {"s", "t", "re", "ve", "m", "ll", "d"};
+        for (const char* s : suf) {
+            const size_t L = std::strlen(s);
+            if (i + 1 + L > end) continue;
+            size_t k = 0;
+            while (k < L && (t[i + 1 + k] | 0x20) == s[k]) ++k;
+            if (k == L) return i + 1 + L;
         }
-        size_t j = i;
-        while (j < n && byte_class((unsigned char)text[j]) == cls) ++j;
-        pieces.push_back(text.substr(i, j - i));
-        i = j;
     }
-    return pieces;
+    size_t len, len2;
+    const Cls c = class_at(t, i, end, len);
+    auto run = [&](size_t j, Cls want) {
+        size_t l;
+        while (j < end && class_at(t, j, end, l) == want) j += l;
+        return j;
+    };
+    if (c == LET) return run(i, LET);
+    // un carattere qualsiasi (non CR/LF, non cifra) davanti a una parola resta attaccato
+    if (c != NUM && t[i] != '\r' && t[i] != '\n' && i + len < end && class_at(t, i + len, end, len2) == LET)
+        return run(i + len, LET);
+    if (c == NUM) return i + len;   // una cifra = un pezzo
+    if (c == OTH || (t[i] == ' ' && i + 1 < end && class_at(t, i + 1, end, len2) == OTH)) {
+        size_t j = run(c == OTH ? i : i + 1, OTH);
+        while (j < end && (t[j] == '\r' || t[j] == '\n')) ++j;
+        return j;
+    }
+    // spazi: fino all'ultimo a-capo; altrimenti lascia l'ultimo spazio al pezzo successivo
+    size_t j = i, after_nl = 0, last = i;
+    while (j < end) {
+        size_t l;
+        if (class_at(t, j, end, l) != SPC) break;
+        last = j;
+        j += l;
+        if (t[last] == '\r' || t[last] == '\n') after_nl = j;
+    }
+    if (after_nl) return after_nl;
+    if (j < end && last > i) return last;
+    return j;
+}
+
+// BPE di testo senza token speciali, [i, end): ogni pezzo una volta sola (lineare nella lunghezza del testo).
+static void encode_plain(const Vocab& v, const std::string& text, size_t i, size_t end, std::vector<int>& out) {
+    std::vector<int> toks;
+    while (i < end) {
+        const size_t j = next_piece(text, i, end);
+        toks.clear();
+        for (; i < j; ++i) {
+            const int id = v.byte_to_token[(unsigned char)text[i]];
+            if (id >= 0) toks.push_back(id);
+        }
+        while (toks.size() >= 2) {   // greedy merge
+            int best = -1, bestpos = -1;
+            for (size_t k = 0; k + 1 < toks.size(); ++k) {
+                const uint64_t key = ((uint64_t)toks[k] << 32) | (uint32_t)toks[k + 1];
+                auto it = v.pair_rank.find(key);
+                if (it != v.pair_rank.end() && (best < 0 || it->second < best)) { best = it->second; bestpos = (int)k; }
+            }
+            if (best < 0) break;
+            const uint64_t key = ((uint64_t)toks[bestpos] << 32) | (uint32_t)toks[bestpos + 1];
+            toks[bestpos] = v.pair_id.at(key);
+            toks.erase(toks.begin() + bestpos + 1);
+        }
+        out.insert(out.end(), toks.begin(), toks.end());
+    }
 }
 
 }  // namespace
@@ -150,6 +200,12 @@ Vocab Vocab::load(const GGUFFile& f) {
             v.is_special[id] = 1;
             v.special_map[v.tokens[id]] = id;  // name is plain ASCII <|...|>
         }
+        // Token di controllo di Qwen senza la forma <|...|>: riconosciuti in encode, ma NON in is_special,
+        // cosi' decode continua a mostrarli (il server li deve vedere).
+        static const char* const tags[] = {"<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
+                                           "<think>", "</think>"};
+        for (const char* tag : tags)
+            if (v.tokens[id] == tag) v.special_map[tag] = id;
         if (raw[id].size() == 1) v.byte_to_token[(unsigned char)raw[id][0]] = id;
     }
 
@@ -177,54 +233,33 @@ Vocab Vocab::load(const GGUFFile& f) {
 }
 
 // ---- encode
+// Prima si taglia sui token speciali (ovunque siano), poi si fa il BPE del testo fra l'uno e l'altro.
 std::vector<int> Vocab::encode(const Vocab& v, const std::string& text, bool parse_special) {
     std::vector<int> out;
-    size_t i = 0, n = text.size();
-    while (i < n) {
-        // special token <|...|>
-        if (parse_special && text.compare(i, 2, "<|") == 0) {
-            size_t end = text.find("|>", i + 2);
-            if (end != std::string::npos) {
-                std::string name = text.substr(i, end + 2 - i);
-                auto it = v.special_map.find(name);
-                if (it != v.special_map.end()) { out.push_back(it->second); i = end + 2; continue; }
+    size_t seg = 0, i = 0;
+    while (parse_special && (i = text.find('<', i)) != std::string::npos) {
+        const size_t lim = std::min(text.size(), i + 64);
+        size_t e = i + 1;
+        while (e < lim && text[e] != '>') ++e;
+        if (e < lim) {
+            auto it = v.special_map.find(text.substr(i, e + 1 - i));
+            if (it != v.special_map.end()) {
+                encode_plain(v, text, seg, i, out);
+                out.push_back(it->second);
+                i = seg = e + 1;
+                continue;
             }
         }
-        // pre-split one piece starting at i
-        std::string rest = text.substr(i);
-        std::vector<std::string> pieces = pre_split(rest);
-        if (pieces.empty()) { out.push_back(v.byte_to_token[(unsigned char)text[i]] >= 0 ? v.byte_to_token[(unsigned char)text[i]] : v.unk_id); i += 1; continue; }
-        const std::string& piece = pieces[0];
-        size_t plen = piece.size();
-        // BPE on the piece (raw bytes)
-        std::vector<int> toks;
-        for (unsigned char b : piece) {
-            int id = v.byte_to_token[b];
-            if (id >= 0) toks.push_back(id);
-        }
-        // greedy merge
-        while (toks.size() >= 2) {
-            int best = -1, bestpos = -1;
-            for (size_t k = 0; k + 1 < toks.size(); ++k) {
-                uint64_t key = ((uint64_t)toks[k] << 32) | (uint32_t)toks[k + 1];
-                auto it = v.pair_rank.find(key);
-                if (it != v.pair_rank.end() && (best < 0 || it->second < best)) { best = it->second; bestpos = (int)k; }
-            }
-            if (best < 0) break;
-            uint64_t key = ((uint64_t)toks[bestpos] << 32) | (uint32_t)toks[bestpos + 1];
-            toks[bestpos] = v.pair_id.at(key);
-            toks.erase(toks.begin() + bestpos + 1);
-        }
-        for (int t : toks) out.push_back(t);
-        i += plen;
+        ++i;
     }
+    encode_plain(v, text, seg, text.size(), out);
     return out;
 }
 
 // ---- decode
 std::string Vocab::decode(const Vocab& v, const std::vector<int>& ids, bool special) {
     // rebuild raw bytes per token lazily (decode needs the raw bytes; recompute via bl)
-    ByteLevel bl;
+    static const ByteLevel bl;
     std::string out;
     for (int id : ids) {
         if (id < 0 || id >= v.n_vocab) continue;
