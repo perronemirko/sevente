@@ -1588,45 +1588,23 @@ struct GpuForward::Impl {
     }
 #endif
 
-    // Snapshot dello stato ricorrente (DeltaNet conv+ssm, ple_ring, pos, prev) a fine prefill del prompt. Serve a riusare il
-    // prefisso del prompt anche quando il testo generato non coincide con quello che il client rimanda. La KV cache e'
-    // posizionale (le posizioni >= pos non vengono lette), quindi non si copia: basta riportare pos.
+    // Snapshot dello stato ricorrente e delle cache QSA.
     std::vector<float*> sn_conv, sn_ssm;
+    std::vector<std::vector<float>> sn_idx_raw, sn_idx_pool;
     float* sn_ple = nullptr;
+    bool sn_allocated = false;
     int sn_pos = -1, sn_mtp_pos = 0;
     long long sn_prev1 = -1, sn_prev2 = -1;
-    size_t conv_elems() const { return (size_t)(kc - 1) * conv_dim; }
-    size_t ssm_elems() const { return (size_t)h.ssm_dt_rank * h.ssm_state * h.ssm_state; }
-    bool save_state_() {
-        if (qsa_on) return false;   // le pool dell'indexer QSA non sono coperte dallo snapshot
-        if (sn_conv.empty()) {
-            sn_conv.assign(st_conv.size(), nullptr);
-            sn_ssm.assign(st_ssm.size(), nullptr);
-            for (size_t i = 0; i < st_conv.size(); ++i) {
-                if (st_conv[i]) sn_conv[i] = dalloc_f(conv_elems());
-                if (st_ssm[i]) sn_ssm[i] = dalloc_f(ssm_elems());
-            }
-            if (ple_ring) sn_ple = dalloc_f((size_t)ple_L * HC);
-        }
-        for (size_t i = 0; i < st_conv.size(); ++i) {
-            if (st_conv[i]) d2d(sn_conv[i], st_conv[i], conv_elems() * sizeof(float));
-            if (st_ssm[i]) d2d(sn_ssm[i], st_ssm[i], ssm_elems() * sizeof(float));
-        }
-        if (ple_ring) d2d(sn_ple, ple_ring, (size_t)ple_L * HC * sizeof(float));
-        sn_pos = pos; sn_mtp_pos = mtp_pos; sn_prev1 = prev1; sn_prev2 = prev2;
-        return true;
+
+    size_t conv_elems() const {
+        return (size_t)(kc - 1) * conv_dim;
     }
-    bool restore_state_(int n) {
-        if (sn_pos < 0 || sn_pos != n || sn_conv.empty()) return false;
-        for (size_t i = 0; i < st_conv.size(); ++i) {
-            if (st_conv[i]) d2d(st_conv[i], sn_conv[i], conv_elems() * sizeof(float));
-            if (st_ssm[i]) d2d(st_ssm[i], sn_ssm[i], ssm_elems() * sizeof(float));
-        }
-        if (ple_ring) d2d(ple_ring, sn_ple, (size_t)ple_L * HC * sizeof(float));
-        pos = sn_pos; mtp_pos = sn_mtp_pos; prev1 = sn_prev1; prev2 = sn_prev2;
-        return true;
+
+    size_t ssm_elems() const {
+        return (size_t)h.ssm_dt_rank * h.ssm_state * h.ssm_state;
     }
-    size_t state_floats() const {
+
+    size_t state_base_floats() const {
         size_t n = 0;
         for (size_t i = 0; i < st_conv.size(); ++i) {
             if (st_conv[i]) n += conv_elems();
@@ -1635,27 +1613,284 @@ struct GpuForward::Impl {
         if (ple_ring) n += (size_t)ple_L * HC;
         return n;
     }
-    bool state_get_(StateBlob& o) {
-        if (qsa_on) return false;
-        o.data.resize(state_floats());
-        float* p = o.data.data();
+
+    size_t qsa_raw_live_floats() const {
+        if (!qsa_on || pos <= 0 || idx_dim <= 0) return 0;
+        size_t n = 0;
+        for (float* p : idx_raw) if (p) n += (size_t)pos * idx_dim;
+        return n;
+    }
+
+    size_t qsa_pool_live_floats() const {
+        if (!qsa_on || pos <= 0 || idx_dim <= 0 || idx_kpool <= 0) return 0;
+        const size_t pools = (size_t)pos / (size_t)idx_kpool;
+        size_t n = 0;
+        for (float* p : idx_pool) if (p) n += pools * idx_dim;
+        return n;
+    }
+
+    size_t state_floats() const {
+        return state_base_floats()
+             + qsa_raw_live_floats()
+             + qsa_pool_live_floats();
+    }
+
+    bool allocate_snapshot_() {
+        if (sn_allocated) return true;
+
+        sn_conv.assign(st_conv.size(), nullptr);
+        sn_ssm.assign(st_ssm.size(), nullptr);
+
         for (size_t i = 0; i < st_conv.size(); ++i) {
-            if (st_conv[i]) { d2h(p, st_conv[i], conv_elems() * sizeof(float)); p += conv_elems(); }
-            if (st_ssm[i]) { d2h(p, st_ssm[i], ssm_elems() * sizeof(float)); p += ssm_elems(); }
+            if (st_conv[i]) sn_conv[i] = dalloc_f(conv_elems());
+            if (st_ssm[i]) sn_ssm[i] = dalloc_f(ssm_elems());
         }
-        if (ple_ring) d2h(p, ple_ring, (size_t)ple_L * HC * sizeof(float));
-        o.pos = pos; o.mtp_pos = mtp_pos; o.prev1 = prev1; o.prev2 = prev2;
+
+        if (ple_ring) sn_ple = dalloc_f((size_t)ple_L * HC);
+
+        sn_allocated = true;
         return true;
     }
-    bool state_put_(const StateBlob& in) {
-        if (qsa_on || in.data.size() != state_floats()) return false;
-        const float* p = in.data.data();
+
+    bool save_state_() {
+        if (pos < 0 || pos > max_ctx) return false;
+        if (!allocate_snapshot_()) return false;
+
         for (size_t i = 0; i < st_conv.size(); ++i) {
-            if (st_conv[i]) { h2d(st_conv[i], p, conv_elems() * sizeof(float)); p += conv_elems(); }
-            if (st_ssm[i]) { h2d(st_ssm[i], p, ssm_elems() * sizeof(float)); p += ssm_elems(); }
+            if (st_conv[i])
+                d2d(sn_conv[i], st_conv[i], conv_elems() * sizeof(float));
+            if (st_ssm[i])
+                d2d(sn_ssm[i], st_ssm[i], ssm_elems() * sizeof(float));
         }
-        if (ple_ring) h2d(ple_ring, p, (size_t)ple_L * HC * sizeof(float));
-        pos = in.pos; mtp_pos = in.mtp_pos; prev1 = in.prev1; prev2 = in.prev2;
+
+        if (ple_ring)
+            d2d(sn_ple, ple_ring, (size_t)ple_L * HC * sizeof(float));
+
+        if (qsa_on) {
+            const size_t raw_n = (size_t)pos * idx_dim;
+            const size_t pool_n =
+                idx_kpool > 0 ? (size_t)pos / idx_kpool * idx_dim : 0;
+
+            sn_idx_raw.assign(idx_raw.size(), {});
+            sn_idx_pool.assign(idx_pool.size(), {});
+
+            for (size_t i = 0; i < idx_raw.size(); ++i) {
+                if (idx_raw[i] && raw_n) {
+                    sn_idx_raw[i].resize(raw_n);
+                    d2h(sn_idx_raw[i].data(), idx_raw[i],
+                        raw_n * sizeof(float));
+                }
+            }
+
+            for (size_t i = 0; i < idx_pool.size(); ++i) {
+                if (idx_pool[i] && pool_n) {
+                    sn_idx_pool[i].resize(pool_n);
+                    d2h(sn_idx_pool[i].data(), idx_pool[i],
+                        pool_n * sizeof(float));
+                }
+            }
+        }
+
+        dsync();
+        sn_pos = pos;
+        sn_mtp_pos = mtp_pos;
+        sn_prev1 = prev1;
+        sn_prev2 = prev2;
+        return true;
+    }
+
+    bool restore_state_(int n) {
+        if (!sn_allocated || sn_pos < 0 || sn_pos != n) return false;
+
+        // Validare completa prima di modificare lo stato GPU.
+        if (qsa_on) {
+            if (sn_idx_raw.size() != idx_raw.size() ||
+                sn_idx_pool.size() != idx_pool.size()) return false;
+
+            const size_t raw_n = (size_t)sn_pos * idx_dim;
+            const size_t pool_n =
+                idx_kpool > 0
+                ? (size_t)sn_pos / idx_kpool * idx_dim
+                : 0;
+
+            for (size_t i = 0; i < idx_raw.size(); ++i) {
+                const size_t expected = idx_raw[i] ? raw_n : 0;
+                if (sn_idx_raw[i].size() != expected) return false;
+            }
+
+            for (size_t i = 0; i < idx_pool.size(); ++i) {
+                const size_t expected = idx_pool[i] ? pool_n : 0;
+                if (sn_idx_pool[i].size() != expected) return false;
+            }
+        }
+
+        for (size_t i = 0; i < st_conv.size(); ++i) {
+            if (st_conv[i])
+                d2d(st_conv[i], sn_conv[i], conv_elems() * sizeof(float));
+            if (st_ssm[i])
+                d2d(st_ssm[i], sn_ssm[i], ssm_elems() * sizeof(float));
+        }
+
+        if (ple_ring)
+            d2d(ple_ring, sn_ple, (size_t)ple_L * HC * sizeof(float));
+
+        if (qsa_on) {
+            const size_t raw_n = (size_t)sn_pos * idx_dim;
+            const size_t pool_n =
+                idx_kpool > 0 ? (size_t)sn_pos / idx_kpool * idx_dim : 0;
+
+            for (size_t i = 0; i < idx_raw.size(); ++i)
+                if (idx_raw[i] && raw_n)
+                    h2d(idx_raw[i], sn_idx_raw[i].data(),
+                        raw_n * sizeof(float));
+
+            for (size_t i = 0; i < idx_pool.size(); ++i)
+                if (idx_pool[i] && pool_n)
+                    h2d(idx_pool[i], sn_idx_pool[i].data(),
+                        pool_n * sizeof(float));
+        }
+
+        dsync();
+        pos = sn_pos;
+        mtp_pos = sn_mtp_pos;
+        prev1 = sn_prev1;
+        prev2 = sn_prev2;
+        return true;
+    }
+
+    bool state_get_(StateBlob& o) {
+        if (pos < 0 || pos > max_ctx) return false;
+
+        o.data.resize(state_base_floats());
+        float* p = o.data.data();
+
+        for (size_t i = 0; i < st_conv.size(); ++i) {
+            if (st_conv[i]) {
+                d2h(p, st_conv[i], conv_elems() * sizeof(float));
+                p += conv_elems();
+            }
+            if (st_ssm[i]) {
+                d2h(p, st_ssm[i], ssm_elems() * sizeof(float));
+                p += ssm_elems();
+            }
+        }
+
+        if (ple_ring)
+            d2h(p, ple_ring, (size_t)ple_L * HC * sizeof(float));
+
+        o.qsa_raw.clear();
+        o.qsa_pool.clear();
+        o.qsa_max_ctx = 0;
+        o.qsa_idx_dim = 0;
+        o.qsa_kpool = 0;
+
+        if (qsa_on) {
+            o.qsa_max_ctx = max_ctx;
+            o.qsa_idx_dim = idx_dim;
+            o.qsa_kpool = idx_kpool;
+
+            o.qsa_raw.resize(qsa_raw_live_floats());
+            o.qsa_pool.resize(qsa_pool_live_floats());
+
+            float* rp = o.qsa_raw.data();
+            float* pp = o.qsa_pool.data();
+
+            const size_t raw_n = (size_t)pos * idx_dim;
+            const size_t pool_n =
+                idx_kpool > 0 ? (size_t)pos / idx_kpool * idx_dim : 0;
+
+            for (float* src : idx_raw) {
+                if (src && raw_n) {
+                    d2h(rp, src, raw_n * sizeof(float));
+                    rp += raw_n;
+                }
+            }
+
+            for (float* src : idx_pool) {
+                if (src && pool_n) {
+                    d2h(pp, src, pool_n * sizeof(float));
+                    pp += pool_n;
+                }
+            }
+        }
+
+        dsync();
+        o.pos = pos;
+        o.mtp_pos = mtp_pos;
+        o.prev1 = prev1;
+        o.prev2 = prev2;
+        return true;
+    }
+
+    bool state_put_(const StateBlob& in) {
+        if (in.pos < 0 || in.pos > max_ctx) return false;
+        if (in.data.size() != state_base_floats()) return false;
+
+        if (qsa_on) {
+            if (in.qsa_max_ctx != max_ctx ||
+                in.qsa_idx_dim != idx_dim ||
+                in.qsa_kpool != idx_kpool) return false;
+
+            const size_t raw_n = (size_t)in.pos * idx_dim;
+            const size_t pool_n =
+                idx_kpool > 0 ? (size_t)in.pos / idx_kpool * idx_dim : 0;
+
+            size_t expected_raw = 0, expected_pool = 0;
+            for (float* src : idx_raw) if (src) expected_raw += raw_n;
+            for (float* src : idx_pool) if (src) expected_pool += pool_n;
+
+            if (in.qsa_raw.size() != expected_raw ||
+                in.qsa_pool.size() != expected_pool) return false;
+        } else {
+            if (!in.qsa_raw.empty() || !in.qsa_pool.empty() ||
+                in.qsa_max_ctx || in.qsa_idx_dim || in.qsa_kpool)
+                return false;
+        }
+
+        const float* p = in.data.data();
+
+        for (size_t i = 0; i < st_conv.size(); ++i) {
+            if (st_conv[i]) {
+                h2d(st_conv[i], p, conv_elems() * sizeof(float));
+                p += conv_elems();
+            }
+            if (st_ssm[i]) {
+                h2d(st_ssm[i], p, ssm_elems() * sizeof(float));
+                p += ssm_elems();
+            }
+        }
+
+        if (ple_ring)
+            h2d(ple_ring, p, (size_t)ple_L * HC * sizeof(float));
+
+        if (qsa_on) {
+            const size_t raw_n = (size_t)in.pos * idx_dim;
+            const size_t pool_n =
+                idx_kpool > 0 ? (size_t)in.pos / idx_kpool * idx_dim : 0;
+
+            const float* rp = in.qsa_raw.data();
+            const float* pp = in.qsa_pool.data();
+
+            for (float* dst : idx_raw) {
+                if (dst && raw_n) {
+                    h2d(dst, rp, raw_n * sizeof(float));
+                    rp += raw_n;
+                }
+            }
+
+            for (float* dst : idx_pool) {
+                if (dst && pool_n) {
+                    h2d(dst, pp, pool_n * sizeof(float));
+                    pp += pool_n;
+                }
+            }
+        }
+
+        dsync();
+        pos = in.pos;
+        mtp_pos = in.mtp_pos;
+        prev1 = in.prev1;
+        prev2 = in.prev2;
         return true;
     }
     void reset_states_() {
@@ -2689,7 +2924,8 @@ bool GpuForward::mtp_available() const { return p_->mtp_on; }
 int GpuForward::mtp_pos() const { return p_->mtp_pos; }
 bool GpuForward::save_state() { return p_->save_state_(); }
 bool GpuForward::restore_state(int n) { return p_->restore_state_(n); }
-size_t GpuForward::state_bytes() const { return p_->qsa_on ? 0 : p_->state_floats() * sizeof(float); }
+size_t GpuForward::state_bytes() const {
+return p_->state_floats() * sizeof(float); }
 bool GpuForward::state_get(StateBlob& out) { return p_->state_get_(out); }
 bool GpuForward::state_put(const StateBlob& in) { return p_->state_put_(in); }
 void GpuForward::mtp_reset() {
