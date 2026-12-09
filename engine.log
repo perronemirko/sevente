@@ -1,0 +1,185 @@
+[gpu-full] pesi densi 2.41 GB in VRAM | experts: 40 layer in VRAM (19.23 GB), 40 layer in host pinned (2.16 GB, via PCIe) | KV in host RAM: 0.00 GB (via PCIe)
+[gpu-full] KV quantizzato Q8 per segment in VRAM: 1.41 GB (head_dim+4 byte/seg)
+[ckpt] spenti (Q4_CKPT_EVERY=0, stato=66158592 byte)
+[prefix] riuso 0 / 47456 token del prompt (nessuno) | prefisso comune col turno prima: 0 token, checkpoint: 0
+[prefill] 256/47456 (0.5%) inst=208 tok/s
+[prefill] 512/47456 (1.1%) inst=177 tok/s
+[prefill] 768/47456 (1.6%) inst=172 tok/s
+[prefill] 1024/47456 (2.2%) inst=164 tok/s
+[prefill] 1280/47456 (2.7%) inst=160 tok/s
+[prefill] 1536/47456 (3.2%) inst=161 tok/s
+[prefill] 1792/47456 (3.8%) inst=153 tok/s
+[prefill] 2048/47456 (4.3%) inst=139 tok/s
+[prefill] 2304/47456 (4.9%) inst=155 tok/s
+[prefill] 2560/47456 (5.4%) inst=154 tok/s
+[prefill] 2816/47456 (5.9%) inst=142 tok/s
+[prefill] 3072/47456 (6.5%) inst=148 tok/s
+[prefill] 3328/47456 (7.0%) inst=151 tok/s
+[gpu] Q4_FUSE=1 Q4_GRAPH=1 Q4_QSA=0
+[gpu-full] pesi densi 2.41 GB in VRAM | experts: 40 layer in VRAM (19.23 GB), 40 layer in host pinned (2.16 GB, via PCIe) | KV in host RAM: 0.00 GB (via PCIe)
+[gpu-full] KV quantizzato Q8 per segment in VRAM: 1.41 GB (head_dim+4 byte/seg)
+[ckpt] spenti (Q4_CKPT_EVERY=0, stato=66158592 byte)
+[prefix] riuso 0 / 32381 token del prompt (nessuno) | prefisso comune col turno prima: 0 token, checkpoint: 0
+[prefill] 256/32381 (0.8%) inst=201 tok/s
+[prefill] 512/32381 (1.6%) inst=173 tok/s
+[prefill] 768/32381 (2.4%) inst=167 tok/s
+[prefill] 1024/32381 (3.2%) inst=158 tok/s
+[prefill] 1280/32381 (4.0%) inst=157 tok/s
+[prefill] 1536/32381 (4.7%) inst=156 tok/s
+[prefill] 1792/32381 (5.5%) inst=146 tok/s
+[prefill] 2048/32381 (6.3%) inst=136 tok/s
+[prefill] 2304/32381 (7.1%) inst=156 tok/s
+[prefill] 2560/32381 (7.9%) inst=153 tok/s
+[prefill] 2816/32381 (8.7%) inst=138 tok/s
+[prefill] 3072/32381 (9.5%) inst=147 tok/s
+[prefill] 3328/32381 (10.3%) inst=150 tok/s
+[prefill] 3584/32381 (11.1%) inst=139 tok/s
+[prefill] 3840/32381 (11.9%) inst=141 tok/s
+[prefill] 4096/32381 (12.6%) inst=150 tok/s
+[prefill] 4352/32381 (13.4%) inst=131 tok/s
+[prefill] 4608/32381 (14.2%) inst=130 tok/s
+[prefill] 4864/32381 (15.0%) inst=145 tok/s
+[prefill] 5120/32381 (15.8%) inst=135 tok/s
+[prefill] 5376/32381 (16.6%) inst=145 tok/s
+[prefill] 5632/32381 (17.4%) inst=144 tok/s
+[prefill] 5888/32381 (18.2%) inst=184 tok/s
+[prefill] 6144/32381 (19.0%) inst=181 tok/s
+[prefill] 6400/32381 (19.8%) inst=184 tok/s
+[prefill] 6656/32381 (20.6%) inst=184 tok/s
+[prefill] 6912/32381 (21.3%) inst=191 tok/s
+[prefill] 7168/32381 (22.1%) inst=181 tok/s
+[prefill] 7424/32381 (22.9%) inst=180 tok/s
+[prefill] 7680/32381 (23.7%) inst=170 tok/s
+[prefill] 7936/32381 (24.5%) inst=165 tok/s
+[prefill] 8192/32381 (25.3%) inst=154 tok/s
+[prefill] 8448/32381 (26.1%) inst=136 tok/s
+[prefill] 8704/32381 (26.9%) inst=129 tok/s
+[prefill] 8960/32381 (27.7%) inst=129 tok/s
+[prefill] 9216/32381 (28.5%) inst=154 tok/s
+[prefill] 9472/32381 (29.3%) inst=143 tok/s
+[prefill] 9728/32381 (30.0%) inst=138 tok/s
+[prefill] 9984/32381 (30.8%) inst=133 tok/s
+[prefill] 10240/32381 (31.6%) inst=142 tok/s
+[prefill] 10496/32381 (32.4%) inst=156 tok/s
+[prefill] 10752/32381 (33.2%) inst=147 tok/s
+[prefill] 11008/32381 (34.0%) inst=137 tok/s
+[prefill] 11264/32381 (34.8%) inst=124 tok/s
+[prefill] 11520/32381 (35.6%) inst=122 tok/s
+[prefill] 11776/32381 (36.4%) inst=127 tok/s
+[prefill] 12032/32381 (37.2%) inst=121 tok/s
+[prefill] 12288/32381 (37.9%) inst=119 tok/s
+[prefill] 12544/32381 (38.7%) inst=137 tok/s
+[prefill] 12800/32381 (39.5%) inst=141 tok/s
+[prefill] 13056/32381 (40.3%) inst=133 tok/s
+[prefill] 13312/32381 (41.1%) inst=118 tok/s
+[prefill] 13568/32381 (41.9%) inst=117 tok/s
+[prefill] 13824/32381 (42.7%) inst=114 tok/s
+[prefill] 14080/32381 (43.5%) inst=105 tok/s
+[prefill] 14336/32381 (44.3%) inst=100 tok/s
+[prefill] 14592/32381 (45.1%) inst=145 tok/s
+[prefill] 14848/32381 (45.9%) inst=140 tok/s
+[prefill] 15104/32381 (46.6%) inst=140 tok/s
+[prefill] 15360/32381 (47.4%) inst=116 tok/s
+[prefill] 15616/32381 (48.2%) inst=111 tok/s
+[prefill] 15872/32381 (49.0%) inst=108 tok/s
+[prefill] 16128/32381 (49.8%) inst=127 tok/s
+[prefill] 16384/32381 (50.6%) inst=137 tok/s
+[prefill] 16640/32381 (51.4%) inst=133 tok/s
+[prefill] 16896/32381 (52.2%) inst=121 tok/s
+[prefill] 17152/32381 (53.0%) inst=102 tok/s
+[prefill] 17408/32381 (53.8%) inst=97 tok/s
+[prefill] 17664/32381 (54.6%) inst=99 tok/s
+[prefill] 17920/32381 (55.3%) inst=123 tok/s
+[prefill] 18176/32381 (56.1%) inst=125 tok/s
+[prefill] 18432/32381 (56.9%) inst=120 tok/s
+[prefill] 18688/32381 (57.7%) inst=115 tok/s
+[prefill] 18944/32381 (58.5%) inst=98 tok/s
+[prefill] 19200/32381 (59.3%) inst=91 tok/s
+[prefill] 19456/32381 (60.1%) inst=88 tok/s
+[prefill] 19712/32381 (60.9%) inst=96 tok/s
+[prefill] 19968/32381 (61.7%) inst=115 tok/s
+[gpu] Q4_FUSE=1 Q4_GRAPH=1 Q4_QSA=0
+[gpu-full] pesi densi 2.41 GB in VRAM | experts: 40 layer in VRAM (19.23 GB), 40 layer in host pinned (2.16 GB, via PCIe) | KV in host RAM: 0.00 GB (via PCIe)
+[gpu-full] KV quantizzato Q8 per segment in VRAM: 0.02 GB (head_dim+4 byte/seg)
+[ckpt] spenti (Q4_CKPT_EVERY=0, stato=66158592 byte)
+[gpu] Q4_FUSE=1 Q4_GRAPH=1 Q4_QSA=0
+[gpu-full] pesi densi 2.41 GB in VRAM | experts: 40 layer in VRAM (19.23 GB), 40 layer in host pinned (2.16 GB, via PCIe) | KV in host RAM: 0.00 GB (via PCIe)
+[gpu-full] KV quantizzato Q8 per segment in VRAM: 0.34 GB (head_dim+4 byte/seg)
+[ckpt] spenti (Q4_CKPT_EVERY=0, stato=66158592 byte)
+[prefix] riuso 0 / 32381 token del prompt (nessuno) | prefisso comune col turno prima: 0 token, checkpoint: 0
+[prefill] 256/32381 (0.8%) inst=202 tok/s
+[prefill] 512/32381 (1.6%) inst=172 tok/s
+[prefill] 768/32381 (2.4%) inst=167 tok/s
+[prefill] 1024/32381 (3.2%) inst=158 tok/s
+[prefill] 1280/32381 (4.0%) inst=158 tok/s
+[prefill] 1536/32381 (4.7%) inst=155 tok/s
+[prefill] 1792/32381 (5.5%) inst=146 tok/s
+[gpu] Q4_FUSE=1 Q4_GRAPH=1 Q4_QSA=0
+[gpu-full] pesi densi 2.41 GB in VRAM | experts: 40 layer in VRAM (19.23 GB), 40 layer in host pinned (2.16 GB, via PCIe) | KV in host RAM: 0.34 GB (via PCIe)
+[gpu-full] KV quantizzato Q8 per segment in host RAM pinned (via PCIe): 0.34 GB (head_dim+4 byte/seg)
+[ckpt] spenti (Q4_CKPT_EVERY=0, stato=66158592 byte)
+[prefix] riuso 0 / 32381 token del prompt (nessuno) | prefisso comune col turno prima: 0 token, checkpoint: 0
+[prefill] 256/32381 (0.8%) inst=173 tok/s
+[prefill] 512/32381 (1.6%) inst=123 tok/s
+[prefill] 768/32381 (2.4%) inst=103 tok/s
+[prefill] 1024/32381 (3.2%) inst=88 tok/s
+[prefill] 1280/32381 (4.0%) inst=78 tok/s
+[prefill] 1536/32381 (4.7%) inst=69 tok/s
+[prefill] 1792/32381 (5.5%) inst=60 tok/s
+[gpu] Q4_FUSE=1 Q4_GRAPH=1 Q4_QSA=0
+[gpu-full] pesi densi 2.41 GB in VRAM | experts: 9 layer in VRAM (4.00 GB), 40 layer in host pinned (17.39 GB, via PCIe) | KV in host RAM: 0.00 GB (via PCIe)
+[gpu-full] KV quantizzato Q8 per segment in VRAM: 0.34 GB (head_dim+4 byte/seg)
+[ckpt] ogni 2048 token, 63.1 MB l'uno, max 32 in RAM
+[prefix] riuso 0 / 32381 token del prompt (nessuno) | prefisso comune col turno prima: 0 token, checkpoint: 0
+[prefill] 15/32381 (0.0%) inst=15 tok/s avg=15 tok/s eta=2220s
+[prefill] 30/32381 (0.1%) inst=14 tok/s avg=14 tok/s eta=2247s
+[prefill] 45/32381 (0.1%) inst=15 tok/s avg=15 tok/s eta=2219s
+[prefill] 60/32381 (0.2%) inst=15 tok/s avg=15 tok/s eta=2206s
+[prefill] 76/32381 (0.2%) inst=15 tok/s avg=15 tok/s eta=2193s
+[prefill] 91/32381 (0.3%) inst=15 tok/s avg=15 tok/s eta=2192s
+[prefill] 106/32381 (0.3%) inst=15 tok/s avg=15 tok/s eta=2186s
+[prefill] 121/32381 (0.4%) inst=15 tok/s avg=15 tok/s eta=2181s
+[prefill] 136/32381 (0.4%) inst=15 tok/s avg=15 tok/s eta=2181s
+[prefill] 151/32381 (0.5%) inst=15 tok/s avg=15 tok/s eta=2181s
+[prefill] 166/32381 (0.5%) inst=15 tok/s avg=15 tok/s eta=2179s
+[prefill] 181/32381 (0.6%) inst=15 tok/s avg=15 tok/s eta=2177s
+[prefill] 196/32381 (0.6%) inst=15 tok/s avg=15 tok/s eta=2174s
+[prefill] 211/32381 (0.7%) inst=15 tok/s avg=15 tok/s eta=2173s
+[prefill] 226/32381 (0.7%) inst=15 tok/s avg=15 tok/s eta=2172s
+[prefill] 241/32381 (0.7%) inst=15 tok/s avg=15 tok/s eta=2172s
+[prefill] 257/32381 (0.8%) inst=15 tok/s avg=15 tok/s eta=2169s
+[prefill] 272/32381 (0.8%) inst=15 tok/s avg=15 tok/s eta=2169s
+[prefill] 287/32381 (0.9%) inst=15 tok/s avg=15 tok/s eta=2168s
+[prefill] 302/32381 (0.9%) inst=15 tok/s avg=15 tok/s eta=2166s
+[prefill] 317/32381 (1.0%) inst=15 tok/s avg=15 tok/s eta=2165s
+[prefill] 332/32381 (1.0%) inst=15 tok/s avg=15 tok/s eta=2163s
+[prefill] 347/32381 (1.1%) inst=15 tok/s avg=15 tok/s eta=2162s
+[prefill] 362/32381 (1.1%) inst=15 tok/s avg=15 tok/s eta=2161s
+[prefill] 377/32381 (1.2%) inst=15 tok/s avg=15 tok/s eta=2160s
+[prefill] 392/32381 (1.2%) inst=15 tok/s avg=15 tok/s eta=2158s
+[prefill] 407/32381 (1.3%) inst=15 tok/s avg=15 tok/s eta=2158s
+[prefill] 422/32381 (1.3%) inst=15 tok/s avg=15 tok/s eta=2157s
+[prefill] 437/32381 (1.3%) inst=15 tok/s avg=15 tok/s eta=2157s
+[prefill] 452/32381 (1.4%) inst=15 tok/s avg=15 tok/s eta=2156s
+[prefill] 467/32381 (1.4%) inst=15 tok/s avg=15 tok/s eta=2154s
+[prefill] 482/32381 (1.5%) inst=15 tok/s avg=15 tok/s eta=2154s
+[prefill] 497/32381 (1.5%) inst=15 tok/s avg=15 tok/s eta=2154s
+[prefill] 512/32381 (1.6%) inst=15 tok/s avg=15 tok/s eta=2153s
+[prefill] 527/32381 (1.6%) inst=15 tok/s avg=15 tok/s eta=2153s
+[prefill] 542/32381 (1.7%) inst=15 tok/s avg=15 tok/s eta=2152s
+[prefill] 557/32381 (1.7%) inst=15 tok/s avg=15 tok/s eta=2152s
+[prefill] 572/32381 (1.8%) inst=15 tok/s avg=15 tok/s eta=2152s
+[prefill] 587/32381 (1.8%) inst=15 tok/s avg=15 tok/s eta=2152s
+[gpu] Q4_FUSE=1 Q4_GRAPH=1 Q4_QSA=0
+[gpu-full] pesi densi 2.41 GB in VRAM | experts: 9 layer in VRAM (4.00 GB), 40 layer in host pinned (17.39 GB, via PCIe) | KV in host RAM: 0.00 GB (via PCIe)
+[gpu-full] KV quantizzato Q8 per segment in VRAM: 0.34 GB (head_dim+4 byte/seg)
+[ckpt] spenti (Q4_CKPT_EVERY=0, stato=66158592 byte)
+[prefix] riuso 0 / 32381 token del prompt (nessuno) | prefisso comune col turno prima: 0 token, checkpoint: 0
+[prefill] 256/32381 (0.8%) inst=15 tok/s
+[gpu] Q4_FUSE=1 Q4_GRAPH=1 Q4_QSA=1
+[gpu-full] pesi densi 2.44 GB in VRAM | experts: 9 layer in VRAM (4.00 GB), 40 layer in host pinned (17.39 GB, via PCIe) | KV in host RAM: 0.00 GB (via PCIe)
+[gpu-full] KV quantizzato Q8 per segment in VRAM: 0.34 GB (head_dim+4 byte/seg)
+[ckpt] spenti (Q4_CKPT_EVERY=2048, stato=0 byte)
+[prefix] riuso 0 / 32381 token del prompt (nessuno) | prefisso comune col turno prima: 0 token, checkpoint: 0
+[prefill] 256/32381 (0.8%) inst=15 tok/s
+[prefill] 512/32381 (1.6%) inst=15 tok/s

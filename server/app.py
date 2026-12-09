@@ -62,14 +62,14 @@ else:
 # dalla cronologia, quindi il prefisso si romperebbe a ogni turno: qui ricordiamo il testo grezzo generato e lo reinseriamo.
 # Costo: il ragionamento resta nel contesto (con Q4_CTX piccolo conviene Q4_KEEP_THINK=0).
 _KEEP_THINK = os.environ.get("Q4_KEEP_THINK", "1") == "1"
-_RAW = OrderedDict()          # testo senza <think> (come lo rimanda la UI) -> testo grezzo generato
+_RAW = OrderedDict()          # (contenuto, tool_calls) -> turno assistant ESATTO come generato (stessi token del daemon)
 _EXPERT_LIST = os.environ.get("Q4_EXPERT_LIST", "")
 _EXPERT_VRAM_GB = os.environ.get("Q4_EXPERT_VRAM_GB", "")
 _PROMOTE_EVERY = os.environ.get("Q4_PROMOTE_EVERY", "0")
 _PROMOTE_PATH = os.environ.get("Q4_PROMOTE_PATH", "used.q4exp")
 _KV_HOST = os.environ.get("Q4_KV_HOST", "0") == "1"
 _KV_Q8 = os.environ.get("Q4_KV_Q8", "0") == "1"
-_FWD = os.environ.get("Q4_FORWARD_PARAMS", "0") == "1"
+_FWD = os.environ.get("Q4_FORWARD_PARAMS", "1") == "1"
 _CORS = [o.strip() for o in os.environ.get("Q4_CORS", "*").split(",") if o.strip()]
 # Prefill throughput: the forward is launch-bound (hundreds of tiny kernels per token). The CUDA
 # graph (Q4_GRAPH) replays the whole per-token body as ONE launch per pos-bucket, and Q4_FUSE
@@ -241,117 +241,171 @@ def _text(c):
     return "" if c is None else str(c)
 
 
-def _strip_think(s):
-    # stessa regola della UI (stripThink in index.html)
-    return re.sub(r"<think>[\s\S]*?(?:</think>|\Z)", "", s).strip()
+_TOOLS_HEAD = ("# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+               "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n")
+_TOOLS_TAIL = ("</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+               "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n"
+               "</parameter>\n</function>\n</tool_call>")
+_FN_RE = re.compile(r"(?:<tool_call>\s*)?<function=([^>\n]+)>(.*?)</function>(?:\s*</tool_call>)?", re.DOTALL)
+_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.DOTALL)
+_MARKS = ("<tool_call>", "<function=")
 
 
-def _remember(raw):
-    if not _KEEP_THINK or "<think>" not in raw:
-        return
-    k = _strip_think(raw)
-    if not k:
-        return
-    _RAW.pop(k, None)
-    _RAW[k] = raw
-    while len(_RAW) > 32:
-        _RAW.popitem(last=False)
+def _fn(t):
+    return t.get("function", t) if isinstance(t, dict) else {}
 
 
 def _render_tools(tools):
-    # Block dei tools: renderato ONE time at the VERY TOP, byte-identical across turns.
-    # This is the stable prefix the daemon reuses (see [prefix] reuse in q4_serve): if the
-    # tool schema were re-serialized per turn or placed after the history, the prefix would
-    # break and every call would redo the whole prefill as the context grows.
+    # Formato nativo Qwen4 (tokenizer-compat/chat_template.jinja).
     if not tools:
         return ""
-    lines = ["Available tools. To call one, output exactly:",
-             "<tool_call>{\"name\": \"<tool>\", \"arguments\": {<json>}}</tool_call>",
-             "Call at most one tool per turn; otherwise answer normally."]
-    for t in tools:
-        fn = t.get("function", t) if isinstance(t, dict) else {}
-        name = fn.get("name", "")
-        if not name:
-            continue
-        desc = fn.get("description", "")
-        params = fn.get("parameters", {}) or {}
-        lines.append("- %s: %s | args(json): %s" % (name, desc, json.dumps(params, ensure_ascii=False)))
-    return "\n".join(lines)
+    body = "".join(json.dumps({"type": "function", "function": _fn(t)}, ensure_ascii=False) + "\n" for t in tools)
+    return _TOOLS_HEAD + body + _TOOLS_TAIL
 
 
 def _json_args(v):
-    # OpenAI arguments come as a JSON string; accept dict too. Return a parsed object.
-    if isinstance(v, (dict, list)):
+    if isinstance(v, dict):
         return v
     try:
-        return json.loads(v)
+        v = json.loads(v)
     except (TypeError, ValueError):
         return {}
+    return v if isinstance(v, dict) else {}
 
 
-def _chat_to_prompt(messages, tools=None):
-    # Qwen4 chat template: control tokens <|im_start|>/<|im_end|>.
-    # Adjust if the GGUF ships an official chat_template.
-    parts = []
-    # Stable tool block first: identical bytes every turn -> the daemon keeps it in the
-    # KV cache and only prefills the new tail (the growing part), not the whole context.
-    tb = _render_tools(tools)
-    if tb:
-        parts.append("<|im_start|>system\n%s<|im_end|>\n" % tb)
-    for m in messages:
-        role = m.get("role", "user")
-        c = _text(m.get("content", ""))
-        if role == "tool":
-            # tool result: feed it back as a tool message so the next turn sees the output.
-            parts.append("<|im_start|>tool\n%s<|im_end|>\n" % c)
-            continue
-        if _KEEP_THINK and role == "assistant" and "<think>" not in c:
-            c = _RAW.get(c.strip(), c)   # ripristina il ragionamento: prefisso identico ai token gia' nel daemon
-        # assistant tool_calls -> render them as the <tool_call> the model would have emitted,
-        # so the history stays byte-stable and the prefill prefix is preserved.
-        if role == "assistant" and m.get("tool_calls"):
-            calls = "".join('<tool_call>%s</tool_call>\n' % json.dumps(
-                {"name": tc.get("function", {}).get("name", ""),
-                 "arguments": _json_args(tc.get("function", {}).get("arguments", "{}"))},
-                ensure_ascii=False) for tc in m["tool_calls"])
-            c = (c + "\n" if c else "") + calls
-        parts.append("<|im_start|>%s\n%s<|im_end|>\n" % (role, c))
-    parts.append("<|im_start|>assistant\n")
-    return "".join(parts)
-
-
-def _extract_tool_calls(text):
-    # Parse <tool_call>{"name":..,"arguments":{..}}</tool_call> from the model output.
-    out = []
-    for m in re.finditer(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", text, re.DOTALL):
-        try:
-            obj = json.loads(m.group(1))
-        except ValueError:
-            continue
-        name = obj.get("name", "")
-        if not name:
-            continue
-        args = obj.get("arguments", {})
-        if not isinstance(args, str):
-            args = json.dumps(args, ensure_ascii=False)
-        out.append({"id": "call_" + uuid.uuid4().hex[:8], "type": "function",
-                    "function": {"name": name, "arguments": args}})
+def _render_calls(calls):
+    out = ""
+    for tc in calls or []:
+        f = _fn(tc)
+        out += "<tool_call>\n<function=%s>\n" % f.get("name", "")
+        for k, v in _json_args(f.get("arguments", "{}")).items():
+            v = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+            out += "<parameter=%s>\n%s\n</parameter>\n" % (k, v)
+        out += "</function>\n</tool_call>"
     return out
 
 
-def _strip_tool_calls(text):
-    # Remove the tool-call markers from the visible content (the UI shows tool_calls separately).
-    return re.sub(r"<tool_call>.*?</tool_call>", "", text, flags=re.DOTALL).strip()
+def _head(prompt):
+    # come finisce il prompt: il testo generato comincia subito dopo
+    return "<think>" if prompt.endswith("<think>") else "<think></think>" if prompt.endswith("<think></think>") else ""
 
 
-def _partial_open_len(buf, start):
-    # Length of a trailing fragment of buf that is a strict prefix of OPEN (a split marker).
-    # The streaming filter holds it back so a <tool_call> broken across deltas is not shown.
-    OPEN = "<tool_call>"
-    for k in range(min(len(OPEN) - 1, len(buf) - start), 0, -1):
-        if buf[len(buf) - k:] == OPEN[:k]:
+def _remember(prompt, raw, content, calls):
+    # Salva il turno assistant IDENTICO a quello generato (spazi inclusi): al turno dopo il prompt lo riproduce
+    # byte per byte, cosi' il daemon riusa il prefisso (stato + KV) invece di rifare il prefill di ragionamento e risposta.
+    if not _KEEP_THINK:
+        return
+    k = (content.strip(), _render_calls(calls))
+    _RAW.pop(k, None)
+    _RAW[k] = _head(prompt) + raw
+    while len(_RAW) > 256:
+        _RAW.popitem(last=False)
+
+
+def _chat_to_prompt(messages, tools=None, effort="high"):
+    tb = _render_tools(tools)
+    parts = ["<|im_start|>system\nReasoning effort is set to %s.%s<|im_end|>\n" % (effort, "\n\n" + tb if tb else "")]
+    for m in messages:
+        role = m.get("role", "user")
+        role = "system" if role == "developer" else role
+        c = _text(m.get("content", ""))
+        if role == "tool":
+            parts.append("<|im_start|>tool\n%s\n<|im_end|>\n" % c)
+        elif role == "assistant":
+            r = m.get("reasoning_content") or m.get("reasoning") or ""
+            if "</think>" in c:
+                r, c = c.split("</think>", 1)
+                r = r.replace("<think>", "")
+            c = c.strip()
+            calls = _render_calls(m.get("tool_calls"))
+            saved = _RAW.get((c, calls)) if _KEEP_THINK else None
+            if saved is not None:   # esattamente quello che il modello aveva generato
+                parts.append("<|im_start|>assistant\n%s<|im_end|>\n" % saved)
+            else:
+                parts.append("<|im_start|>assistant\n<think>%s</think>%s%s<|im_end|>\n" % (r.strip(), c, calls))
+        else:
+            parts.append("<|im_start|>%s\n%s<|im_end|>\n" % (role, c))
+    parts.append("<|im_start|>assistant\n<think>" + ("</think>" if effort == "off" else ""))
+    return "".join(parts)
+
+
+def _parse_args(body, schema):
+    props = (schema or {}).get("properties", {})
+    args = {}
+    for k, v in _PARAM_RE.findall(body):
+        t = props.get(k, {}).get("type")
+        types = t if isinstance(t, list) else [t]
+        if "string" not in types or v == "null" and "null" in types:
+            try:
+                v = json.loads(v)
+            except ValueError:
+                pass
+        args[k] = v
+    return args
+
+
+def _extract_tool_calls(text, tools):
+    # Ritorna (testo_visibile, tool_calls). Solo funzioni dichiarate nella richiesta; il resto rimane testo.
+    schemas = {_fn(t).get("name"): _fn(t).get("parameters") for t in tools or []}
+    calls = []
+
+    def add(name, args):
+        calls.append({"id": "call_" + uuid.uuid4().hex[:8], "type": "function",
+                      "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}})
+        return ""
+
+    def xml(m):
+        name = m.group(1).strip()
+        return add(name, _parse_args(m.group(2), schemas[name])) if name in schemas else m.group(0)
+
+    def hermes(m):   # ripiego: il modello ha scritto JSON invece di XML
+        try:
+            o = json.loads(m.group(1))
+        except ValueError:
+            return m.group(0)
+        return add(o["name"], _json_args(o.get("arguments", {}))) if o.get("name") in schemas else m.group(0)
+
+    if schemas:
+        text = _FN_RE.sub(xml, text)
+        text = re.sub(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", hermes, text, flags=re.DOTALL)
+    return text.strip(), calls
+
+
+def _hold(s, marks):
+    # lunghezza della coda di s che potrebbe essere l'inizio di un marker
+    for k in range(max(len(m) for m in marks) - 1, 0, -1):
+        if any(len(s) >= k and s.endswith(m[:k]) for m in marks if len(m) > k):
             return k
     return 0
+
+
+def _split(raw, thinking, tools, final):
+    # (ragionamento, contenuto) mostrabili finora
+    r, c = "", raw
+    if thinking:
+        i = raw.find("</think>")
+        if i < 0:
+            return raw[:len(raw) - (0 if final else _hold(raw, ("</think>",)))].lstrip(), ""
+        r, c = raw[:i].lstrip(), raw[i + len("</think>"):]
+    if tools:
+        cut = [i for i in (c.find(m) for m in _MARKS) if i >= 0]
+        if cut:
+            c = c[:min(cut)]
+        elif not final:
+            c = c[:len(c) - _hold(c, _MARKS)]
+    return r, c.lstrip()
+
+
+def _result(raw, thinking, tools, finished=True):
+    if tools is None:                  # /v1/completions: testo grezzo, intatto
+        return "", raw, []
+    r, c = "", raw
+    if thinking and "</think>" in raw:
+        r, c = raw.split("</think>", 1)
+    elif thinking and not finished:    # troncato dentro il ragionamento
+        r, c = raw, ""
+    c, calls = _extract_tool_calls(c, tools)
+    return r.strip(), c, calls
 
 
 class _Stop:
@@ -405,7 +459,7 @@ def _opts(body):
     extra = {k: body[k] for k in _SAMPLING if _FWD and body.get(k) is not None}
     # tools: pass through to _chat_to_prompt so the stable block is byte-identical every turn.
     tools = body.get("tools") or []
-    if not isinstance(tools, list):
+    if not isinstance(tools, list) or body.get("tool_choice") == "none":
         tools = []
     return mt, temp, _stops(body.get("stop")), extra, tools
 
@@ -440,14 +494,17 @@ async def _complete(prompt, mt, temp, stops, extra, tools=None):
             return {"text": "ERR: " + str(e), "finish": "error", "tool_calls": [], "usage": _usage(0, 0.0, 0.0)}
     st = _Stop(stops)
     raw = st.feed(res.get("text", "")) + st.flush()
-    _remember(raw)
     finish = "stop" if st.hit else _finish(res.get("finish_reason"))
-    tool_calls = _extract_tool_calls(raw)
-    text = _strip_tool_calls(raw)
+    thinking = prompt.endswith("<think>")
+    reasoning, text, tool_calls = _result(raw, thinking, tools, finish != "length")
+    if tools is not None:
+        _remember(prompt, raw, text, tool_calls)
+    if tool_calls:
+        finish = "tool_calls"
     pf = res.get("prefill_ms", 0.0)
     _log("complete finish=%s tokens=%d prefill_ms=%.1f decode_ms=%.1f tool_calls=%d"
         % (finish, res.get("tokens", 0), pf, res.get("decode_ms", 0.0), len(tool_calls)))
-    return {"text": text, "finish": finish, "tool_calls": tool_calls,
+    return {"text": text, "reasoning": reasoning, "finish": finish, "tool_calls": tool_calls,
             "usage": _usage(res.get("tokens", 0), pf, res.get("decode_ms", 0.0))}
 
 
@@ -464,41 +521,19 @@ async def _stream(prompt, mt, temp, stops, extra, tools=None):
         st = _Stop(stops)
         final = None
         n = 0
-        acc = []
-        # Tool-call filter: the model emits <tool_call>{...}</tool_call> inline. Suppress those
-        # bytes from the visible content stream (hold back a partial marker), and collect the
-        # full raw so we can parse the calls at the end and emit them as a structured delta.
         raw = ""
-        in_call = False
-        hold = ""
-        OPEN, CLOSE = "<tool_call>", "</tool_call>"
-        def emit_content(s):
-            # feed through the tool-call state machine; return only visible content
-            nonlocal raw, in_call, hold
-            raw += s
-            buf = hold + s
-            out = ""
-            i = 0
-            while i < len(buf):
-                if in_call:
-                    j = buf.find(CLOSE, i)
-                    if j < 0:
-                        i = len(buf); break
-                    i = j + len(CLOSE); in_call = False
-                else:
-                    j = buf.find(OPEN, i)
-                    if j < 0:
-                        # keep a possible partial OPEN at the tail in hold
-                        k = _partial_open_len(buf, i)
-                        out += buf[i:len(buf) - k] if k else buf[i:]
-                        hold = buf[len(buf) - k:] if k else ""
-                        i = len(buf)
-                    else:
-                        out += buf[i:j]
-                        i = j + len(OPEN); in_call = True
-            if not in_call and not hold:
-                pass
+        thinking = prompt.endswith("<think>")
+        sent = {"reasoning_content": 0, "content": 0}
+
+        def deltas(last=False):
+            r, c = _split(raw, thinking, tools, last)
+            out = []
+            for key, val in (("reasoning_content", r), ("content", c)):
+                if len(val) > sent[key]:
+                    out.append(_chunk(cid, [{"index": 0, "delta": {key: val[sent[key]:]}, "finish_reason": None}]))
+                    sent[key] = len(val)
             return out
+
         while True:
             obj = await run_in_threadpool(next, it, None)
             if obj is None:
@@ -509,33 +544,26 @@ async def _stream(prompt, mt, temp, stops, extra, tools=None):
                 final = obj
                 break
             n += 1
-            piece = st.feed(obj.get("delta", ""))
-            if piece:
-                acc.append(piece)
-                vis = emit_content(piece)
-                if vis:
-                    yield _chunk(cid, [{"index": 0, "delta": {"content": vis}, "finish_reason": None}])
+            raw += st.feed(obj.get("delta", ""))
+            for ch in deltas():
+                yield ch
             if st.hit:
                 break
-        tail = st.flush()
-        if tail:
-            acc.append(tail)
-            vis = emit_content(tail)
-            if vis:
-                yield _chunk(cid, [{"index": 0, "delta": {"content": vis}, "finish_reason": None}])
-        # flush any held-back non-call tail
-        if hold and not in_call:
-            yield _chunk(cid, [{"index": 0, "delta": {"content": hold}, "finish_reason": None}])
-        _remember("".join(acc))
+        raw += st.flush()
+        for ch in deltas(True):
+            yield ch
         f = final or {}
         fin = "stop" if st.hit else _finish(f.get("finish_reason"))
-        tool_calls = _extract_tool_calls(raw)
+        reasoning, text, tool_calls = _result(raw, thinking, tools, fin != "length")
+        _remember(prompt, raw, text, tool_calls)
+        # testo trattenuto per un marker che poi non era una chiamata valida: non perderlo
+        shown = _split(raw, thinking, tools, True)[1]
+        if not tool_calls and len(text) > len(shown):
+            yield _chunk(cid, [{"index": 0, "delta": {"content": text[len(shown):]}, "finish_reason": None}])
         if tool_calls:
-            # OpenAI streams tool_calls as delta fragments; emit them whole in one chunk.
+            fin = "tool_calls"
             yield _chunk(cid, [{"index": 0, "delta": {"tool_calls": [
-                {"index": i, "id": tc["id"], "type": "function",
-                 "function": {"name": tc["function"]["name"], "arguments": tc["function"]["arguments"]}}
-                for i, tc in enumerate(tool_calls)], "finish_reason": None}}])
+                dict(tc, index=i) for i, tc in enumerate(tool_calls)]}, "finish_reason": None}])
         yield _chunk(cid, [{"index": 0, "delta": {}, "finish_reason": fin}])
         yield _chunk(cid, [], usage=_usage(f.get("tokens", n), f.get("prefill_ms", 0.0), f.get("decode_ms", 0.0)))
         yield "data: [DONE]\n\n"
@@ -619,13 +647,23 @@ async def chat(request: Request):
     mt, temp, stops, extra, tools = _opts(body)
     # tools go through _chat_to_prompt: the block is byte-stable -> the daemon keeps it in
     # the KV cache and only prefills the new tail, not the whole growing context.
-    prompt = _chat_to_prompt(body.get("messages", []), tools)
+    kw = body.get("chat_template_kwargs") or {}
+    effort = body.get("reasoning_effort") or kw.get("reasoning_effort") or "high"
+    if kw.get("enable_thinking") is False or effort in ("off", "none"):
+        effort = "off"
+    elif effort not in ("low", "high", "xhigh"):
+        effort = "high"
+    prompt = _chat_to_prompt(body.get("messages", []), tools, effort)
     if body.get("stream"):
         return StreamingResponse(_stream(prompt, mt, temp, stops, extra, tools),
                                  media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
     r = await _complete(prompt, mt, temp, stops, extra, tools)
+    if r["finish"] == "error":   # es. prompt piu' lungo di Q4_CTX: errore HTTP, non una finta risposta
+        return JSONResponse({"error": {"message": r["text"], "type": "server_error"}}, status_code=500)
     msg = {"role": "assistant", "content": r["text"]}
+    if r.get("reasoning"):
+        msg["reasoning_content"] = r["reasoning"]
     if r.get("tool_calls"):
         msg["tool_calls"] = r["tool_calls"]
     return {"id": "chatcmpl-" + uuid.uuid4().hex[:16], "object": "chat.completion",

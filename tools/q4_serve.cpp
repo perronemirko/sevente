@@ -403,6 +403,10 @@ int main(int argc, char** argv) {
             }
             ckpts.push_back(std::move(c));
         };
+        // Prefill batched: di default come prima (solo se i checkpoint sono spenti). Q4_BATCH_PREFILL=1 lo forza anche
+        // con i checkpoint, Q4_BATCH_PREFILL=0 lo spegne.
+        const char* bp_env = getenv("Q4_BATCH_PREFILL");
+        const bool batch_pf = bp_env ? atoi(bp_env) != 0 : !ck_on;
         while (next_request(req_id, line)) {
             auto cancelled = [&]() { return g_cancel_upto.load() >= req_id; };
             std::string prompt; std::vector<int> ids; int max_tokens; double temperature; bool stream = false;
@@ -471,12 +475,32 @@ int main(int argc, char** argv) {
             // ---- Prefill: trunk + (if MTP) warm the draft KV over the SAME accepted prefix ----
             const float* lg = nullptr;
             const auto t_prefill0 = std::chrono::steady_clock::now();
-            // Batched prefill fast path (port from Strata): when MTP warm and checkpoints are
-            // off, process the whole prompt in one batched call (k_matvec_batch per layer).
-            if (!spec && !ck_on && !cancelled()) {
-                const int n_new = n_prompt - (int)reuse;
-                lg = fw.prefill(seq.data() + reuse, n_new, true, 0);
-                for (int i = (int)reuse; i < n_prompt; ++i) fed.push_back(seq[i]);
+            // Prefill batched a blocchi: funziona anche con i checkpoint (ogni blocco si ferma al checkpoint
+            // successivo) e il cancel e' controllato fra un blocco e l'altro. Con spec (MTP) resta per token,
+            // perche' serve anche il warm del draft.
+            if (batch_pf && !spec && !cancelled()) {
+                const int CS = 256;
+                auto t_last = t_prefill0;
+                int i_last = (int)reuse;
+                int i = (int)reuse;
+                while (i < n_prompt && !cancelled()) {
+                    int stop = n_prompt;
+                    if (ck_on) stop = std::min(stop, (i / ck_every + 1) * ck_every);   // prossimo checkpoint
+                    const int n = std::min(stop - i, CS);
+                    const bool last = (i + n == n_prompt);
+                    const float* l = fw.prefill(seq.data() + i, n, last, CS);
+                    for (int k = 0; k < n; ++k) fed.push_back(seq[i + k]);
+                    if (last) lg = l;
+                    i += n;
+                    if (ck_on && i % ck_every == 0 && i < n_prompt) ck_save(i);
+                    const auto now = std::chrono::steady_clock::now();
+                    const double dt = std::chrono::duration<double>(now - t_last).count();
+                    if (dt >= 1.0) {
+                        fprintf(stderr, "[prefill] %d/%d (%.1f%%) inst=%.0f tok/s\n", i, n_prompt, 100.0 * i / n_prompt, (i - i_last) / dt);
+                        fflush(stderr);
+                        t_last = now; i_last = i;
+                    }
+                }
             } else {
             auto t_last = t_prefill0;
             int i_last = (int)reuse;
