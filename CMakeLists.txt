@@ -122,7 +122,7 @@ target_compile_options(q4adaptive PRIVATE
 
 # Collega il runtime al server CUDA soltanto quando il target esiste
 if(Q4_CUDA)
-    target_link_libraries(q4_serve_cuda PRIVATE q4adaptive)
+    target_link_libraries(q4_serve_cuda q4adaptive)
 endif()
 # Adaptive Runtime tests
 enable_testing()
