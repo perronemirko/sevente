@@ -6,7 +6,7 @@
 // forward_cuda.h - forward GPU RESIDENTE (un token alla volta, come CpuForward): attivazioni, stati DeltaNet,
 // KV cache e routing MoE restano sul device; l'unico sync per token e' la copia dei logits. I pesi non-esperti stanno
 // in VRAM; gli esperti dei primi N layer in VRAM, gli altri in memoria host pinned+mappata letta via PCIe (zero-copy).
-// Stessa interfaccia di CpuForward (senza MTP). Contesto <= 2048 (attention densa, come CpuForward). 
+// Stessa interfaccia di CpuForward (senza MTP). Contesto <= 2048 (attention densa, come CpuForward).
 #pragma once
 #include <cstdint>
 #include <functional>
@@ -54,7 +54,15 @@ public:
     bool restore_state(int n);
     // Checkpoint dello stato ricorrente su host (piu' checkpoint, anche a posizioni diverse). La KV cache e' posizionale e non
     // si copia: dopo state_put basta che le posizioni < pos contengano la KV degli stessi token.
-    struct StateBlob { std::vector<float> data; int pos = -1, mtp_pos = 0; long long prev1 = -1, prev2 = -1; };
+
+struct StateBlob {
+    std::vector<float> data;
+    int pos = -1, mtp_pos = 0;
+    long long prev1 = -1, prev2 = -1;
+    std::vector<float> qsa_raw, qsa_pool;
+    int qsa_max_ctx = 0, qsa_idx_dim = 0, qsa_kpool = 0;
+};
+
     size_t state_bytes() const;               // dimensione di un blob in byte; 0 se non supportato (Q4_QSA=1)
     bool state_get(StateBlob& out);           // copia lo stato dal device (e' un sync)
     bool state_put(const StateBlob& in);      // lo riporta sul device e ripristina pos

@@ -97,3 +97,50 @@ if(Q4_CUDA)
   target_compile_definitions(q4_experts_cuda PRIVATE Q4_GPU_FULL)
   target_link_libraries(q4_experts_cuda q4gpu)
 endif()
+# Adaptive Runtime - compilazione indipendente dal backend CUDA
+add_library(q4adaptive STATIC
+    src/adaptive_runtime/hardware_profiler.cpp
+    src/adaptive_runtime/adaptive_config.cpp
+    src/adaptive_runtime/memory_planner.cpp
+    src/adaptive_runtime/pcie_scheduler.cpp
+    src/adaptive_runtime/checkpoint_manager.cpp
+    src/adaptive_runtime/adaptive_runtime.cpp
+)
+
+set_target_properties(q4adaptive PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+
+target_include_directories(q4adaptive PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_compile_options(q4adaptive PRIVATE
+    -Wall -Wextra -Wpedantic
+)
+
+# Collega il runtime al server CUDA soltanto quando il target esiste
+if(Q4_CUDA)
+    target_link_libraries(q4_serve_cuda PRIVATE q4adaptive)
+endif()
+# Adaptive Runtime tests
+enable_testing()
+
+add_executable(test_adaptive_runtime
+    tests/test_adaptive_runtime.cpp
+)
+
+set_target_properties(test_adaptive_runtime PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+)
+
+target_link_libraries(test_adaptive_runtime
+    PRIVATE q4adaptive
+)
+
+add_test(
+    NAME adaptive_runtime
+    COMMAND test_adaptive_runtime
+)
