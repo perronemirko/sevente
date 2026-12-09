@@ -384,25 +384,84 @@ int main(int argc, char** argv) {
         const char* ck_e2 = getenv("Q4_CKPT_MB");
         const int ck_every = ck_e1 ? atoi(ck_e1) : 2048;
         const size_t ck_budget = (size_t)((ck_e2 ? atof(ck_e2) : 2048.0) * 1048576.0);
-        const size_t ck_bytes = fw.state_bytes();
-        const bool ck_on = ck_every > 0 && ck_bytes > 0;
-        const size_t ck_max = ck_on ? std::max<size_t>(2, ck_budget / ck_bytes) : 0;
-        if (ck_on) fprintf(stderr, "[ckpt] ogni %d token, %.1f MB l'uno, max %zu in RAM\n", ck_every, ck_bytes / 1048576.0, ck_max);
-        else fprintf(stderr, "[ckpt] spenti (Q4_CKPT_EVERY=%d, stato=%zu byte)\n", ck_every, ck_bytes);
-        auto ck_save = [&](int at) {
-            for (const Ckpt& c : ckpts) if (c.pos == at) return;
-            Ckpt c; c.pos = at;
-            bool ok = false;
-            try { ok = fw.state_get(c.b); }
-            catch (const std::exception& e) { fprintf(stderr, "[ckpt] non salvato: %s\n", e.what()); }
-            if (!ok) return;
-            if (ckpts.size() >= ck_max) {   // pieno: via il piu' vecchio (posizione minima)
-                size_t lo = 0;
-                for (size_t k = 1; k < ckpts.size(); ++k) if (ckpts[k].pos < ckpts[lo].pos) lo = k;
-                ckpts.erase(ckpts.begin() + lo);
-            }
-            ckpts.push_back(std::move(c));
+        const size_t ck_base_bytes = fw.state_bytes();
+        const bool ck_on = ck_every > 0 && ck_base_bytes > 0 && ck_budget > 0;
+
+        if (ck_on) {
+            fprintf(stderr,
+                    "[ckpt] ogni %d token, budget dinamico %.1f MB (stato base %.1f MB)\n",
+                    ck_every,
+                    ck_budget / 1048576.0,
+                    ck_base_bytes / 1048576.0);
+        } else {
+            fprintf(stderr,
+                    "[ckpt] spenti (Q4_CKPT_EVERY=%d, stato base=%zu byte, budget=%zu byte)\n",
+                    ck_every, ck_base_bytes, ck_budget);
+        }
+
+        // Stima della memoria realmente occupata da un checkpoint.
+        // capacity() include anche l'eventuale capacità inutilizzata dei vector.
+        auto ck_blob_bytes = [](const StateBlob& b) -> size_t {
+            return sizeof(Ckpt)
+                 + (b.data.capacity()
+                    + b.qsa_raw.capacity()
+                    + b.qsa_pool.capacity()) * sizeof(float);
         };
+
+        auto ck_save = [&](int at) {
+            if (!ck_on) return;
+
+            for (const Ckpt& c : ckpts)
+                if (c.pos == at) return;
+
+            Ckpt c;
+            c.pos = at;
+
+            bool ok = false;
+            try {
+                ok = fw.state_get(c.b);
+            } catch (const std::exception& e) {
+                fprintf(stderr, "[ckpt] non salvato: %s\n", e.what());
+            }
+
+            if (!ok) return;
+
+            const size_t need = ck_blob_bytes(c.b);
+
+            if (need > ck_budget) {
+                fprintf(stderr,
+                        "[ckpt] posizione %d non salvata: %.1f MB oltre il budget di %.1f MB\n",
+                        at, need / 1048576.0, ck_budget / 1048576.0);
+                return;
+            }
+
+            size_t used = 0;
+            for (const Ckpt& old : ckpts)
+                used += ck_blob_bytes(old.b);
+
+            // Evict oldest-first finché il nuovo checkpoint entra nel budget.
+            while (!ckpts.empty() && used > ck_budget - need) {
+                size_t oldest = 0;
+                for (size_t k = 1; k < ckpts.size(); ++k) {
+                    if (ckpts[k].pos < ckpts[oldest].pos)
+                        oldest = k;
+                }
+
+                used -= ck_blob_bytes(ckpts[oldest].b);
+                ckpts.erase(ckpts.begin() + oldest);
+            }
+
+            ckpts.push_back(std::move(c));
+
+            fprintf(stderr,
+                    "[ckpt] salvato pos=%d, %.1f MB, totale %.1f / %.1f MB (%zu snapshot)\n",
+                    at,
+                    need / 1048576.0,
+                    (used + need) / 1048576.0,
+                    ck_budget / 1048576.0,
+                    ckpts.size());
+        };
+
         // Prefill batched: di default come prima (solo se i checkpoint sono spenti). Q4_BATCH_PREFILL=1 lo forza anche
         // con i checkpoint, Q4_BATCH_PREFILL=0 lo spegne.
         const char* bp_env = getenv("Q4_BATCH_PREFILL");
