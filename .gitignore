@@ -20,3 +20,6 @@ memories/
 # python bytecode cache (server/)
 server/__pycache__/
 run.sh
+*.log
+*.bakup
+Testing/
