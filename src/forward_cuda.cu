@@ -1385,6 +1385,520 @@ __global__ void k_mtp_cat(const float* en, const float* hn, float* out, int E, i
     out[i] = j < E ? en[j] : hn[(size_t)s * E + (j - E)];
 }
 
+
+// ================================================================== PREFILL PARALLELO SUI TOKEN
+// Versioni "batched" dei kernel per-token usati da prefill(): un solo lancio per chunk (blockIdx.y / grid.x = token t).
+// Ogni (t, gruppo) esegue ESATTAMENTE la stessa aritmetica del kernel per-token corrispondente (stesso ordine di somma):
+// i risultati sono bit-identici al percorso vecchio, tranne l'attention (softmax online, vedi k_attn_pf).
+// Abilitati da prefill() con Q4_PF_HC / Q4_PF_DN / Q4_PF_ATT (default 1); 0 = percorso per-token originale.
+
+// ---- Stadio 1: hyper-connections / norme. Layout token-major: res/xn/gate [T][hc*E], cur/blk [T][E], inj [T][hc]
+// grid = (groups, T). x,y: [T][groups*n]. Come k_rmsnorm_g per ogni (t, g).
+__global__ void k_rmsnorm_gb(const float* x, const float* w, float* y, int n, int w_stride, float eps) {
+    Q4_DYN_SMEM(float, sh);
+    const int g = blockIdx.x;
+    const size_t base = ((size_t)blockIdx.y * gridDim.x + g) * n;
+    const float* xg = x + base;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) ss += xg[i] * xg[i];
+    ss = block_sum(ss, sh);
+    const float inv = 1.0f / sqrtf(ss / (float)n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        y[base + i] = xg[i] * inv * (w ? w[(size_t)g * w_stride + i] : 1.0f);
+}
+// grid = T. Come k_hc_lo per token: li [T][n_lo+n_inj] -> lo [T][n_lo], inj [T][n_inj]
+__global__ void k_hc_lo_b(const float* li, float* lo, float* inj, int n_lo, int n_inj, float inv_hc) {
+    const size_t t = blockIdx.x;
+    const float* l = li + t * (size_t)(n_lo + n_inj);
+    float* o = lo + t * (size_t)n_lo;
+    float* j = inj + t * (size_t)n_inj;
+    for (int i = threadIdx.x; i < n_lo + n_inj; i += blockDim.x) {
+        const float v = l[i] * inv_hc;
+        if (i < n_lo) o[i] = silu(v);
+        else j[i - n_lo] = v;
+    }
+}
+// grid = (cdiv(E, blockDim), T). Come k_hc_mix per token.
+__global__ void k_hc_mix_b(const float* xn, const float* gate, float* cur, int E, int hc) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= E) return;
+    const size_t t = blockIdx.y;
+    const float* x = xn + t * (size_t)hc * E;
+    const float* gt = gate + t * (size_t)hc * E;
+    float a = 0.0f;
+    for (int s = 0; s < hc; ++s) a += x[(size_t)s * E + d] * sigm(gt[(size_t)s * E + d]);
+    cur[t * (size_t)E + d] = a * (1.0f / (float)hc);
+}
+// grid = (cdiv(E, blockDim), T). Come k_hc_combine per token: res [T][hc*E] += 2*sigm(inj[t][s]) * blk[t][d]
+__global__ void k_hc_combine_b(float* res, const float* blk, const float* inj, int E, int hc) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= E) return;
+    const size_t t = blockIdx.y;
+    float* r = res + t * (size_t)hc * E;
+    const float b = blk[t * (size_t)E + d];
+    const float* ij = inj + t * (size_t)hc;
+    for (int s = 0; s < hc; ++s) r[(size_t)s * E + d] += 2.0f * sigm(ij[s]) * b;
+}
+// grid = (cdiv(E*hc, blockDim), T). res [T][hc*E] = emb [T][E] replicato hc volte.
+__global__ void k_bcast_b(const float* emb, float* res, int E, int hc) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= E * hc) return;
+    const size_t t = blockIdx.y;
+    res[t * (size_t)E * hc + i] = emb[t * (size_t)E + (i % E)];
+}
+
+// ---- Stadio 2: DeltaNet su un chunk di T token
+// grid = T. Come k_dn_gates per token: ba [T][2nv] -> beta,g [T][nv]
+__global__ void k_dn_gates_b(const float* ba, const float* dt_bias, const float* ssm_a, float* beta, float* g, int nv) {
+    const size_t t = blockIdx.x;
+    const float* b = ba + t * (size_t)2 * nv;
+    for (int i = threadIdx.x; i < nv; i += blockDim.x) {
+        beta[t * nv + i] = sigm(b[i]);
+        const float a = b[nv + i] + dt_bias[i];
+        g[t * nv + i] = (a > 20.0f ? a : logf(1.0f + expf(a))) * ssm_a[i];
+    }
+}
+// Conv causale depthwise + silu su T token. Un thread per canale scorre i token in ordine con la finestra (kc-1 colonne
+// PRE-conv) in registri: stessa somma di k_dn_conv (colonne vecchie in ordine crescente, poi quella corrente), poi
+// riscrive lo stato. Richiede kc-1 <= 7. qkv: [T][qkv_stride] (si usano i primi conv_dim), out: [T][conv_dim].
+__global__ void k_dn_conv_b(const float* qkv, const float* cw, float* st, float* out, int conv_dim, int kc, int T, int qkv_stride) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= conv_dim) return;
+    float w[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) w[i] = (i < kc - 1) ? st[(size_t)i * conv_dim + ch] : 0.0f;
+    float c[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) c[i] = (i < kc - 1) ? cw[(size_t)ch * kc + i] : 0.0f;
+    const float clast = cw[(size_t)ch * kc + (kc - 1)];
+    for (int t = 0; t < T; ++t) {
+        const float x = qkv[(size_t)t * qkv_stride + ch];
+        float a = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) if (i < kc - 1) a += c[i] * w[i];
+        a += clast * x;
+        out[(size_t)t * conv_dim + ch] = silu(a);
+#pragma unroll
+        for (int i = 0; i < 7; ++i) if (i < kc - 1) w[i] = (i + 1 < kc - 1) ? w[i + 1] : x;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) if (i < kc - 1) st[(size_t)i * conv_dim + ch] = w[i];
+}
+// grid = (groups, T). Come k_l2norm_g per token; x/y: token t a partire da x + t*stride (in-place ok)
+__global__ void k_l2norm_gb(const float* x, float* y, int n, float eps, int stride) {
+    Q4_DYN_SMEM(float, sh);
+    const size_t off = (size_t)blockIdx.y * stride + (size_t)blockIdx.x * n;
+    const float* xg = x + off;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) ss += xg[i] * xg[i];
+    ss = block_sum(ss, sh);
+    const float inv = 1.0f / sqrtf(ss + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) y[off + i] = xg[i] * inv;
+}
+// Regola delta per T token consecutivi in UN lancio. Le righe j dello stato S[hv][j][:] sono indipendenti tra loro:
+// ogni warp ne possiede una (S/32 elementi per lane, in registri) e la porta avanti per tutti i T token, senza barriere
+// e senza rileggere/riscrivere lo stato dalla memoria a ogni token. Stesso ordine di somma di k_dn_recur (lane stride 32,
+// poi warp_sum). grid = (ceil(S/(blockDim/32)), nv). Richiede S%32==0 e S<=256. conv: [T][conv_stride], g/beta: [T][nv],
+// o: [T][o_stride] (o_stride = nv*S).
+constexpr int kDnMaxM = 8;
+__global__ void k_dn_recur_seq(float* S_state, const float* conv, const float* g, const float* beta, float* o, int nk, int S,
+                               int key_dim, int T, int conv_stride, int nv, int o_stride) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int hv = blockIdx.y, kh = hv % nk;
+    const int j = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (j >= S) return;   // uniforme per warp
+    const int nm = S >> 5;
+    float* row = S_state + ((size_t)hv * S + j) * S;
+    float r[kDnMaxM];
+#pragma unroll
+    for (int m = 0; m < kDnMaxM; ++m) r[m] = (m < nm) ? row[lane + 32 * m] : 0.0f;
+    const float qscale = 1.0f / sqrtf((float)S);
+    for (int t = 0; t < T; ++t) {
+        const float* cv = conv + (size_t)t * conv_stride;
+        const float* qd = cv + (size_t)kh * S;
+        const float* kd = cv + key_dim + (size_t)kh * S;
+        const float* vd = cv + 2 * key_dim + (size_t)hv * S;
+        const float decay = expf(g[(size_t)t * nv + hv]), bt = beta[(size_t)t * nv + hv];
+        float kv = 0.0f;
+#pragma unroll
+        for (int m = 0; m < kDnMaxM; ++m) {
+            if (m < nm) {
+                const float rr = r[m] * decay;
+                r[m] = rr;
+                kv += rr * kd[lane + 32 * m];
+            }
+        }
+        kv = warp_sum(kv);
+        const float d = (vd[j] - kv) * bt;
+        float a = 0.0f;
+#pragma unroll
+        for (int m = 0; m < kDnMaxM; ++m) {
+            if (m < nm) {
+                const float rr = r[m] + d * kd[lane + 32 * m];
+                r[m] = rr;
+                a += rr * qd[lane + 32 * m];
+            }
+        }
+        a = warp_sum(a);
+        if (lane == 0) o[(size_t)t * o_stride + (size_t)hv * S + j] = a * qscale;
+    }
+#pragma unroll
+    for (int m = 0; m < kDnMaxM; ++m) if (m < nm) row[lane + 32 * m] = r[m];
+}
+// grid = (nv, T). Come k_dn_norm per token: o [T][o_stride], z [T][z_stride] (z gia' offsettato), fin [T][o_stride]
+__global__ void k_dn_norm_b(const float* o, const float* z, const float* w, float* fin, int S, float eps, int o_stride, int z_stride) {
+    Q4_DYN_SMEM(float, sh);
+    const int hv = blockIdx.x;
+    const size_t t = blockIdx.y;
+    const float* oh = o + t * o_stride + (size_t)hv * S;
+    const float* zh = z + t * z_stride + (size_t)hv * S;
+    float* fh = fin + t * o_stride + (size_t)hv * S;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < S; i += blockDim.x) ss += oh[i] * oh[i];
+    ss = block_sum(ss, sh);
+    const float inv = 1.0f / sqrtf(ss / (float)S + eps);
+    for (int j = threadIdx.x; j < S; j += blockDim.x) fh[j] = oh[j] * inv * w[j] * sigm(zh[j]);
+}
+
+// ---- Stadio 3: full attention su un chunk
+// prep batched (F32): grid = (nh + nkv, T). Come k_attn_prep al token t (posizione pos0 + t). qf [T][2*nh*Dh], kraw/vraw
+// [T][kvd], q_out/gate_out [T][nh*Dh]. smem: (Dh + 32) float
+__global__ void k_attn_prep_b(const float* qf, const float* kraw, const float* vraw, const float* qnw, const float* knw,
+                              float* q_out, float* gate_out, float* kcache, float* vcache, int nh, int Dh, int kvd, int rd,
+                              int pos0, float base, float eps) {
+    Q4_DYN_SMEM(float, sm);
+    const int t = blockIdx.y;
+    const int pos = pos0 + t;
+    qf += (size_t)t * 2 * nh * Dh;
+    kraw += (size_t)t * kvd;
+    vraw += (size_t)t * kvd;
+    q_out += (size_t)t * nh * Dh;
+    gate_out += (size_t)t * nh * Dh;
+    float* vec = sm;
+    float* red = sm + Dh;
+    const int b = blockIdx.x;
+    const float* src;
+    const float* w;
+    float* dst;
+    if (b < nh) {
+        src = qf + (size_t)b * 2 * Dh;
+        w = qnw;
+        dst = q_out + (size_t)b * Dh;
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) gate_out[(size_t)b * Dh + d] = src[Dh + d];
+    } else {
+        const int kh = b - nh;
+        src = kraw + (size_t)kh * Dh;
+        w = knw;
+        dst = kcache + (size_t)pos * kvd + (size_t)kh * Dh;
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) vcache[(size_t)pos * kvd + (size_t)kh * Dh + d] = vraw[(size_t)kh * Dh + d];
+    }
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) ss += src[d] * src[d];
+    ss = block_sum(ss, red);
+    const float inv = 1.0f / sqrtf(ss / (float)Dh + eps);
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) vec[d] = src[d] * inv * w[d];
+    __syncthreads();
+    const int half = rd / 2;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+        if (d < half) {
+            const float th = (float)pos * powf(base, -2.0f * (float)d / (float)rd);
+            const float c = cosf(th), s = sinf(th);
+            dst[d] = vec[d] * c - vec[d + half] * s;
+        } else if (d < rd) {
+            const int i = d - half;
+            const float th = (float)pos * powf(base, -2.0f * (float)i / (float)rd);
+            const float c = cosf(th), s = sinf(th);
+            dst[d] = vec[i] * s + vec[d] * c;
+        } else {
+            dst[d] = vec[d];
+        }
+    }
+}
+// prep batched (KV Q8): come k_attn_prep_q8 al token t. smem: 2*Dh + 32 float
+__global__ void k_attn_prep_q8_b(const float* qf, const float* kraw, const float* vraw, const float* qnw, const float* knw,
+                                 float* q_out, float* gate_out, uint8_t* kq, uint8_t* vq, int nh, int Dh, int kvd, int rd,
+                                 int pos0, float base, float eps, int nkv, int seg) {
+    Q4_DYN_SMEM(float, sm);
+    const int t = blockIdx.y;
+    const int pos = pos0 + t;
+    qf += (size_t)t * 2 * nh * Dh;
+    kraw += (size_t)t * kvd;
+    vraw += (size_t)t * kvd;
+    q_out += (size_t)t * nh * Dh;
+    gate_out += (size_t)t * nh * Dh;
+    float* vec = sm;
+    float* vbuf = sm + Dh;
+    float* red = sm + 2 * Dh;
+    const int b = blockIdx.x;
+    const float* src;
+    const float* w;
+    if (b < nh) {
+        src = qf + (size_t)b * 2 * Dh;
+        w = qnw;
+        float* dst = q_out + (size_t)b * Dh;
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) gate_out[(size_t)b * Dh + d] = src[Dh + d];
+        float ss = 0.0f;
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) ss += src[d] * src[d];
+        ss = block_sum(ss, red);
+        const float inv = 1.0f / sqrtf(ss / (float)Dh + eps);
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) vec[d] = src[d] * inv * w[d];
+        __syncthreads();
+        const int half = rd / 2;
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+            if (d < half) {
+                const float th = (float)pos * powf(base, -2.0f * (float)d / (float)rd);
+                const float c = cosf(th), s = sinf(th);
+                dst[d] = vec[d] * c - vec[d + half] * s;
+            } else if (d < rd) {
+                const int i = d - half;
+                const float th = (float)pos * powf(base, -2.0f * (float)i / (float)rd);
+                const float c = cosf(th), s = sinf(th);
+                dst[d] = vec[i] * s + vec[d] * c;
+            } else {
+                dst[d] = vec[d];
+            }
+        }
+        return;
+    }
+    const int kh = b - nh;
+    src = kraw + (size_t)kh * Dh;
+    w = knw;
+    {
+        float ss = 0.0f;
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) ss += src[d] * src[d];
+        ss = block_sum(ss, red);
+        const float inv = 1.0f / sqrtf(ss / (float)Dh + eps);
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) vec[d] = src[d] * inv * w[d];
+    }
+    __syncthreads();
+    {
+        const int half = rd / 2;
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+            if (d < half) {
+                const float th = (float)pos * powf(base, -2.0f * (float)d / (float)rd);
+                const float c = cosf(th), s = sinf(th);
+                vbuf[d] = vec[d] * c - vec[d + half] * s;
+            } else if (d < rd) {
+                const int i = d - half;
+                const float th = (float)pos * powf(base, -2.0f * (float)i / (float)rd);
+                const float c = cosf(th), s = sinf(th);
+                vbuf[d] = vec[i] * s + vec[d] * c;
+            } else {
+                vbuf[d] = vec[d];
+            }
+        }
+    }
+    __syncthreads();
+    quant_seg(vbuf, kq + ((size_t)pos * nkv + kh) * seg, red, Dh);
+    const float* vr = vraw + (size_t)kh * Dh;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) vec[d] = vr[d];
+    __syncthreads();
+    quant_seg(vec, vq + ((size_t)pos * nkv + kh) * seg, red, Dh);
+}
+
+// Attention causale di prefill, tutti i token del chunk in un lancio. Un blocco = (kv-head, token): le G = nh/nkv teste
+// query che condividono quel kv-head (GQA) leggono ogni riga K/V UNA volta sola (convertita una volta) invece di G volte.
+// Softmax online (max/somma correnti per testa), nessuno scratch split-K per token. Token t -> posizione pos0 + t, vede le
+// chiavi [0..pos0+t]. Richiede G<=kMaxG, Dh%4==0. q/gate/out: [T][nh*Dh]; la testa h = kh*G + g.
+// grid = (nkv, T). smem: G*(tile + 2*Dh) + 32 float.
+constexpr int kMaxG = 8;
+__global__ void k_attn_pf(const float* q, const float* kcache, const float* vcache, const float* gate, float* out,
+                          int nh, int nkv, int Dh, int kvd, int pos0, int tile, float scale) {
+    Q4_DYN_SMEM(float, sm);
+    const int G = nh / nkv;
+    const int kh = blockIdx.x, t = blockIdx.y;
+    const int pos = pos0 + t;
+    float* sc = sm;               // [G][tile]
+    float* qs = sm + G * tile;    // [G][Dh]
+    float* acc = qs + G * Dh;     // [G][Dh]
+    float* red = acc + G * Dh;    // [32]
+    const size_t tok = (size_t)t * nh * Dh;
+    for (int i = threadIdx.x; i < G * Dh; i += blockDim.x) { qs[i] = q[tok + (size_t)kh * G * Dh + i]; acc[i] = 0.0f; }
+    __syncthreads();
+    float m_run[kMaxG], l_run[kMaxG];
+#pragma unroll
+    for (int g = 0; g < kMaxG; ++g) { m_run[g] = -1e30f; l_run[g] = 0.0f; }
+    for (int t0 = 0; t0 <= pos; t0 += tile) {
+        const int n = (pos + 1 - t0 < tile) ? (pos + 1 - t0) : tile;
+        float mx[kMaxG];
+#pragma unroll
+        for (int g = 0; g < kMaxG; ++g) mx[g] = -1e30f;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            const float4* kt4 = (const float4*)(kcache + (size_t)(t0 + i) * kvd + (size_t)kh * Dh);
+            float a[kMaxG];
+#pragma unroll
+            for (int g = 0; g < kMaxG; ++g) a[g] = 0.0f;
+            for (int d4 = 0; d4 < (Dh >> 2); ++d4) {
+                const float4 kv4 = kt4[d4];
+                const float kvv[4] = {kv4.x, kv4.y, kv4.z, kv4.w};
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+#pragma unroll
+                    for (int g = 0; g < kMaxG; ++g)
+                        if (g < G) a[g] += qs[g * Dh + 4 * d4 + k] * kvv[k];
+                }
+            }
+#pragma unroll
+            for (int g = 0; g < kMaxG; ++g) {
+                if (g < G) {
+                    const float s = a[g] * scale;
+                    sc[g * tile + i] = s;
+                    mx[g] = fmaxf(mx[g], s);
+                }
+            }
+        }
+        float m_new[kMaxG], corr[kMaxG], sum[kMaxG];
+#pragma unroll
+        for (int g = 0; g < kMaxG; ++g) {
+            sum[g] = 0.0f;
+            if (g < G) {
+                mx[g] = block_max(mx[g], red);
+                m_new[g] = fmaxf(m_run[g], mx[g]);
+                corr[g] = expf(m_run[g] - m_new[g]);
+            } else {
+                m_new[g] = 0.0f; corr[g] = 0.0f;
+            }
+        }
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+#pragma unroll
+            for (int g = 0; g < kMaxG; ++g) {
+                if (g < G) {
+                    const float e = expf(sc[g * tile + i] - m_new[g]);
+                    sc[g * tile + i] = e;
+                    sum[g] += e;
+                }
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < kMaxG; ++g) if (g < G) sum[g] = block_sum(sum[g], red);
+        __syncthreads();
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+            float a[kMaxG];
+#pragma unroll
+            for (int g = 0; g < kMaxG; ++g) a[g] = (g < G) ? acc[g * Dh + d] * corr[g] : 0.0f;
+            for (int j = 0; j < n; ++j) {
+                const float v = vcache[(size_t)(t0 + j) * kvd + (size_t)kh * Dh + d];
+#pragma unroll
+                for (int g = 0; g < kMaxG; ++g) if (g < G) a[g] += sc[g * tile + j] * v;
+            }
+#pragma unroll
+            for (int g = 0; g < kMaxG; ++g) if (g < G) acc[g * Dh + d] = a[g];
+        }
+#pragma unroll
+        for (int g = 0; g < kMaxG; ++g) if (g < G) { l_run[g] = l_run[g] * corr[g] + sum[g]; m_run[g] = m_new[g]; }
+        __syncthreads();
+    }
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+#pragma unroll
+        for (int g = 0; g < kMaxG; ++g) {
+            if (g < G) {
+                const size_t o = tok + (size_t)(kh * G + g) * Dh + d;
+                out[o] = acc[g * Dh + d] * (1.0f / l_run[g]) * sigm(gate[o]);
+            }
+        }
+    }
+}
+// come k_attn_pf con la cache quantizzata Q8 (seg = Dh + 4 byte: [float scale][int8 q[Dh]]). Richiede seg%4==0.
+__global__ void k_attn_pf_q8(const float* q, const uint8_t* kq, const uint8_t* vq, const float* gate, float* out,
+                             int nh, int nkv, int Dh, int pos0, int tile, float scale, int seg) {
+    Q4_DYN_SMEM(float, sm);
+    const int G = nh / nkv;
+    const int kh = blockIdx.x, t = blockIdx.y;
+    const int pos = pos0 + t;
+    float* sc = sm;
+    float* qs = sm + G * tile;
+    float* acc = qs + G * Dh;
+    float* red = acc + G * Dh;
+    const size_t tok = (size_t)t * nh * Dh;
+    for (int i = threadIdx.x; i < G * Dh; i += blockDim.x) { qs[i] = q[tok + (size_t)kh * G * Dh + i]; acc[i] = 0.0f; }
+    __syncthreads();
+    float m_run[kMaxG], l_run[kMaxG];
+#pragma unroll
+    for (int g = 0; g < kMaxG; ++g) { m_run[g] = -1e30f; l_run[g] = 0.0f; }
+    for (int t0 = 0; t0 <= pos; t0 += tile) {
+        const int n = (pos + 1 - t0 < tile) ? (pos + 1 - t0) : tile;
+        float mx[kMaxG];
+#pragma unroll
+        for (int g = 0; g < kMaxG; ++g) mx[g] = -1e30f;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            const uint8_t* kseg = kq + ((size_t)(t0 + i) * nkv + kh) * seg;
+            const float ks = *(const float*)kseg;
+            const int* k4 = (const int*)(kseg + 4);
+            float a[kMaxG];
+#pragma unroll
+            for (int g = 0; g < kMaxG; ++g) a[g] = 0.0f;
+            for (int d4 = 0; d4 < (Dh >> 2); ++d4) {
+                const int wq = k4[d4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float kvv = (float)(int8_t)(wq >> (8 * k)) * ks;
+#pragma unroll
+                    for (int g = 0; g < kMaxG; ++g)
+                        if (g < G) a[g] += qs[g * Dh + 4 * d4 + k] * kvv;
+                }
+            }
+#pragma unroll
+            for (int g = 0; g < kMaxG; ++g) {
+                if (g < G) {
+                    const float s = a[g] * scale;
+                    sc[g * tile + i] = s;
+                    mx[g] = fmaxf(mx[g], s);
+                }
+            }
+        }
+        float m_new[kMaxG], corr[kMaxG], sum[kMaxG];
+#pragma unroll
+        for (int g = 0; g < kMaxG; ++g) {
+            sum[g] = 0.0f;
+            if (g < G) {
+                mx[g] = block_max(mx[g], red);
+                m_new[g] = fmaxf(m_run[g], mx[g]);
+                corr[g] = expf(m_run[g] - m_new[g]);
+            } else {
+                m_new[g] = 0.0f; corr[g] = 0.0f;
+            }
+        }
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+#pragma unroll
+            for (int g = 0; g < kMaxG; ++g) {
+                if (g < G) {
+                    const float e = expf(sc[g * tile + i] - m_new[g]);
+                    sc[g * tile + i] = e;
+                    sum[g] += e;
+                }
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < kMaxG; ++g) if (g < G) sum[g] = block_sum(sum[g], red);
+        __syncthreads();
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+            float a[kMaxG];
+#pragma unroll
+            for (int g = 0; g < kMaxG; ++g) a[g] = (g < G) ? acc[g * Dh + d] * corr[g] : 0.0f;
+            for (int j = 0; j < n; ++j) {
+                const uint8_t* vseg = vq + ((size_t)(t0 + j) * nkv + kh) * seg;
+                const float vs = *(const float*)vseg;
+                const float v = (float)((const int8_t*)(vseg + 4))[d] * vs;
+#pragma unroll
+                for (int g = 0; g < kMaxG; ++g) if (g < G) a[g] += sc[g * tile + j] * v;
+            }
+#pragma unroll
+            for (int g = 0; g < kMaxG; ++g) if (g < G) acc[g * Dh + d] = a[g];
+        }
+#pragma unroll
+        for (int g = 0; g < kMaxG; ++g) if (g < G) { l_run[g] = l_run[g] * corr[g] + sum[g]; m_run[g] = m_new[g]; }
+        __syncthreads();
+    }
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+#pragma unroll
+        for (int g = 0; g < kMaxG; ++g) {
+            if (g < G) {
+                const size_t o = tok + (size_t)(kh * G + g) * Dh + d;
+                out[o] = acc[g * Dh + d] * (1.0f / l_run[g]) * sigm(gate[o]);
+            }
+        }
+    }
+}
 }  // namespace gk
 
 // ====================================================================== host
@@ -2809,6 +3323,67 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
     const int qh = I.qh, kvd = I.kvd;
     const int hc_lr = h.hc_low_rank;
 
+    // Percorsi paralleli sui token (default ON): un lancio per chunk invece di uno per token. Q4_PF_HC / Q4_PF_DN / Q4_PF_ATT=0
+    // ripristinano il ciclo per token originale (oracolo di confronto e bisect). HC e DN sono bit-identici al vecchio percorso;
+    // l'attention usa softmax online (stessa matematica, ordine di somma diverso dallo split-K: differenze ~1e-7 relative).
+    static const bool pf_hc_env = [] { const char* e = getenv("Q4_PF_HC"); return !e || atoi(e) != 0; }();
+    static const bool pf_dn_env = [] { const char* e = getenv("Q4_PF_DN"); return !e || atoi(e) != 0; }();
+    static const bool pf_att_env = [] { const char* e = getenv("Q4_PF_ATT"); return !e || atoi(e) != 0; }();
+    const bool pf_hc = pf_hc_env;
+    const bool pf_dn = pf_dn_env && S % 32 == 0 && S <= 256 && I.kc >= 2 && I.kc - 1 <= 7;
+    const int pf_G = h.n_head_kv > 0 ? h.n_head / h.n_head_kv : 0;
+    const bool pf_att = pf_att_env && pf_G >= 1 && pf_G <= gk::kMaxG && h.n_head % h.n_head_kv == 0 && h.head_dim % 4 == 0 &&
+                        (!I.kv_q8 || I.kv_seg % 4 == 0) &&
+                        (size_t)(pf_G * (gk::kAttnChunk + 2 * h.head_dim) + 32) * sizeof(float) <= 48 * 1024;
+    {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            fprintf(stderr, "[prefill] parallelo sui token: hc=%d dn=%d att=%d (Q4_PF_HC/Q4_PF_DN/Q4_PF_ATT=0 per il percorso per-token)\n",
+                    (int)pf_hc, (int)pf_dn, (int)pf_att);
+        }
+    }
+    // kernel HC su T token: un lancio (pf_hc) oppure il ciclo per token originale
+    auto hc_rmsnorm = [&](const float* nw, int T) {
+        if (pf_hc) {
+            Q4_LAUNCH(gk::k_rmsnorm_gb, dim3(h.hc, T), kSmBlock, gk::kRed, I.pb_res, nw, I.pb_xn, E, E, h.rms_eps);
+        } else {
+            for (int t = 0; t < T; ++t)
+                Q4_LAUNCH(gk::k_rmsnorm_g, h.hc, kSmBlock, gk::kRed,
+                          I.pb_res + (size_t)t * HC, nw, I.pb_xn + (size_t)t * HC, E, E, h.rms_eps);
+        }
+    };
+    auto hc_lo_all = [&](int T) {
+        if (pf_hc) {
+            Q4_LAUNCH(gk::k_hc_lo_b, T, kSmBlock, 0, I.pb_li, I.pb_lo, I.pb_inj, hc_lr, h.hc, 1.0f / (float)h.hc);
+        } else {
+            for (int t = 0; t < T; ++t)
+                Q4_LAUNCH(gk::k_hc_lo, 1, kSmBlock, 0, I.pb_li + (size_t)t * (hc_lr + h.hc),
+                          I.pb_lo + (size_t)t * hc_lr, I.pb_inj + (size_t)t * h.hc,
+                          hc_lr, h.hc, 1.0f / (float)h.hc);
+        }
+    };
+    auto hc_mix_all = [&](int T) {
+        if (pf_hc) {
+            Q4_LAUNCH(gk::k_hc_mix_b, dim3(cdiv(E, kSmBlock), T), kSmBlock, 0, I.pb_xn, I.pb_gate, I.pb_cur, E, h.hc);
+        } else {
+            for (int t = 0; t < T; ++t)
+                Q4_LAUNCH(gk::k_hc_mix, cdiv(E, kSmBlock), kSmBlock, 0,
+                          I.pb_xn + (size_t)t * HC, I.pb_gate + (size_t)t * HC,
+                          I.pb_cur + (size_t)t * E, E, h.hc);
+        }
+    };
+    auto hc_combine_all = [&](int T) {
+        if (pf_hc) {
+            Q4_LAUNCH(gk::k_hc_combine_b, dim3(cdiv(E, kSmBlock), T), kSmBlock, 0, I.pb_res, I.pb_blk, I.pb_inj, E, h.hc);
+        } else {
+            for (int t = 0; t < T; ++t)
+                Q4_LAUNCH(gk::k_hc_combine, cdiv(E, kSmBlock), kSmBlock, 0,
+                          I.pb_res + (size_t)t * HC, I.pb_blk + (size_t)t * E,
+                          I.pb_inj + (size_t)t * h.hc, E, h.hc);
+        }
+    };
+
     // batched scratch: allocate once, reuse across chunks
     // layout: [CS * size] for each buffer
     if (I.pb_alloc && I.pb_cs < CS) {
@@ -2892,9 +3467,13 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
 
         // 2. broadcast embeddings to residual [T * HC]
         // k_bcast: res[i] = emb[i % E] for i < E*hc. Batched: grid.y = T
-        for (int t = 0; t < T; ++t)
-            Q4_LAUNCH(gk::k_bcast, cdiv(HC, kSmBlock), kSmBlock, 0,
-                      emb + (size_t)t * E, I.pb_res + (size_t)t * HC, E, h.hc);
+        if (pf_hc) {
+            Q4_LAUNCH(gk::k_bcast_b, dim3(cdiv(HC, kSmBlock), T), kSmBlock, 0, emb, I.pb_res, E, h.hc);
+        } else {
+            for (int t = 0; t < T; ++t)
+                Q4_LAUNCH(gk::k_bcast, cdiv(HC, kSmBlock), kSmBlock, 0,
+                          emb + (size_t)t * E, I.pb_res + (size_t)t * HC, E, h.hc);
+        }
 
         // 3. PLE gather (sequential per token, needs n-gram history)
         // done inside the layer loop below (at ple_layer)
@@ -2926,10 +3505,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
             }
 
             // --- HC attn mix (batched) ---
-            // rmsnorm per token
-            for (int t = 0; t < T; ++t)
-                Q4_LAUNCH(gk::k_rmsnorm_g, h.hc, kSmBlock, gk::kRed,
-                          I.pb_res + (size_t)t * HC, L.hc_attn_norm, I.pb_xn + (size_t)t * HC, E, E, h.rms_eps);
+            hc_rmsnorm(L.hc_attn_norm, T);
             // batched projection: down_inject
             {
                 const int nl = pick_nl(L.hc_attn_di.type, HC);
@@ -2938,11 +3514,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                           L.hc_attn_di.type, L.hc_attn_di.p, L.hc_attn_di.rb, HC, hc_lr + h.hc,
                           I.pb_xn, I.pb_li, T, nl);
             }
-            // hc_lo per token
-            for (int t = 0; t < T; ++t)
-                Q4_LAUNCH(gk::k_hc_lo, 1, kSmBlock, 0, I.pb_li + (size_t)t * (hc_lr + h.hc),
-                          I.pb_lo + (size_t)t * hc_lr, I.pb_inj + (size_t)t * h.hc,
-                          hc_lr, h.hc, 1.0f / (float)h.hc);
+            hc_lo_all(T);
             // batched projection: up
             {
                 const int nl = pick_nl(L.hc_attn_up.type, hc_lr);
@@ -2951,11 +3523,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                           L.hc_attn_up.type, L.hc_attn_up.p, L.hc_attn_up.rb, hc_lr, HC,
                           I.pb_lo, I.pb_gate, T, nl);
             }
-            // hc_mix per token
-            for (int t = 0; t < T; ++t)
-                Q4_LAUNCH(gk::k_hc_mix, cdiv(E, kSmBlock), kSmBlock, 0,
-                          I.pb_xn + (size_t)t * HC, I.pb_gate + (size_t)t * HC,
-                          I.pb_cur + (size_t)t * E, E, h.hc);
+            hc_mix_all(T);
 
             // --- attention or deltanet ---
             if (h.recr(il)) {
@@ -2974,7 +3542,21 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                               L.beta_alpha.type, L.beta_alpha.p, L.beta_alpha.rb, E, 2 * NV,
                               I.pb_cur, I.pb_ba, T, nl);
                 }
-                // sequential DeltaNet state per token
+                // DeltaNet parallelo sui token: gates/conv/l2norm/norm batched; la ricorrenza dello stato gira in UN kernel che
+                // porta avanti ogni riga di stato per tutti i T token (niente copie d2d, niente lancio per token).
+                if (pf_dn) {
+                    Q4_LAUNCH(gk::k_dn_gates_b, T, kSmBlock, 0, I.pb_ba, L.dt_bias, L.ssm_a, I.pb_beta, I.pb_g, NV);
+                    Q4_LAUNCH(gk::k_dn_conv_b, cdiv(conv_dim, kSmBlock), kSmBlock, 0,
+                              I.pb_qkvz, L.conv1d, I.st_conv[il], I.pb_conv, conv_dim, I.kc, T, conv_dim + val_dim);
+                    Q4_LAUNCH(gk::k_l2norm_gb, dim3(2 * h.ssm_n_group, T), kSmBlock, gk::kRed,
+                              I.pb_conv, I.pb_conv, S, h.rms_eps, conv_dim);
+                    Q4_LAUNCH(gk::k_dn_recur_seq, dim3(cdiv(S, kSmBlock / 32), NV), kSmBlock, 0,
+                              I.st_ssm[il], I.pb_conv, I.pb_g, I.pb_beta, I.pb_o, h.ssm_n_group, S, I.key_dim,
+                              T, conv_dim, NV, val_dim);
+                    Q4_LAUNCH(gk::k_dn_norm_b, dim3(NV, T), kSmBlock, gk::kRed,
+                              I.pb_o, I.pb_qkvz + conv_dim, L.ssm_norm, I.pb_fin, S, h.rms_eps, val_dim, conv_dim + val_dim);
+                } else
+                // percorso per-token originale (Q4_PF_DN=0)
                 for (int t = 0; t < T; ++t) {
                     d2d(I.d_ba, I.pb_ba + (size_t)t * 2 * NV, (size_t)2 * NV * sizeof(float));
                     Q4_LAUNCH(gk::k_dn_gates, 1, kSmBlock, 0, I.d_ba, L.dt_bias, L.ssm_a, I.d_beta, I.d_g, NV);
@@ -3034,7 +3616,35 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                         Q4_LAUNCH(gk::k_idx_pool, p1 - p0 + 1, kSmBlock, (size_t)(2 * D + 32) * sizeof(float),
                                   I.idx_raw[il], L.ikn, I.idx_pool[il], p0, h.rope_base, h.rms_eps, D, h.rope_dim, kp);
                 }
-                // sequential causal attention per token (KV cache grows)
+                // Attention parallela sui token: 1) K/V (e query/gate) di tutti i T token in cache con un lancio, 2) attention
+                // causale di tutti i token con un lancio (token t -> posizione I.pos + t, vede le chiavi [0..I.pos+t]).
+                // Un blocco = (kv-head, token): le G teste GQA condividono la lettura della cache. Niente split-K/scratch per token.
+                if (pf_att) {
+                    const float att_scale = 1.0f / sqrtf((float)h.head_dim);
+                    const size_t pf_smem = (size_t)(pf_G * (gk::kAttnChunk + 2 * h.head_dim) + 32) * sizeof(float);
+                    if (I.kv_q8) {
+                        Q4_LAUNCH(gk::k_attn_prep_q8_b, dim3(h.n_head + h.n_head_kv, T), kSmBlock,
+                                  (size_t)(2 * h.head_dim + 32) * sizeof(float),
+                                  I.pb_qf, I.pb_kraw, I.pb_vraw, L.qn, L.kn,
+                                  I.pb_q, I.pb_gattn, I.kq8[il], I.vq8[il],
+                                  h.n_head, h.head_dim, kvd, h.rope_dim, I.pos,
+                                  h.rope_base, h.rms_eps, h.n_head_kv, I.kv_seg);
+                        Q4_LAUNCH(gk::k_attn_pf_q8, dim3(h.n_head_kv, T), kSmBlock, pf_smem,
+                                  I.pb_q, I.kq8[il], I.vq8[il], I.pb_gattn, I.pb_att,
+                                  h.n_head, h.n_head_kv, h.head_dim, I.pos, gk::kAttnChunk, att_scale, I.kv_seg);
+                    } else {
+                        Q4_LAUNCH(gk::k_attn_prep_b, dim3(h.n_head + h.n_head_kv, T), kSmBlock,
+                                  (size_t)(h.head_dim + 32) * sizeof(float),
+                                  I.pb_qf, I.pb_kraw, I.pb_vraw, L.qn, L.kn,
+                                  I.pb_q, I.pb_gattn, I.kcache[il], I.vcache[il],
+                                  h.n_head, h.head_dim, kvd, h.rope_dim, I.pos,
+                                  h.rope_base, h.rms_eps);
+                        Q4_LAUNCH(gk::k_attn_pf, dim3(h.n_head_kv, T), kSmBlock, pf_smem,
+                                  I.pb_q, I.kcache[il], I.vcache[il], I.pb_gattn, I.pb_att,
+                                  h.n_head, h.n_head_kv, h.head_dim, kvd, I.pos, gk::kAttnChunk, att_scale);
+                    }
+                } else
+                // percorso per-token originale (Q4_PF_ATT=0): causal attention token per token
                 for (int t = 0; t < T; ++t) {
                     const int p = I.pos + t;  // position in KV cache
                     d2d(I.d_qf, I.pb_qf + (size_t)t * 2 * qh, (size_t)2 * qh * sizeof(float));
@@ -3084,16 +3694,11 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                 }
             }
 
-            // --- HC attn combine (per token) ---
-            for (int t = 0; t < T; ++t)
-                Q4_LAUNCH(gk::k_hc_combine, cdiv(E, kSmBlock), kSmBlock, 0,
-                          I.pb_res + (size_t)t * HC, I.pb_blk + (size_t)t * E,
-                          I.pb_inj + (size_t)t * h.hc, E, h.hc);
+            // --- HC attn combine ---
+            hc_combine_all(T);
 
             // --- HC ffn mix (batched) ---
-            for (int t = 0; t < T; ++t)
-                Q4_LAUNCH(gk::k_rmsnorm_g, h.hc, kSmBlock, gk::kRed,
-                          I.pb_res + (size_t)t * HC, L.hc_ffn_norm, I.pb_xn + (size_t)t * HC, E, E, h.rms_eps);
+            hc_rmsnorm(L.hc_ffn_norm, T);
             {
                 const int nl = pick_nl(L.hc_ffn_di.type, HC);
                 const int rpb = (kMvBlock / 32) * (32 / nl);
@@ -3101,10 +3706,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                           L.hc_ffn_di.type, L.hc_ffn_di.p, L.hc_ffn_di.rb, HC, hc_lr + h.hc,
                           I.pb_xn, I.pb_li, T, nl);
             }
-            for (int t = 0; t < T; ++t)
-                Q4_LAUNCH(gk::k_hc_lo, 1, kSmBlock, 0, I.pb_li + (size_t)t * (hc_lr + h.hc),
-                          I.pb_lo + (size_t)t * hc_lr, I.pb_inj + (size_t)t * h.hc,
-                          hc_lr, h.hc, 1.0f / (float)h.hc);
+            hc_lo_all(T);
             {
                 const int nl = pick_nl(L.hc_ffn_up.type, hc_lr);
                 const int rpb = (kMvBlock / 32) * (32 / nl);
@@ -3112,10 +3714,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                           L.hc_ffn_up.type, L.hc_ffn_up.p, L.hc_ffn_up.rb, hc_lr, HC,
                           I.pb_lo, I.pb_gate, T, nl);
             }
-            for (int t = 0; t < T; ++t)
-                Q4_LAUNCH(gk::k_hc_mix, cdiv(E, kSmBlock), kSmBlock, 0,
-                          I.pb_xn + (size_t)t * HC, I.pb_gate + (size_t)t * HC,
-                          I.pb_cur + (size_t)t * E, E, h.hc);
+            hc_mix_all(T);
 
             // --- MoE (batched projections, per-token routing/experts) ---
             {
@@ -3202,10 +3801,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
             }
 
             // --- HC ffn combine ---
-            for (int t = 0; t < T; ++t)
-                Q4_LAUNCH(gk::k_hc_combine, cdiv(E, kSmBlock), kSmBlock, 0,
-                          I.pb_res + (size_t)t * HC, I.pb_blk + (size_t)t * E,
-                          I.pb_inj + (size_t)t * h.hc, E, h.hc);
+            hc_combine_all(T);
         }
 
         // 5. advance position and PLE history for all tokens in chunk
