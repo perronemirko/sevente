@@ -581,6 +581,44 @@ __global__ void k_silu_mul_batch(float* g, const float* u, int n)
     }
 }
 
+__global__ void k_shared_gate_up_batch(
+    int tg, int tu,
+    const uint8_t* wg, const uint8_t* wu,
+    int E, int FS, int64_t rbg, int64_t rbu,
+    const float* x, float* g, float* u, int nl)
+{
+    Q4_DYN_SMEM(float, xs);
+
+    const int t = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int rpw = 32 / nl;
+    const int rpb = (blockDim.x >> 5) * rpw;
+    const int r = blockIdx.x * rpb + warp * rpw + lane / nl;
+    const int sub = lane & (nl - 1);
+
+    if (r >= FS) return;
+
+    xload(xs, x + (size_t)t * E, E);
+    __syncthreads();
+
+    float gv = row_dot(tg, wg + (int64_t)r * rbg,
+                       E, xs, sub, nl);
+    float uv = row_dot(tu, wu + (int64_t)r * rbu,
+                       E, xs, sub, nl);
+
+    for (int off = nl >> 1; off > 0; off >>= 1) {
+        gv += __shfl_xor_sync(0xffffffffu, gv, off);
+        uv += __shfl_xor_sync(0xffffffffu, uv, off);
+    }
+
+    if (sub == 0) {
+        g[(size_t)t * FS + r] = gv;
+        u[(size_t)t * FS + r] = uv;
+    }
+}
+
+
 __global__ void k_moe_combine_batch(
     const float* o,
     const float* wts, int wts_stride,
@@ -2414,7 +2452,7 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
         // QSA indexer scratch: raw key (idx_dim), query (n_idx_h*idx_dim), score (n_pool_cap).
         if (I.qsa_on) {
             const int n_pool_cap = (max_ctx + I.idx_kpool - 1) / I.idx_kpool;
-            I.d_iqraw = I.dalloc_f(I.idx_dim);
+            I.d_iqraw = I.dalloc_f((size_t)I.idx_n_head * I.idx_dim);   // k_idx_q legge nh_i*D float
             I.d_iq = I.dalloc_f((size_t)I.idx_n_head * I.idx_dim);
             I.d_iscore = I.dalloc_f((size_t)n_pool_cap);
         }
@@ -2981,6 +3019,21 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                               L.attn_v.type, L.attn_v.p, L.attn_v.rb, E, kvd,
                               I.pb_cur, I.pb_vraw, T, nl);
                 }
+                // QSA prefill: riempie idx_raw e idx_pool per le posizioni [pos, pos+T) come fa qsa_indexer() nel decode.
+                // k_matvec_batch scrive y[t*rows + r]: stesso layout di idx_raw (D float per token, contiguo).
+                if (I.qsa_on) {
+                    const int D = I.idx_dim, kp = I.idx_kpool;
+                    const int nl = pick_nl(L.idx_k.type, E);
+                    const int rpb = (kMvBlock / 32) * (32 / nl);
+                    Q4_LAUNCH(gk::k_matvec_batch, dim3(cdiv(D, rpb), T), kMvBlock, xs_bytes(E),
+                              L.idx_k.type, L.idx_k.p, L.idx_k.rb, E, D,
+                              I.pb_cur, I.idx_raw[il] + (size_t)I.pos * D, T, nl);
+                    // pool completate in questo chunk: p in [pos/kp, (pos+T)/kp - 1]
+                    const int p0 = I.pos / kp, p1 = (I.pos + T) / kp - 1;
+                    if (p1 >= p0)
+                        Q4_LAUNCH(gk::k_idx_pool, p1 - p0 + 1, kSmBlock, (size_t)(2 * D + 32) * sizeof(float),
+                                  I.idx_raw[il], L.ikn, I.idx_pool[il], p0, h.rope_base, h.rms_eps, D, h.rope_dim, kp);
+                }
                 // sequential causal attention per token (KV cache grows)
                 for (int t = 0; t < T; ++t) {
                     const int p = I.pos + t;  // position in KV cache
@@ -3073,18 +3126,16 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                           I.pb_cur, I.pb_rl, T, nl);
             }
             {
-                const int nl = pick_nl(L.gate_shexp.type, E);
+                const int nl = std::min(
+                    pick_nl(L.gate_shexp.type, E),
+                    pick_nl(L.up_shexp.type, E));
                 const int rpb = (kMvBlock / 32) * (32 / nl);
-                Q4_LAUNCH(gk::k_matvec_batch, dim3(cdiv(FS, rpb), T), kMvBlock, xs_bytes(E),
-                          L.gate_shexp.type, L.gate_shexp.p, L.gate_shexp.rb, E, FS,
-                          I.pb_cur, I.pb_gs, T, nl);
-            }
-            {
-                const int nl = pick_nl(L.up_shexp.type, E);
-                const int rpb = (kMvBlock / 32) * (32 / nl);
-                Q4_LAUNCH(gk::k_matvec_batch, dim3(cdiv(FS, rpb), T), kMvBlock, xs_bytes(E),
-                          L.up_shexp.type, L.up_shexp.p, L.up_shexp.rb, E, FS,
-                          I.pb_cur, I.pb_us, T, nl);
+                Q4_LAUNCH(gk::k_shared_gate_up_batch,
+                    dim3(cdiv(FS, rpb), T), kMvBlock, xs_bytes(E),
+                    L.gate_shexp.type, L.up_shexp.type,
+                    L.gate_shexp.p, L.up_shexp.p,
+                    E, FS, L.gate_shexp.rb, L.up_shexp.rb,
+                    I.pb_cur, I.pb_gs, I.pb_us, nl);
             }
             {
                 const int nl = pick_nl(L.gate_inp_shexp.type, E);

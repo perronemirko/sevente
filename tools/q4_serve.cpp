@@ -402,10 +402,7 @@ int main(int argc, char** argv) {
         // Stima della memoria realmente occupata da un checkpoint.
         // capacity() include anche l'eventuale capacità inutilizzata dei vector.
         auto ck_blob_bytes = [](const StateBlob& b) -> size_t {
-            return sizeof(Ckpt)
-                 + (b.data.capacity()
-                    + b.qsa_raw.capacity()
-                    + b.qsa_pool.capacity()) * sizeof(float);
+            return sizeof(Ckpt) + b.data.capacity() * sizeof(float);
         };
 
         auto ck_save = [&](int at) {
@@ -555,10 +552,24 @@ int main(int argc, char** argv) {
                     const auto now = std::chrono::steady_clock::now();
                     const double dt = std::chrono::duration<double>(now - t_last).count();
                     if (dt >= 1.0) {
-                        fprintf(stderr, "[prefill] %d/%d (%.1f%%) inst=%.0f tok/s\n", i, n_prompt, 100.0 * i / n_prompt, (i - i_last) / dt);
+                        const double tot =
+                            std::chrono::duration<double>(now - t_prefill0).count();
+                        const int done = i - (int)reuse;
+                        const double inst = (i - i_last) / dt;
+                        const double avg = tot > 0 ? done / tot : 0.0;
+                        const double dev = inst - avg;
+                        const double eta =
+                            avg > 0 ? (n_prompt - i) / avg : 0.0;
+
+                        fprintf(stderr,
+                            "[prefill] %d/%d (%.1f%%) inst=%.0f tok/s avg=%.0f tok/s dev=%+.0f tok/s eta=%.0fs\n",
+                            i, n_prompt, 100.0 * i / n_prompt,
+                            inst, avg, dev, eta);
                         fflush(stderr);
-                        t_last = now; i_last = i;
+                        t_last = now;
+                        i_last = i;
                     }
+
                 }
             } else {
             auto t_last = t_prefill0;
