@@ -77,11 +77,17 @@ if(Q4_CUDA)
   target_link_libraries(q4_serve_cuda q4core)
   target_link_libraries(q4_serve_cuda "-Wl,--whole-archive" q4cuda "-Wl,--no-whole-archive")
 
-  # Forward GPU residente (--gpu-full): attivazioni, stati e routing MoE sul device; esperti in VRAM o host pinned
-  add_library(q4gpu STATIC src/forward_cuda.cu)
+  # Forward GPU residente (--gpu-full): arkhitektura multi-TU in src/CUDA/.
+  # kernels (namespace gk) + orchestration (Impl methods) + prefill (batched) + thin (ctor/step/MTP).
+  add_library(q4gpu STATIC
+    src/CUDA/forward_cuda_kernels.cu
+    src/CUDA/forward_cuda_orchestration.cu
+    src/CUDA/forward_cuda_prefill.cu
+    src/CUDA/forward_cuda.cu
+  )
   set_property(TARGET q4gpu PROPERTY CUDA_STANDARD 14)
   set_property(TARGET q4gpu PROPERTY CUDA_ARCHITECTURES 89)
-  target_include_directories(q4gpu PUBLIC src)
+  target_include_directories(q4gpu PUBLIC src src/CUDA)
   target_link_libraries(q4gpu PUBLIC q4core)
   add_executable(test_gpu_forward tests/test_gpu_forward.cpp)
   target_link_libraries(test_gpu_forward q4gpu)
