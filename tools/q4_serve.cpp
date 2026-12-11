@@ -38,6 +38,7 @@
 #include "../src/tokenizer.h"
 #include "../src/ops.h"
 #include "../src/expert_list.h"
+#include "../src/safetensors.h"
 
 using namespace q4;
 
@@ -314,7 +315,10 @@ int main(int argc, char** argv) {
 
     GGUFFile* g = nullptr;
     try {
-        g = new GGUFFile(path);
+        // safetensors (HF Qwen4-35B-A3B) -> sidecar GGUF once; GGUF passthrough.
+        const std::string gguf_path = resolve_model_path(path);
+        if (gguf_path != path) fprintf(stderr, "model: %s (converted from safetensors)\n", gguf_path.c_str());
+        g = new GGUFFile(gguf_path);
         Model m = Model::load(*g);
         const Hparams& h = m.hp;
         // Vocab optional: mini-models/test GGUF may lack tokenizer.ggml.* keys.

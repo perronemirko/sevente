@@ -12,6 +12,7 @@
 
 #include "../src/gguf.h"
 #include "../src/model.h"
+#include "../src/safetensors.h"
 
 using namespace q4;
 
@@ -19,7 +20,9 @@ int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "uso: %s <primo-shard.gguf> [vram_gb_esperti=17]\n", argv[0]); return 2; }
     const double vram_gb = argc > 2 ? atof(argv[2]) : 17.0;
     try {
-        GGUFFile f(argv[1]);
+        const std::string gguf_path = resolve_model_path(argv[1]);
+        if (gguf_path != std::string(argv[1])) printf("model: %s (converted from safetensors)\n", gguf_path.c_str());
+        GGUFFile f(gguf_path);
         std::vector<std::string> warn;
         Model m = Model::load(f, &warn);
         const Hparams& h = m.hp;
@@ -61,7 +64,7 @@ int main(int argc, char** argv) {
             if (il < h.n_layer) exp_total += (double)y.expert_bytes() * h.n_expert;
         }
         for (auto& g : groups) printf("  %3d blocchi: %s\n", g.second, g.first.c_str());
-        const double mtp = (double)m.layers[h.n_layer].expert_bytes() * h.n_expert;
+        const double mtp = h.n_nextn > 0 ? (double)m.layers[h.n_layer].expert_bytes() * h.n_expert : 0.0;
         for (const auto& t : f.tensors()) {
             const bool is_exp = t.name.find("_exps.") != std::string::npos;
             if (!is_exp) nonexp_total += t.nbytes;

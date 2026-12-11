@@ -23,6 +23,7 @@
 #include "../src/engine.h"
 #include "../src/tokenizer.h"
 #include "../src/ops.h"
+#include "../src/safetensors.h"
 
 using namespace q4;
 
@@ -52,7 +53,10 @@ int main(int argc, char** argv) {
     }
     if (ids.empty() && prompt.empty()) { fprintf(stderr, "serve --prompt ou --ids\n"); return 2; }
     try {
-        GGUFFile g(path);
+        // safetensors (HF Qwen4-35B-A3B) -> sidecar GGUF once; GGUF passthrough.
+        const std::string gguf_path = resolve_model_path(path);
+        if (gguf_path != path) printf("model: %s (converted from safetensors)\n", gguf_path.c_str());
+        GGUFFile g(gguf_path);
         Vocab voc = Vocab::load(g);
         if (!ids.empty() && prompt.empty()) { /* ids path: vocab optional */ }
         else if (!prompt.empty()) { ids = Vocab::encode(voc, prompt, true); }
