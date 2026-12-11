@@ -18,8 +18,10 @@ const char* dtype_name(DType t) {
     switch (t) {
         case DType::F32: return "F32";    case DType::F16: return "F16";
         case DType::BF16: return "BF16";  case DType::Q8_0: return "Q8_0";
+        case DType::Q2_K: return "Q2_K";  case DType::Q3_K: return "Q3_K";
         case DType::Q4_K: return "Q4_K";  case DType::Q5_K: return "Q5_K";
         case DType::Q6_K: return "Q6_K";  case DType::IQ4_NL: return "IQ4_NL";
+        case DType::IQ4_XS: return "IQ4_XS";
         default: return "?";
     }
 }
@@ -27,7 +29,8 @@ int64_t dtype_block_elems(DType t) {
     switch (t) {
         case DType::F32: case DType::F16: case DType::BF16: return 1;
         case DType::Q8_0: case DType::IQ4_NL: return 32;
-        case DType::Q4_K: case DType::Q5_K: case DType::Q6_K: return 256;
+        case DType::Q2_K: case DType::Q3_K: case DType::Q4_K: case DType::Q5_K:
+        case DType::Q6_K: case DType::IQ4_XS: return 256;
         default: return 0;
     }
 }
@@ -37,9 +40,12 @@ int64_t dtype_block_bytes(DType t) {
         case DType::F16: case DType::BF16: return 2;
         case DType::Q8_0: return 34;
         case DType::IQ4_NL: return 18;
+        case DType::Q2_K: return 84;
+        case DType::Q3_K: return 110;
         case DType::Q4_K: return 144;
         case DType::Q5_K: return 176;
         case DType::Q6_K: return 210;
+        case DType::IQ4_XS: return 136;
         default: return 0;
     }
 }

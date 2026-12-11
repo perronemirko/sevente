@@ -16,4 +16,8 @@ namespace q4 {
 // Uploads x, launches kernel, downloads y. Throws std::runtime_error si tipo unsupported.
 void matvec_gpu(const TensorInfo& w, int64_t row0, int64_t nrows, const float* x, float* y);
 
+// Dequant element i of a row (the kernel's on-the-fly dequantizer). Exposed so the CPU-emulator
+// test (tests/test_dequant_cuda.cpp) can cross-check it against dequant_row (dequant.cpp).
+float deq_elem(int type, const uint8_t* row, int64_t i);
+
 }  // namespace q4

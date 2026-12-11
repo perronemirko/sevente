@@ -14,7 +14,8 @@ import sys
 
 # id ggml -> (elementi per blocco, byte per blocco)
 T = {"F32": (0, 1, 4), "F16": (1, 1, 2), "BF16": (30, 1, 2), "Q8_0": (8, 32, 34), "Q4_K": (12, 256, 144),
-     "Q5_K": (13, 256, 176), "Q6_K": (14, 256, 210), "IQ4_NL": (20, 32, 18)}
+     "Q5_K": (13, 256, 176), "Q6_K": (14, 256, 210), "IQ4_NL": (20, 32, 18),
+     "Q2_K": (10, 256, 84), "Q3_K": (11, 256, 110), "IQ4_XS": (23, 256, 136)}
 
 E, HC, LR, NX, FF = 2048, 8192, 256, 256, 512
 VOCAB = 248320
@@ -90,6 +91,13 @@ def tensors():
         dn = "Q5_K" if il < 16 else "Q6_K"
         if mtp:
             gu = dn = "Q5_K"
+        # exercise the full Unsloth quant ladder on a few layers (loader + row_bytes must accept them)
+        if il == 2:
+            gu = "Q2_K"
+        if il == 5:
+            gu = "Q3_K"
+        if il == 7:
+            dn = "IQ4_XS"
         add(p + "ffn_gate_exps.weight", [E, FF, NX], gu)
         add(p + "ffn_up_exps.weight", [E, FF, NX], gu)
         add(p + "ffn_down_exps.weight", [FF, E, NX], dn)

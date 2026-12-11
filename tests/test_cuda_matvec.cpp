@@ -26,7 +26,7 @@ int main(int argc, char** argv) {
         GGUFFile g(argv[1]);
         // pick one tensor per dtype
         std::vector<const TensorInfo*> pick;
-        const char* want[] = {"F32", "F16", "BF16", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL"};
+        const char* want[] = {"F32", "F16", "BF16", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL", "IQ4_XS"};
         for (const char* tn : want) {
             for (const TensorInfo& t : g.tensors()) {
                 if (std::string(dtype_name(t.type)) == tn) { pick.push_back(&t); break; }

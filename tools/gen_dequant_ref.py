@@ -14,6 +14,7 @@ from gguf.quants import dequantize
 # tipo -> (enum, elementi/blocco, byte/blocco, offset dei campi half da rendere finiti)
 TYPES = {"Q8_0": (Q.Q8_0, 32, 34, [0]), "Q4_K": (Q.Q4_K, 256, 144, [0, 2]), "Q5_K": (Q.Q5_K, 256, 176, [0, 2]),
          "Q6_K": (Q.Q6_K, 256, 210, [208]), "IQ4_NL": (Q.IQ4_NL, 32, 18, [0]),
+         "Q2_K": (Q.Q2_K, 256, 84, [80, 82]), "Q3_K": (Q.Q3_K, 256, 110, [108]), "IQ4_XS": (Q.IQ4_XS, 256, 136, [0]),
          "F16": (Q.F16, 1, 2, []), "BF16": (Q.BF16, 1, 2, [])}
 NB = 64  # blocchi per tipo (le righe F16/BF16 hanno NB*32 elementi)
 

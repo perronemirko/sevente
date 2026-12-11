@@ -143,6 +143,71 @@ void deq_iq4_nl(const uint8_t* x, float* y, int64_t n) {
         }
     }
 }
+
+// block_q2_K: uint8 scales[16]; uint8 qs[64]; half d; half dmin            (84 B)
+void deq_q2_k(const uint8_t* x, float* y, int64_t n) {
+    for (int64_t b = 0; b < n / 256; ++b, x += 84, y += 256) {
+        const float d = fp16_to_fp32(ld16(x + 80)), mn = fp16_to_fp32(ld16(x + 82));
+        const uint8_t* sc = x;
+        const uint8_t* q = x + 16;
+        for (int g = 0; g < 16; ++g) {
+            const float dl = d * (sc[g] & 0xF), ml = mn * (sc[g] >> 4);
+            for (int e = 0; e < 16; ++e) {
+                const int j = g * 16 + e;
+                const int bb = j / 128, s = (j % 128) / 32, l = j % 32;
+                const int v = (q[bb * 32 + l] >> (s * 2)) & 3;
+                y[j] = dl * (float)v - ml;
+            }
+        }
+    }
+}
+
+// block_q3_K: uint8 hmask[32]; uint8 qs[64]; uint8 scales[12]; half d      (110 B)
+void deq_q3_k(const uint8_t* x, float* y, int64_t n) {
+    for (int64_t b = 0; b < n / 256; ++b, x += 110, y += 256) {
+        const float d = fp16_to_fp32(ld16(x + 108));
+        const uint8_t* hm = x;
+        const uint8_t* q = x + 32;
+        const uint8_t* sc = x + 96;
+        int scl[16];
+        for (int i = 0; i < 16; ++i) {
+            const int lo = (sc[i % 8] >> ((i / 8) * 4)) & 0xF;
+            const int hi = (sc[8 + i % 4] >> ((i / 4) * 2)) & 3;
+            scl[i] = (lo | (hi << 4)) - 32;
+        }
+        for (int j = 0; j < 256; ++j) {
+            const int g = j / 16, bb = j / 128, s = (j % 128) / 32, l = j % 32;
+            const int ql = (q[bb * 32 + l] >> (s * 2)) & 3;
+            const int m = j / 32, l2 = j % 32;
+            const int qh = ((hm[l2] >> m) & 1) ^ 1;
+            y[j] = d * (float)scl[g] * (float)(ql - (qh << 2));
+        }
+    }
+}
+
+// block_iq4_xs: half d; uint16 scales_h; uint8 scales_l[4]; uint8 qs[128]  (136 B)
+void deq_iq4_xs(const uint8_t* x, float* y, int64_t n) {
+    for (int64_t b = 0; b < n / 256; ++b, x += 136, y += 256) {
+        const float d = fp16_to_fp32(ld16(x));
+        const uint16_t sh = ld16(x + 2);
+        const uint8_t* sl = x + 4;
+        const uint8_t* q = x + 8;
+        int scl[8];
+        for (int i = 0; i < 8; ++i) {
+            const int lo = (sl[i / 2] >> ((i % 2) * 4)) & 0xF;
+            const int hi = (sh >> (2 * i)) & 3;
+            scl[i] = (lo | (hi << 4)) - 32;
+        }
+        for (int g = 0; g < 8; ++g) {
+            const float dl = d * (float)scl[g];
+            for (int e = 0; e < 32; ++e) {
+                const int n2 = e / 16, l = e % 16;
+                const int nib = (q[g * 16 + l] >> (n2 * 4)) & 0xF;
+                y[g * 32 + e] = dl * (float)kvalues_iq4nl[nib];
+            }
+        }
+    }
+}
 }  // namespace
 
 void dequant_row(DType t, const void* src, float* dst, int64_t n) {
@@ -158,6 +223,9 @@ void dequant_row(DType t, const void* src, float* dst, int64_t n) {
         case DType::Q5_K: deq_q5_k(x, dst, n); break;
         case DType::Q6_K: deq_q6_k(x, dst, n); break;
         case DType::IQ4_NL: deq_iq4_nl(x, dst, n); break;
+        case DType::Q2_K: deq_q2_k(x, dst, n); break;
+        case DType::Q3_K: deq_q3_k(x, dst, n); break;
+        case DType::IQ4_XS: deq_iq4_xs(x, dst, n); break;
         default: throw std::runtime_error("dequant_row: tipo non supportato");
     }
 }

@@ -57,7 +57,9 @@ __host__ __device__ static inline void scale_min_k4(int j, const uint8_t* q, uns
 }
 
 // Dequant element i of a row of the given type. row = pointer to start of the row bytes.
-__device__ __forceinline__ float deq_elem(int type, const uint8_t* row, int64_t i) {
+// __forceinline__ dropped: nvcc inlines it within this TU (the kernel is in the same file), and the
+// non-inline symbol is also linkable from the CPU-emulator test (tests/test_dequant_cuda.cpp).
+__device__ float deq_elem(int type, const uint8_t* row, int64_t i) {
     switch (type) {
         case 0: return ((const float*)row)[i];                       // F32
         case 1: return fp16d(((const unsigned short*)row)[i]);       // F16
@@ -116,6 +118,44 @@ __device__ __forceinline__ float deq_elem(int type, const uint8_t* row, int64_t 
             else if (slot == 2) q = (int)((qlb[l] >> 4) | (((qhb[l] >> 4) & 3) << 4)) - 32;
             else q = (int)((qlb[l + 32] >> 4) | (((qhb[l] >> 6) & 3) << 4)) - 32;
             return d * (float)sc[nn * 8 + is + slot * 2] * (float)q;
+        }
+        case 10: {                                                   // Q2_K
+            int64_t b = i / 256; int j = (int)(i % 256);
+            const uint8_t* x = row + b * 84;
+            const float d = fp16d(*(const unsigned short*)(x + 80)), mn = fp16d(*(const unsigned short*)(x + 82));
+            const uint8_t* sc = x; const uint8_t* q = x + 16;
+            int g = j / 16, bb = j / 128, s = (j % 128) / 32, l = j % 32;
+            int v = (q[bb * 32 + l] >> (s * 2)) & 3;
+            return d * (float)(sc[g] & 0xF) * (float)v - mn * (float)(sc[g] >> 4);
+        }
+        case 11: {                                                   // Q3_K
+            int64_t b = i / 256; int j = (int)(i % 256);
+            const uint8_t* x = row + b * 110;
+            const float d = fp16d(*(const unsigned short*)(x + 108));
+            const uint8_t* hm = x; const uint8_t* q = x + 32; const uint8_t* sc = x + 96;
+            int gi = j / 16;
+            int lo = (sc[gi % 8] >> ((gi / 8) * 4)) & 0xF;
+            int hi = (sc[8 + gi % 4] >> ((gi / 4) * 2)) & 3;
+            float dl = d * (float)(lo | (hi << 4)) - d * 32.0f;
+            int bb = j / 128, s = (j % 128) / 32, l = j % 32;
+            int ql = (q[bb * 32 + l] >> (s * 2)) & 3;
+            int m = j / 32, l2 = j % 32;
+            int qh = ((hm[l2] >> m) & 1) ^ 1;
+            return dl * (float)(ql - (qh << 2));
+        }
+        case 23: {                                                   // IQ4_XS
+            int64_t b = i / 256; int j = (int)(i % 256);
+            const uint8_t* x = row + b * 136;
+            const float d = fp16d(*(const unsigned short*)x);
+            const unsigned short sh = *(const unsigned short*)(x + 2);
+            const uint8_t* sl = x + 4; const uint8_t* q = x + 8;
+            int g = j / 32;
+            int lo = (sl[g / 2] >> ((g % 2) * 4)) & 0xF;
+            int hi = (sh >> (2 * g)) & 3;
+            float dl = d * (float)(lo | (hi << 4)) - d * 32.0f;
+            int n2 = (j % 32) / 16, l = j % 16;
+            int nib = (q[g * 16 + l] >> (n2 * 4)) & 0xF;
+            return dl * (float)kq4[nib];
         }
         default: return 0.0f;
     }
