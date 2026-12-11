@@ -1,27 +1,94 @@
 # Sevente LLM
 
-Engine C++17/CUDA da zero per Qwen4-35B-A3B (GGUF Unsloth UD-Q4_K_XL). Stato: **Fase 3 (forward CPU di riferimento) scritta e verificata su mini-modello; da validare sul modello reale**.
+Engine C++14/17 + CUDA da zero per **Qwen4-35B-A3B** (GGUF Unsloth UD-Q4_K_XL: MoE 256 esperti, ibrido DeltaNet + full attention, HC, PLE, blocco MTP). Target GPU: **RTX 4090 (sm_89 / Ada, CC 8.9)**.
+
+Stato: forward CPU di riferimento verificato (= numpy a 1e-6); forward GPU residente validato sul GGUF reale (stessi top-5 del percorso CPU); MTP speculative decoding (CPU e GPU); QSA indexer stage 1; server OpenAI-compatible; adaptive runtime. Prossimo passo: QSA stage 2 (sparse attention oltre i 2048 token, vedi `plans/qsa-indexer-plan.md`).
+
+## Architettura
+
+```
+client (curl / server/static/index.html)
+   |  HTTP OpenAI-compatible
+server/app.py  (FastAPI proxy, zero inferenza)
+   |  JSON-lines su stdin/stdout (processo figlio)
+tools/q4_serve.cpp  (daemon: load 1 volta, sampling, cancel, streaming)
+   |
+src/engine.h  (Engine: adattatore CpuForward <-> GpuForward)
+   |                          |
+src/forward_cpu.cpp      src/CUDA/ (GpuForward, --gpu-full)
+(oracolo FP32)           kernels + orchestrazione + prefill batched
+   |                          |
+q4core: gguf / model / dequant / ops / tokenizer   ops_cuda.cu (matvec + cache VRAM)
+```
+
+- **`src/engine.h`** — stessa interfaccia (`step`, `prefill`, `mtp_step`, `save_state/restore_state`) per CPU e GPU-full; usato da `run_cpu` e `q4_serve`.
+- **`src/CUDA/`** — forward GPU residente diviso in 4 TU (vedi `plans/forward-cuda-split.md`): `forward_cuda_kernels.cu` (kernel namespace `gk`), `forward_cuda_orchestration.cu` (metodi `Impl`), `forward_cuda_prefill.cu` (prefill batched), `forward_cuda.cu` (thin: ctor/step/MTP).
+- **`src/adaptive_runtime/`** — libreria `q4adaptive` (C++17, indipendente da CUDA): profiler hardware, memory planner, scheduler PCIe, checkpoint manager; configurata da `adaptive_runtime.conf`, linkata in `q4_serve_cuda`.
+- **`server/app.py`** — proxy FastAPI OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`); fa spawn del daemon e fa da ponte HTTP <-> JSON-lines. Tutta la config via env `Q4_*` (vedi tabella sotto).
+- **`tools/q4_serve.cpp`** — daemon del motore: JSON-lines su stdin/stdout, sampling (top_k/top_p/min_p/penalties), cancel, streaming, MTP, expert promotion runtime.
+
+## Componenti
 
 | File | Cosa fa | Stato |
 |---|---|---|
 | `src/gguf.*` | parser GGUF v3, multi-shard, mmap | provato su GGUF finto con le shape reali |
 | `src/model.*` | iperparametri + mappa di tutti i 912 tensori con controllo di nome, shape, tipo | idem |
 | `tools/gguf_check.cpp` | valida il file e stampa il piano memoria con le dimensioni REALI degli esperti | |
-| `src/dequant.*` | dequantizzazione CPU Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL/BF16/F16/F32 | identica a gguf-py (errore 0) |
+| `src/dequant.*` | dequantizzazione CPU Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS/BF16/F16/F32 | identica a gguf-py (errore 0, 10 dtype) |
 | `src/ops.*` | rmsnorm, l2norm, softmax, matvec quantizzato (OpenMP), RoPE | |
-| `src/forward_cpu.*` | forward FP32 un token alla volta: HC, DeltaNet, full attention, MoE, PLE, logits | = numpy a 1e-6 sul mini-modello |
+| `src/forward_cpu.*` | forward FP32 un token alla volta: HC, DeltaNet, full attention, MoE, PLE, logits, MTP, oracolo QSA | = numpy a 1e-6 sul mini-modello |
 | `src/tokenizer.*` | tokenizer + detokenizer da GGUF: BPE GPT-2 byte-level (Ġ=space, byte-fallback sui 256 byte, NO `<0xNN>`), regex pre-tokenizer GPT-2, special `<\|...\|>` | round-trip 0 fails sul GGUF reale; id "hello"=14556 |
-| `src/ops_cuda.*` | kernel CUDA (RTX 4090 / CC 8.9): matvec dequantizate on-the-fly (F32/F16/BF16/Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL), block-per-row + warp reduce | = CPU matvec a 1e-7 sul GGUF reale (0 fails, 8 dtype) |
-| `src/forward_cuda.*` + `src/cuda_rt.h` | forward GPU RESIDENTE (`--gpu-full`): 21 kernel, routing MoE sul device, un solo sync per token; esperti in VRAM o host pinned zero-copy | emulato = numpy a 1.8e-6, compila per sm_89 (clang+ptxas); **da provare su GPU vera** |
-| `src/cuda_emu.h` + `tests/test_gpu_forward.cpp` | emulatore CPU dei kernel + test (8 dtype vs CPU, forward vs numpy) | |
-| `src/forward_cuda.*` (QSA) + `src/forward_cpu.*` (QSA) + `tests/test_qsa_indexer.cpp` | indexer QSA stage 1: kerneli CUDA `k_idx_q`/`k_idx_pool`/`k_idx_score` (`Q4_QSA=1`) + oracolo CPU `qsa_indexer`; test = score CPU==GPU (3.1e-6) | side path: attention e mai densa, ctx <= 2048 unchanged |
+| `src/ops_cuda.*` | kernel CUDA (RTX 4090 / CC 8.9): matvec dequantizate on-the-fly (F32/F16/BF16/Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS), block-per-row + warp reduce; cache pesi compressi in VRAM (tier 0 sempre pin, tier 1 esperti LRU) | = CPU matvec a 1e-7 sul GGUF reale (0 fails, 11 dtype) |
+| `src/CUDA/` + `src/cuda_rt.h` | forward GPU RESIDENTE (`--gpu-full`): routing MoE sul device, un solo sync per token; esperti in VRAM o host pinned zero-copy; prefill batched (GEMM a tile); CUDA graph per bucket di pos; MTP sul device (`Q4_MTP_GPU=1`) | emulato = numpy a 1.8e-6; validato su GPU vera (stessi top-5 del CPU) |
+| `src/cuda_emu.h` + `tests/test_gpu_forward.cpp` | emulatore CPU dei kernel + test (8 dtype vs CPU, forward vs numpy, MTP GPU) | |
+| QSA indexer (stage 1) | kerneli CUDA `k_idx_q`/`k_idx_pool`/`k_idx_score` (`Q4_QSA=1`) + oracolo CPU `qsa_indexer`; test = score CPU==GPU (3.1e-6) | side path: attention e' mai densa, ctx <= 2048 unchanged |
 | `src/engine.h` | adattatore CPU / GPU-full per `run_cpu` e `q4_serve` | |
-| `tools/run_cpu.cpp` | inferenza su `--prompt` text (via tokenizer) ou id (`--ids`); `--detok` stampat i generated token su text; `--trace` registra routing | coherent sentence sul GGUF reale |
+| `src/expert_list.h` | lista binaria per-layer degli esperti realmente usati (formato `Q4EXPL`), letta da GpuForward all'avvio | |
+| `src/adaptive_runtime/` | profiler HW + memory planner + PCIe scheduler + checkpoint manager (`q4adaptive`, C++17) | testato (`tests/test_adaptive_runtime.cpp`) |
+| `tools/run_cpu.cpp` | inferenza su `--prompt` text (via tokenizer) o id (`--ids`); `--detok`, `--trace`, `--gpu`, `--gpu-full`, `--mtp` | coherent sentence sul GGUF reale |
+| `tools/q4_serve.cpp` | daemon JSON-lines: sampling, cancel, streaming, MTP, expert promotion runtime (`Q4_PROMOTE_EVERY`) | |
+| `tools/q4_experts.cpp` | calibrazione: produce `used.q4exp` (esperti usati per layer) dai prompt di `calib.txt` | |
 | `tests/gen_mini_model.py` + `tests/test_forward.cpp` | mini-modello GGUF casuale + riferimento numpy indipendente | |
 | `ref/FORMULE.md` | formule del forward lette da `qwen4exp.cpp` di llama.cpp | da confermare numericamente |
 | `tests/make_fake_gguf.py` | genera due shard finti sparsi (nessuno spazio reale) | |
+| `bench.sh` / `bench_flags.sh` | benchmark throughput + profili ncu dei kernel matvec/MoE | |
+| `make_89.sh` + `serve_89.conf` | build sm_89 ottimizzata (`-O3 --ptxas-options=-O3`) + avvio server con env da conf | |
+| `serve_experts.sh` | "does everything": build CPU+GPU, calibra experts list, serve `--gpu-full --expert-list` | |
 
-## Build (senza CUDA, per ora)
+## Sorgami safetensors (HF)
+
+The engine reads ONLY GGUF (mmap + quant layout). The HF repo https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/main
+publishes **safetensors BF16** (sharded). Path: convert ONCE with `tools/safetensors_to_gguf.py` -> sidecar `.gguf`.
+Auto-detect: `run_cpu`, `q4_serve`, `q4_experts`, `gguf_check` accept a `.safetensors` file or a directory;
+they run the converter and cache the sidecar `<base>-q4.gguf` (reused if newer than the source).
+
+```bash
+# 1) download the HF repo (huggingface-cli) then convert once
+huggingface-cli download Qwen/Qwen4-35B-A3B --local-dir models/Qwen4-35B-A3B
+python3 tools/safetensors_to_gguf.py models/Qwen4-35B-A3B models/Qwen4-35B-A3B-q4.gguf \
+    --config models/Qwen4-35B-A3B/config.json --tokenizer models/Qwen4-35B-A3B/tokenizer.json --qtype bf16
+# 2) then use the GGUF as usual (or pass the safetensors dir: auto-detect does the same)
+./build_cuda/q4_serve_cuda models/Qwen4-35B-A3B-q4.gguf --gpu-full
+```
+
+- `--qtype bf16` = native (no quantization error, ~70 GB file); `--qtype q8_0` = quantized (smaller,
+  the engine dequantizes on-the-fly; Q4_K/Q5_K/Q6_K/IQ4_NL not emitted by the converter — for those use the
+  Unsloth GGUF). Norms/bias/router stay F32 (the loader requires it).
+- The converter maps HF names (`model.layers.N.*`) -> GGUF (`blk.N.*`) and reads hparams from `config.json`
+  via an alias table; if the repo changes names, pass `--name-map map.json` (exact or `re:` regex keys).
+- Test path: `tests/make_fake_safetensors.py <dir>` (mini safetensors + config + tokenizer) -> converter -> `gguf_check`.
+
+## Quickstart (RTX 4090)
+
+```bash
+# build sm_89 + calibrazione experts + avvio server (env da serve_89.conf)
+./make_89.sh                      # oppure: ./make_89.sh --no-build --port 4332
+# "does everything" (build + calibrazione experts + serve --gpu-full):
+./serve_experts.sh "The capital of France is" --ctx 2048 --n 16
+# poi: xdg-open http://127.0.0.1:4332/   (chat UI in server/static/)
+```
+
+## Build (senza CUDA)
 ```bash
 g++ -std=c++17 -O2 -Wall -Wextra -o gguf_check tools/gguf_check.cpp src/gguf.cpp src/model.cpp
 ./gguf_check /percorso/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf 17
@@ -34,6 +101,10 @@ Il secondo argomento sono i GB di VRAM per gli esperti. Copia prima i due shard 
 python3 tests/gen_mini_model.py /tmp/mini
 g++ -std=c++14 -O2 -fopenmp -o test_forward tests/test_forward.cpp src/forward_cpu.cpp src/ops.cpp src/dequant.cpp src/model.cpp src/gguf.cpp
 ./test_forward /tmp/mini
+# kernel CUDA senza GPU (emulatore):
+cmake --build build --target test_gpu_forward_emu && ./build/test_gpu_forward_emu /tmp/mini /tmp/dq
+# (oppure sh tests/emu_build.sh /tmp/mini /tmp/dq)
+ctest --test-dir build    # test_adaptive_runtime
 ```
 
 ## Inferenza di riferimento sul modello reale (lenta: CPU, FP32)
@@ -50,62 +121,65 @@ python3 tools/trace_to_npz.py /tmp/tr 40 8     # -> /tmp/tr.npz per expert_polic
 ./build/test_tokenizer models/.../Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf   # round-trip, 0 fails
 ```
 
-## Build CUDA (Fase 4: kernel RTX 4090 / CC 8.9)
-NOTE: `/usr/bin/nvcc` is a wrapper that needs `$CUDAVER` set (empty -> tries `/usr/local/cuda-/bin/nvcc`).
-Point CMake at the real toolkit, and wipe any stale `build_cuda` cache from another workspace:
+## Build CUDA (kernel RTX 4090 / CC 8.9)
+NOTE: `/usr/bin/nvcc` e' un wrapper che richiede `$CUDAVER` impostato (vuoto -> cerca `/usr/local/cuda-/bin/nvcc`).
+Punta CMake al toolkit reale e cancella eventuali cache `build_cuda` stale di altri workspace:
 ```bash
 rm -rf build_cuda
 cmake -S . -B build_cuda -DQ4_CUDA=ON -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
 ```
-(Or `export CUDAVER=13.1` so the wrapper resolves; then plain `-DQ4_CUDA=ON` works.)
+(oppure `export CUDAVER=13.1` cosi' il wrapper risolve; allora basta `-DQ4_CUDA=ON`.)
 ```bash
 cmake --build build_cuda --target test_cuda_matvec -j
 ./build_cuda/test_cuda_matvec models/.../Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 # -> 8 dtype GPU matvec == CPU a 1e-7 (0 fails)
 
-# full inference with matvec on GPU (--gpu): SAME forward, weights streamed from mmap
+# full inference con matvec su GPU (--gpu): STESSO forward, pesi streammati da mmap
 cmake --build build_cuda --target run_cpu_cuda -j
 ./build_cuda/run_cpu_cuda models/.../Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --prompt "The capital of France is" --n 8 --detok --gpu
-# -> gen (text):  Paris. The capital of France is not   (== CPU, top-5 identical)
+# -> gen (text):  Paris. The capital of France is not   (== CPU, top-5 identici)
 ```
 
 ## MTP speculative decoding (`--mtp`)
-The model ships an MTP draft block (`nextn_predict_layers>=1`, block `il=n_layer`). `q4_serve --mtp`
-runs MTP-1 speculation (greedy): trunk proposes `t0`, the draft block proposes `t1` from the trunk
-residual, the trunk verifies `t0`; if `t0`'s own top-1 equals `t1` we accept both. The draft KV cache
-is kept aligned with the accepted prefix (warmed during prefill). Correct by construction: output is
-identical to plain greedy decode, only faster when the draft agrees. Falls back to plain decode if the
-GGUF has no MTP block or `temperature>0`.
+Il modello ha un blocco MTP di draft (`nextn_predict_layers>=1`, blocco `il=n_layer`). `q4_serve --mtp`
+esegue speculation MTP-1 (greedy): il tronco propone `t0`, il blocco di draft propone `t1` dal residuo
+del tronco, il tronco verifica `t0`; se il top-1 di `t0` coincide con `t1` accettiamo entrambi. La KV
+cache del draft resta allineata col prefisso accettato (riscaldata durante il prefill). Corretto by
+construction: output identico al greedy decode, solo piu' veloce quando il draft coincide. Fallback al
+decode normale se il GGUF non ha il blocco MTP o `temperature>0`.
 ```bash
 ./build_cuda/q4_serve_cuda models/.../...-00001-of-00002.gguf --gpu --mtp
 ```
+Su GPU-full il draft gira sul device SOLO con `Q4_MTP_GPU=1` (`--mtp` lo imposta da solo); la KV del
+draft vive sul device.
 
-## GPU throughput (sync collapse)
-`ops_cuda.cu` resident path now launches ALL rows of a tensor in ONE kernel (grid=nrows) and does a
-SINGLE D2H copy, instead of one launch+sync per 192MB tile. The per-tile device sync was the dominant
-decode cost (~2560 syncs/token). Streaming fallback still tiles (weights not resident).
+## GPU throughput (sync collapse + fuse + graph)
+- `ops_cuda.cu` resident path: TUTTE le righe di un tensor in UN kernel (grid=nrows) + UN solo D2H,
+  invece di un launch+sync per tile da 192MB. Il sync per-tile era il costo dominante del decode (~2560 sync/token).
+- `Q4_FUSE=1`: matvec fuse — fino a 4 matvec indipendenti con lo stesso x e lo stesso K in un solo lancio.
+- `Q4_GRAPH=1`: CUDA graph per bucket di pos — replay dell'intero body per-token come UN launch per bucket
+  (richiede `Q4_GRAPH_MARGIN_MB` di headroom, default 1024).
+- `Q4_PF_GEMM=1` (default): proiezioni batched del prefill via GEMM a tile; `Q4_PF_GEMM=0` = vecchio `k_matvec_batch`.
+- `Q4_PREFILL_CHUNK=N`: token per lancio batched nel prefill (default 256).
+- Benchmark: `sh bench.sh LABEL` (velocita' + profili ncu di `k_matvec`/`k_moe_*`); `sh bench_flags.sh` confronta `Q4_FUSE`/`Q4_GRAPH`.
 
 ## VRAM-max (resident weight cache, strategy A)
-`ops_cuda.cu` now pins weights **compressed** on the GPU (kernel dequantizes on the fly) under a byte budget,
-so the H2D weight copy is skipped on a cache hit. Tier 0 (shared expert, norms, attention, output proj) = always
-pinned; Tier 1 (the 256 MoE experts) = pinned on demand, LRU-evicted.
+`ops_cuda.cu` pinna i pesi **compressi** sulla GPU (il kernel dequantizza on-the-fly) sotto un budget in byte,
+cosi' la copia H2D dei pesi si salta su cache hit. Tier 0 (shared expert, norms, attention, output proj) = sempre
+pin; Tier 1 (i 256 esperti MoE) = pin on demand, LRU-evicted.
 ```bash
 Q4_VRAM_PIN_GB=20 ./build_cuda/q4_serve_cuda models/.../...-00001-of-00002.gguf --gpu   # cap pinned bytes
-# unset Q4_VRAM_PIN_GB -> auto: cudaMemGetInfo free minus 1 MB margin
+# unset Q4_VRAM_PIN_GB -> auto: cudaMemGetInfo free meno 1 MB di margine
 ```
-Model 36 GB > 23 GB VRAM: not all weights fit; tier-0 + as many hot experts as fit stay resident, the rest stream.
-Tune `Q4_VRAM_PIN_GB` to fill VRAM without OOM (start ~20, watch `nvidia-smi`).
-```
-NOTE: model 36 GB > 23 GB VRAM -> full forward su GPU NO fit. Fase 4 = kerneli correct +
-validated vs CPU; full GPU forward serve expert streaming (upload 1 expert at a time) ou
-quantizate su GPU.
+Modello 36 GB > 23 GB VRAM: non tutti i pesi ci stanno; tier-0 + quanti piu' esperti caldi ci stanno restano
+residenti, il resto streamma. Regola `Q4_VRAM_PIN_GB` per riempire la VRAM senza OOM (parti da ~20, osserva `nvidia-smi`).
 
 ## Forward GPU residente (`--gpu-full`)
 Il percorso `--gpu` offloada solo le matvec (H2D + kernel + D2H + sync a ogni chiamata). `--gpu-full` tiene tutto sul device:
 residua HC, DeltaNet (stato 128x128 per head), KV cache, PLE, router MoE (softmax + top-8 + pesi) e proiezione finale.
 Unico sync per token = copia dei logits. Pesi non-esperti (~2.5 GB) in VRAM; esperti: i primi N layer in VRAM, gli altri
 in memoria host **pinned e mappata**, letta dai kernel via PCIe (nessuna copia, nessun sync: gli indici degli esperti
-non tornano mai all'host). N dipende dalla VRAM libera (override: `--expert-vram-gb X`; il margine lasciato libero e' 700 MB, regolabile con `Q4_VRAM_MARGIN_MB`).
+non tornano mai all'host). N dipende dalla VRAM libera (override: `--expert-vram-gb X`; il margine lasciato libero e' 256 MB, regolabile con `Q4_VRAM_MARGIN_MB`).
 ```bash
 cmake -S . -B build_cuda -DQ4_CUDA=ON && cmake --build build_cuda --target test_gpu_forward run_cpu_cuda q4_serve_cuda -j
 # 1) test numerico sulla GPU vera (mini-modello + 8 dtype): atteso OK, errore ~1e-6
@@ -116,33 +190,40 @@ python3 tests/gen_mini_model.py /tmp/mini && python3 tools/gen_dequant_ref.py /t
 # 3) server
 ./build_cuda/q4_serve_cuda models/.../...-00001-of-00002.gguf --gpu-full --expert-vram-gb 17
 ```
-Limiti: niente MTP con `--gpu-full` (il draft block gira solo su CpuForward); contesto <= 2048 (attention densa, come la CPU).
-NOTE: `Q4_MTP_GPU=1` abilita the MTP draft block ON the GPU (works WITH `--gpu-full`); the "niente MTP"
-above applies only to the plain `--mtp` CPU path. With `Q4_MTP_GPU=1` the draft KV cache lives on the device.
+Limiti: contesto <= 2048 (attention densa, come la CPU; il decode dense usa shared-mem `scap=pos+1` che
+supera il limite per-block CUDA oltre). MTP su GPU-full solo con `Q4_MTP_GPU=1`.
+
+### Placement memoria (RTX 4090 24 GB, modello ~24.7 GB)
+- `--expert-list used.q4exp`: promote in VRAM SOLO gli esperti calibrati (da `tools/q4_experts.cpp` su `calib.txt`); gli altri restano in host pinned zero-copy. Cap opzionale: `--expert-vram-gb X` / `Q4_EXPERT_VRAM_GB`.
+- `Q4_PROMOTE_EVERY=N`: promotion runtime — ogni N token serviti, ribilancia esperti VRAM <-> host pinned per conteggio d'uso; riscrive `used.q4exp` (`Q4_PROMOTE_PATH`).
+- `Q4_DENSE_ON_RAM=1`: pesi densi del tronco in host pinned RAM (zero-copy PCIe) invece di VRAM; libera VRAM a costo di traffico PCIe. Incompatibile con `--mmap`.
+- `Q4_KV_HOST=1`: KV cache in host pinned RAM invece di VRAM.
+- `Q4_KV_Q8=1`: KV cache quantizzata Q8 per segment (head_dim): 1 float scale + int8 per elemento, ~3.7x meno memoria, errore trascurabile. Funziona su CPU e GPU.
+- `Q4_MMAP=1` (`--mmap`): tutto il modello in VRAM con UN bulk `cudaMemcpyAsync` dopo `cudaHostRegister` del GGUF mappato: load piu' veloce, bypassa expert-list/budget; implica `--gpu-full`, MTP spento.
 
 ## QSA indexer (stage 1: raw key + pooled key + score)
 The QSA indexer selects blocks of `compress_ratio`=`kpool`=4 tokens (max `top_k/kpool`=512 blocks + the
 incomplete tail). For context <= 2048 the selection covers everything, so DENSE attention is equivalent
 (see `ref/FORMULE.md` §4). Beyond 2048 the indexer is required; it is NOT implemented yet.
 Stage 1 computes the indexer as a SIDE path (raw key + pooled key + score) WITHOUT changing the attention:
-- GPU: `k_idx_q` / `k_idx_pool` / `k_idx_score` in `src/forward_cuda.cu`, gated by `Q4_QSA=1` (direct exec only).
+- GPU: `k_idx_q` / `k_idx_pool` / `k_idx_score` in `src/CUDA/forward_cuda_kernels.cu`, gated by `Q4_QSA=1` (direct exec only).
 - CPU oracle: `qsa_indexer` in `src/forward_cpu.cpp` (always computed), getter `qsa_get_score`.
-- Test: `tests/test_qsa_indexer.cpp` -> score CPU==GPU (3.1e-6) and the side path never breaks the dense forward.
-Semantica letta da `ref/qwen4exp.cpp` `build_qsa_sel`: pooling PRECEDE norm e rope; the pooled key is
-rotated to the position of the FIRST member of the block. Still pending: `k_idx_topk` -> `sel_idx`, then
-`k_attn_sparse` (two-pass/split-K, no O(pos) shared) to lift the 2048 ceiling, then batched prefill.
-Roadmap + memory numbers (KV Q8 ~10.4 KB/token, indexer cache ~1.6-10 GB at 1M): see `plans/qsa-indexer-plan.md`.
+- Test: `tests/test_qsa_indexer.cpp` -> score CPU==GPU (3.1e-6) e lo side path non rompe mai il forward denso.
+Semantica letta da `ref/qwen4exp.cpp` `build_qsa_sel`: pooling PRECEDE norm e rope; il pooled key e'
+ruotato alla posizione del PRIMO membro del blocco. Ancora da fare: `k_idx_topk` -> `sel_idx`, poi
+`k_attn_sparse` (two-pass/split-K, no O(pos) shared) per alzare il tetto dei 2048, poi prefill batched per 1M.
+Roadmap + numeri di memoria (KV Q8 ~10.4 KB/token, indexer cache ~1.6-10 GB a 1M): vedi `plans/qsa-indexer-plan.md`.
 Senza GPU i kernel si provano con l'emulatore: `cmake --build build --target test_gpu_forward_emu && ./build/test_gpu_forward_emu /tmp/mini /tmp/dq`
 (oppure `sh tests/emu_build.sh /tmp/mini /tmp/dq`). L'emulatore verifica indici, riduzioni e barriere, non le prestazioni.
 
 ## Server OpenAI-compatible (FastAPI)
-`tools/q4_serve.cpp` = daemon del motor: loada la modell ONE time, loop su JSON-lines stdin/stdout.
+`tools/q4_serve.cpp` = daemon del motore: loada il modello ONE time, loop su JSON-lines stdin/stdout.
 `server/app.py` = FastAPI proxy OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`).
 
 ```bash
 # 1) build engine daemon
 cmake -S . -B build && cmake --build build --target q4_serve -j
-# (GPU variant: cmake -S . -B build_cuda -DQ4_CUDA=ON && cmake --build build_cuda --target q4_serve_cuda -j)
+# (variante GPU: cmake -S . -B build_cuda -DQ4_CUDA=ON && cmake --build build_cuda --target q4_serve_cuda -j)
 
 # 2) install deps
 pip install -r server/requirements.txt
@@ -167,7 +248,37 @@ uvicorn server.app:app --host 0.0.0.0 --port 8000
 curl localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"qwen4-35b","messages":[{"role":"user","content":"The capital of France is"}],"max_tokens":16,"temperature":0}'
 ```
-NOTE: chat template `<|im_start|>role\n...<|im_end|>` is a fallback; if the GGUF ships `tokenizer.chat_template`, use it.
+NOTE: chat template `` role\n...`` e' un fallback; se il GGUF porta `tokenizer.chat_template`, si usa quello.
+
+### Variabili d'ambiente del server (`Q4_*`)
+| Env | Default | Significato |
+|---|---|---|
+| `Q4_MODEL` | — | path del primo shard GGUF |
+| `Q4_SERVE_BIN` | `./build_cuda/q4_serve_cuda` | binario del daemon |
+| `Q4_GPU` | `0` | `1` = `--gpu-full` (forward residente) |
+| `Q4_CTX` | `2048` | contesto massimo (tetto motore: 2048) |
+| `Q4_MODEL_ID` | `q4` | id modello esposto via `/v1/models` |
+| `Q4_LOG` | — | stderr del daemon -> file (es. `engine.log`) |
+| `Q4_MTP` | `1` su CPU, `0` su GPU-full | MTP speculative decoding (`--mtp` imposta `Q4_MTP_GPU=1` su GPU) |
+| `Q4_MMAP` | `0` | bulk-load dell'intero modello in VRAM (implica `--gpu-full`, MTP spento) |
+| `Q4_EXPERT_LIST` | — | lista esperti calibrati da promote in VRAM (`used.q4exp`) |
+| `Q4_EXPERT_VRAM_GB` | auto | cap VRAM per gli esperti promote |
+| `Q4_PROMOTE_EVERY` | `0` (off) | ribilanciamento esperti ogni N token serviti |
+| `Q4_PROMOTE_PATH` | `used.q4exp` | dove riscrivere la lista aggiornata |
+| `Q4_KV_HOST` | `0` | KV cache in host pinned RAM (zero-copy PCIe) |
+| `Q4_KV_Q8` | `0` | KV cache quantizzata Q8 (~3.7x meno memoria) |
+| `Q4_DENSE_ON_RAM` | `0` | pesi densi del tronco in host pinned RAM (incompatibile con `--mmap`) |
+| `Q4_GRAPH` | `1` | CUDA graph per bucket di pos (decode) |
+| `Q4_FUSE` | `1` | matvec fuse (fino a 4 matvec in un lancio) |
+| `Q4_PF_GEMM` | `1` | GEMM a tile nel prefill batched (`0` = vecchio `k_matvec_batch`) |
+| `Q4_PF_GEMM_DIAG` | `0` | stampa i conteggi GEMM vs matvec per prefill su stderr |
+| `Q4_PREFILL_CHUNK` | `0` (=256) | token per lancio batched nel prefill |
+| `Q4_QSA` | `0` | abilita l'indexer QSA stage 1 (side path, attention resta densa) |
+| `Q4_FORWARD_PARAMS` | `1` | inoltra top_p/top_k/min_p/seed/penalties al daemon |
+| `Q4_CORS` | — | origin consentiti per il browser (`*` = any) |
+| `Q4_VRAM_PIN_GB` | auto | cap della cache pesi pinati in VRAM (percorso `--gpu`) |
+| `Q4_VRAM_MARGIN_MB` | `256` | margine VRAM lasciato libero dopo gli esperti |
+| `Q4_GRAPH_MARGIN_MB` | `1024` | headroom VRAM per `cudaGraphInstantiate` con `Q4_GRAPH=1` |
 
 ### Server logs
 The engine daemon's stderr is captured so crashes are visible. Set `Q4_LOG=/tmp/q4.log` to write it to a file;
@@ -186,6 +297,15 @@ FastAPI serves it at `/` (and `/static/{name}`). Open the browser on the server 
 xdg-open http://localhost:8000/    # or any browser
 ```
 The page POSTs to `/v1/chat/completions` (same-origin, no CORS needed).
+
+### Avvio rapido con config (`make_89.sh` + `serve_89.conf`)
+`make_89.sh` builda sm_89 (`-O3 --ptxas-options=-O3`), esporta le `Q4_*` da `serve_89.conf` e lancia uvicorn:
+```bash
+./make_89.sh [--conf serve_89.conf] [--host 127.0.0.1] [--port 4332] [--no-build]
+```
+`serve_89.conf` e' la config di riferimento per RTX 4090: `Q4_GPU=1`, `Q4_DENSE_ON_RAM=1`, `Q4_KV_HOST=1`,
+`Q4_KV_Q8=1`, `Q4_EXPERT_VRAM_GB=21`, `Q4_EXPERT_LIST=used.q4exp`, `Q4_PROMOTE_EVERY=4096`,
+`Q4_GRAPH=1`, `Q4_FUSE=1`, `Q4_PF_GEMM=1`, `Q4_QSA=1`, `Q4_PREFILL_CHUNK=4096`.
 
 ## Prossimo passo
 QSA indexer beyond stage 1 (see `plans/qsa-indexer-plan.md`): `k_idx_topk` -> `sel_idx`, then `k_attn_sparse`
