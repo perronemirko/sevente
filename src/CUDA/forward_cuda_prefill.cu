@@ -1,0 +1,472 @@
+// AATEL ANTI-AI TRAINING Ethical License (aatel) v2.1
+// Copyright (c) 2026 Mirko Perrone
+// Full text + terms: see LICENSE (aatel.org mirko perrone)
+// NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
+//
+// forward_cuda_prefill.cu - batched prefill (port from Strata): pb_* scratch + GpuForward::prefill().
+#include "forward_cuda.h"
+#include "cuda_rt.h"
+#include "dequant.h"
+#include "ops.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include "forward_cuda_launch.h"
+#include "forward_cuda_kernels.h"
+#include "forward_cuda_impl.h"
+namespace q4 {
+// ---------------------------------------------------------------------- prefill (batched prompt, port from Strata)
+// Process a chunk of prompt tokens at once: batched matvec for projections, sequential
+// for DeltaNet state / causal attention / PLE. One sync at the end (last token's logits).
+// chunk_size: internal chunk (0 = auto from Q4_PREFILL_CHUNK or 256).
+const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int chunk_size) {
+    Impl& I = *p_;
+    const Hparams& h = I.h;
+    if (n <= 0) return nullptr;
+    if (I.pos + n > I.max_ctx) throw std::runtime_error("prefill: context overflow");
+
+    // chunk size: env Q4_PREFILL_CHUNK or param or default 256
+    static const int env_chunk = [] { const char* e = getenv("Q4_PREFILL_CHUNK"); return e ? atoi(e) : 0; }();
+    const int CS = chunk_size > 0 ? chunk_size : (env_chunk > 0 ? env_chunk : 256);
+
+    const int E = I.E, HC = I.HC, K = h.n_expert_used, NL = h.n_layer;
+    const int FF = h.n_ff_exp, FS = h.n_ff_shexp, NE = h.n_expert;
+    const int NV = h.ssm_dt_rank, S = h.ssm_state;
+    const int conv_dim = I.conv_dim, val_dim = I.val_dim;
+    const int qh = I.qh, kvd = I.kvd;
+    const int hc_lr = h.hc_low_rank;
+
+    // Percorsi paralleli sui token (default ON): un lancio per chunk invece di uno per token. Q4_PF_HC / Q4_PF_DN / Q4_PF_ATT=0
+    // ripristinano il ciclo per token originale (oracolo di confronto e bisect). HC e DN sono bit-identici al vecchio percorso;
+    // l'attention usa softmax online (stessa matematica, ordine di somma diverso dallo split-K: differenze ~1e-7 relative).
+    static const bool pf_hc_env = [] { const char* e = getenv("Q4_PF_HC"); return !e || atoi(e) != 0; }();
+    static const bool pf_dn_env = [] { const char* e = getenv("Q4_PF_DN"); return !e || atoi(e) != 0; }();
+    static const bool pf_att_env = [] { const char* e = getenv("Q4_PF_ATT"); return !e || atoi(e) != 0; }();
+    const bool pf_hc = pf_hc_env;
+    const bool pf_dn = pf_dn_env && S % 32 == 0 && S <= 256 && I.kc >= 2 && I.kc - 1 <= 7;
+    const int pf_G = h.n_head_kv > 0 ? h.n_head / h.n_head_kv : 0;
+    const bool pf_att = pf_att_env && pf_G >= 1 && pf_G <= gk::kMaxG && h.n_head % h.n_head_kv == 0 && h.head_dim % 4 == 0 &&
+                        (!I.kv_q8 || I.kv_seg % 4 == 0) &&
+                        (size_t)(pf_G * (gk::kAttnChunk + 2 * h.head_dim) + 32) * sizeof(float) <= 48 * 1024;
+    {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            fprintf(stderr, "[prefill] parallelo sui token: hc=%d dn=%d att=%d (Q4_PF_HC/Q4_PF_DN/Q4_PF_ATT=0 per il percorso per-token)\n",
+                    (int)pf_hc, (int)pf_dn, (int)pf_att);
+        }
+    }
+    // kernel HC su T token: un lancio (pf_hc) oppure il ciclo per token originale
+    auto hc_rmsnorm = [&](const float* nw, int T) {
+        if (pf_hc) {
+            Q4_LAUNCH(gk::k_rmsnorm_gb, dim3(h.hc, T), kSmBlock, gk::kRed, I.pb_res, nw, I.pb_xn, E, E, h.rms_eps);
+        } else {
+            for (int t = 0; t < T; ++t)
+                Q4_LAUNCH(gk::k_rmsnorm_g, h.hc, kSmBlock, gk::kRed,
+                          I.pb_res + (size_t)t * HC, nw, I.pb_xn + (size_t)t * HC, E, E, h.rms_eps);
+        }
+    };
+    auto hc_lo_all = [&](int T) {
+        if (pf_hc) {
+            Q4_LAUNCH(gk::k_hc_lo_b, T, kSmBlock, 0, I.pb_li, I.pb_lo, I.pb_inj, hc_lr, h.hc, 1.0f / (float)h.hc);
+        } else {
+            for (int t = 0; t < T; ++t)
+                Q4_LAUNCH(gk::k_hc_lo, 1, kSmBlock, 0, I.pb_li + (size_t)t * (hc_lr + h.hc),
+                          I.pb_lo + (size_t)t * hc_lr, I.pb_inj + (size_t)t * h.hc,
+                          hc_lr, h.hc, 1.0f / (float)h.hc);
+        }
+    };
+    auto hc_mix_all = [&](int T) {
+        if (pf_hc) {
+            Q4_LAUNCH(gk::k_hc_mix_b, dim3(cdiv(E, kSmBlock), T), kSmBlock, 0, I.pb_xn, I.pb_gate, I.pb_cur, E, h.hc);
+        } else {
+            for (int t = 0; t < T; ++t)
+                Q4_LAUNCH(gk::k_hc_mix, cdiv(E, kSmBlock), kSmBlock, 0,
+                          I.pb_xn + (size_t)t * HC, I.pb_gate + (size_t)t * HC,
+                          I.pb_cur + (size_t)t * E, E, h.hc);
+        }
+    };
+    auto hc_combine_all = [&](int T) {
+        if (pf_hc) {
+            Q4_LAUNCH(gk::k_hc_combine_b, dim3(cdiv(E, kSmBlock), T), kSmBlock, 0, I.pb_res, I.pb_blk, I.pb_inj, E, h.hc);
+        } else {
+            for (int t = 0; t < T; ++t)
+                Q4_LAUNCH(gk::k_hc_combine, cdiv(E, kSmBlock), kSmBlock, 0,
+                          I.pb_res + (size_t)t * HC, I.pb_blk + (size_t)t * E,
+                          I.pb_inj + (size_t)t * h.hc, E, h.hc);
+        }
+    };
+
+    // Proiezione batched Y[t][r] = W[r].X[t]. GEMM a tile se applicabile, altrimenti il vecchio k_matvec_batch.
+    // Q4_PF_GEMM=0 ripristina sempre il vecchio percorso. Il GEMM NON e' bit-identico a row_dot (ordine di somma e
+    // dequant diversi): attese differenze ~1e-6 relative.
+    static const bool pf_gemm_env = [] { const char* e = getenv("Q4_PF_GEMM"); return !e || atoi(e) != 0; }();
+    auto mvb = [&](const Dev& w, const float* x, float* y, int Kd, int rows, int T) {
+        bool use_gemm = pf_gemm_env && T >= 16 && rows >= 16 && (Kd % 32) == 0 && (((uintptr_t)x & 15) == 0);
+        switch (w.type) {
+            case 0: case 1: case 30: case 8: case 20: break;
+            case 12: case 13: case 14: if (Kd % 256 != 0) use_gemm = false; break;
+            default: use_gemm = false; break;
+        }
+        if (use_gemm) {
+            Q4_LAUNCH(gk::k_gemm_batch, dim3(cdiv(T, gk::kGemmBT), cdiv(rows, gk::kGemmBR)), gk::kGemmThreads,
+                      gk::kGemmSmem, w.type, w.p, w.rb, Kd, rows, x, y, T);
+        } else {
+            const int nl = pick_nl(w.type, Kd);
+            const int rpb = (kMvBlock / 32) * (32 / nl);
+            Q4_LAUNCH(gk::k_matvec_batch, dim3(cdiv(rows, rpb), T), kMvBlock, xs_bytes(Kd),
+                      w.type, w.p, w.rb, Kd, rows, x, y, T, nl);
+        }
+    };
+
+    // batched scratch: allocate once, reuse across chunks
+    // layout: [CS * size] for each buffer
+    if (I.pb_alloc && I.pb_cs < CS) {
+        float* pp_list[] = {I.pb_emb,I.pb_res,I.pb_xn,I.pb_cur,I.pb_blk,I.pb_li,I.pb_lo,I.pb_inj,I.pb_gate,I.pb_qkvz,I.pb_ba,I.pb_beta,I.pb_g,I.pb_conv,I.pb_o,I.pb_fin,I.pb_qf,I.pb_q,I.pb_gattn,I.pb_kraw,I.pb_vraw,I.pb_att,I.pb_rl,I.pb_hgu,I.pb_oexp,I.pb_gs,I.pb_us,I.pb_osh,I.pb_sg,I.pb_wts,I.pb_ple};
+        for (int i = 0; i < 31; ++i) I.release(pp_list[i]);
+        I.release(I.pb_ids);
+        I.pb_alloc = false; I.pb_cs = 0;
+    }
+    if (!I.pb_alloc || I.pb_cs < CS) {
+        auto palloc = [&](size_t n) -> float* {
+            void* p = dmalloc(n * sizeof(float));
+            I.dev_allocs.push_back(p);
+            return (float*)p;
+        };
+        auto palloc_i = [&](size_t n) -> int* {
+            void* p = dmalloc(n * sizeof(int));
+            I.dev_allocs.push_back(p);
+            return (int*)p;
+        };
+        I.pb_emb   = palloc((size_t)CS * E);
+        I.pb_res   = palloc((size_t)CS * HC);
+        I.pb_xn    = palloc((size_t)CS * HC);
+        I.pb_cur   = palloc((size_t)CS * E);
+        I.pb_blk   = palloc((size_t)CS * E);
+        I.pb_li    = palloc((size_t)CS * (hc_lr + h.hc));
+        I.pb_lo    = palloc((size_t)CS * hc_lr);
+        I.pb_inj   = palloc((size_t)CS * h.hc);
+        I.pb_gate  = palloc((size_t)CS * HC);
+        I.pb_qkvz  = palloc((size_t)CS * (conv_dim + val_dim));
+        I.pb_ba    = palloc((size_t)CS * 2 * NV);
+        I.pb_beta  = palloc((size_t)CS * NV);
+        I.pb_g     = palloc((size_t)CS * NV);
+        I.pb_conv  = palloc((size_t)CS * conv_dim);
+        I.pb_o     = palloc((size_t)CS * val_dim);
+        I.pb_fin   = palloc((size_t)CS * val_dim);
+        I.pb_qf    = palloc((size_t)CS * 2 * qh);
+        I.pb_q     = palloc((size_t)CS * qh);
+        I.pb_gattn = palloc((size_t)CS * qh);
+        I.pb_kraw  = palloc((size_t)CS * kvd);
+        I.pb_vraw  = palloc((size_t)CS * kvd);
+        I.pb_att   = palloc((size_t)CS * qh);
+        I.pb_rl    = palloc((size_t)CS * NE);
+        I.pb_hgu   = palloc((size_t)CS * K * FF);
+        I.pb_oexp  = palloc((size_t)CS * K * E);
+        I.pb_gs    = palloc((size_t)CS * FS);
+        I.pb_us    = palloc((size_t)CS * FS);
+        I.pb_osh   = palloc((size_t)CS * E);
+        I.pb_sg    = palloc((size_t)CS);
+        I.pb_ids   = palloc_i((size_t)CS * NL * K);
+        I.pb_wts   = palloc((size_t)CS * NL * K);
+        I.pb_ple   = palloc((size_t)CS * std::max<size_t>(1, (size_t)h.ple_n_heads * h.ple_head_dim));
+        I.pb_cs    = CS;
+        I.pb_alloc = true;
+    }
+
+    // 1. dequant the WHOLE prompt on host, then upload to VRAM in ONE bulk H2D transfer.
+    // The chunk loop below reads the embeddings from device memory (pb_prompt_emb), so there is
+    // no per-chunk H2D sync. This is the "move all context to VRAM, then start the prefill" path.
+    if (I.pb_prompt_n < n) {
+        I.release(I.pb_prompt_emb);
+        I.pb_prompt_emb = nullptr; I.pb_prompt_n = 0;   // se dmalloc lancia, niente puntatore appeso
+        I.pb_prompt_emb = (float*)dmalloc((size_t)n * E * sizeof(float));
+        I.dev_allocs.push_back((void*)I.pb_prompt_emb);
+        I.pb_prompt_n = n;
+    }
+    {
+        std::vector<float> h_emb_all((size_t)n * E, 0.0f);
+        for (int t = 0; t < n; ++t) {
+            const int tok = tokens[t];
+            if (tok < 0 || tok >= h.n_vocab) throw std::runtime_error("prefill: token out of vocab");
+            dequant_tensor_row(*I.m.tok_embd, tok, h_emb_all.data() + (size_t)t * E);
+        }
+        h2d(I.pb_prompt_emb, h_emb_all.data(), (size_t)n * E * sizeof(float));
+    }
+
+    for (int off = 0; off < n; off += CS) {
+        const int T = std::min(CS, n - off);  // tokens in this chunk
+
+        // embeddings del t-esim token di quest chunk, sull device
+        const float* emb = I.pb_prompt_emb + (size_t)off * E;
+
+        // 2. broadcast embeddings to residual [T * HC]
+        // k_bcast: res[i] = emb[i % E] for i < E*hc. Batched: grid.y = T
+        if (pf_hc) {
+            Q4_LAUNCH(gk::k_bcast_b, dim3(cdiv(HC, kSmBlock), T), kSmBlock, 0, emb, I.pb_res, E, h.hc);
+        } else {
+            for (int t = 0; t < T; ++t)
+                Q4_LAUNCH(gk::k_bcast, cdiv(HC, kSmBlock), kSmBlock, 0,
+                          emb + (size_t)t * E, I.pb_res + (size_t)t * HC, E, h.hc);
+        }
+
+        // 3. PLE gather (sequential per token, needs n-gram history)
+        // done inside the layer loop below (at ple_layer)
+
+        // 4. per-layer forward
+        for (int il = 0; il < NL; ++il) {
+            const Impl::LayerDev& L = I.ld[il];
+
+            // PLE block (sequential: updates res per token with n-gram state)
+            if (il == h.ple_layer) {
+                const auto pos0 = I.pos;
+                const auto p1 = I.prev1, p2 = I.prev2;
+                const bool graph = I.graph_on;
+                I.graph_on = false;   // ple_block deve usare la pos dell'host, non d_pos
+                for (int t = 0; t < T; ++t) {
+                    const int tok = tokens[off + t];
+                    I.ple_gather(tok);  // uploads to d_ple_emb (single token)
+                    // PLE uses d_res (single token): copy from batch
+                    d2d(I.d_res, I.pb_res + (size_t)t * HC, (size_t)HC * sizeof(float));
+                    I.ple_block(il);   // writes into d_res
+                    d2d(I.pb_res + (size_t)t * HC, I.d_res, (size_t)HC * sizeof(float));
+                    I.prev2 = I.prev1;
+                    I.prev1 = tok;
+                    ++I.pos;
+                }
+                // ripristina: gli altri layer e il passo 5 partono dall'inizio del chunk
+                I.pos = pos0; I.prev1 = p1; I.prev2 = p2;
+                I.graph_on = graph;
+            }
+
+            // --- HC attn mix (batched) ---
+            hc_rmsnorm(L.hc_attn_norm, T);
+            // batched projection: down_inject
+            mvb(L.hc_attn_di, I.pb_xn, I.pb_li, HC, hc_lr + h.hc, T);
+            hc_lo_all(T);
+            // batched projection: up
+            mvb(L.hc_attn_up, I.pb_lo, I.pb_gate, hc_lr, HC, T);
+            hc_mix_all(T);
+
+            // --- attention or deltanet ---
+            if (h.recr(il)) {
+                // batched projections
+                mvb(L.qkv_gate,   I.pb_cur, I.pb_qkvz, E, conv_dim + val_dim, T);
+                mvb(L.beta_alpha, I.pb_cur, I.pb_ba,   E, 2 * NV,             T);
+                // DeltaNet parallelo sui token: gates/conv/l2norm/norm batched; la ricorrenza dello stato gira in UN kernel che
+                // porta avanti ogni riga di stato per tutti i T token (niente copie d2d, niente lancio per token).
+                if (pf_dn) {
+                    Q4_LAUNCH(gk::k_dn_gates_b, T, kSmBlock, 0, I.pb_ba, L.dt_bias, L.ssm_a, I.pb_beta, I.pb_g, NV);
+                    Q4_LAUNCH(gk::k_dn_conv_b, cdiv(conv_dim, kSmBlock), kSmBlock, 0,
+                              I.pb_qkvz, L.conv1d, I.st_conv[il], I.pb_conv, conv_dim, I.kc, T, conv_dim + val_dim);
+                    Q4_LAUNCH(gk::k_l2norm_gb, dim3(2 * h.ssm_n_group, T), kSmBlock, gk::kRed,
+                              I.pb_conv, I.pb_conv, S, h.rms_eps, conv_dim);
+                    Q4_LAUNCH(gk::k_dn_recur_seq, dim3(cdiv(S, kSmBlock / 32), NV), kSmBlock, 0,
+                              I.st_ssm[il], I.pb_conv, I.pb_g, I.pb_beta, I.pb_o, h.ssm_n_group, S, I.key_dim,
+                              T, conv_dim, NV, val_dim);
+                    Q4_LAUNCH(gk::k_dn_norm_b, dim3(NV, T), kSmBlock, gk::kRed,
+                              I.pb_o, I.pb_qkvz + conv_dim, L.ssm_norm, I.pb_fin, S, h.rms_eps, val_dim, conv_dim + val_dim);
+                } else
+                // percorso per-token originale (Q4_PF_DN=0)
+                for (int t = 0; t < T; ++t) {
+                    d2d(I.d_ba, I.pb_ba + (size_t)t * 2 * NV, (size_t)2 * NV * sizeof(float));
+                    Q4_LAUNCH(gk::k_dn_gates, 1, kSmBlock, 0, I.d_ba, L.dt_bias, L.ssm_a, I.d_beta, I.d_g, NV);
+                    d2d(I.d_qkvz, I.pb_qkvz + (size_t)t * (conv_dim + val_dim), (size_t)(conv_dim + val_dim) * sizeof(float));
+                    Q4_LAUNCH(gk::k_dn_conv, cdiv(conv_dim, kSmBlock), kSmBlock, 0,
+                              I.d_qkvz, L.conv1d, I.st_conv[il], I.d_conv, conv_dim, I.kc);
+                    Q4_LAUNCH(gk::k_l2norm_g, 2 * h.ssm_n_group, kSmBlock, gk::kRed, I.d_conv, I.d_conv, S, h.rms_eps);
+                    Q4_LAUNCH(gk::k_dn_recur, dim3(cdiv(S, kSmBlock / 32), NV), kSmBlock, (size_t)2 * S * sizeof(float),
+                              I.st_ssm[il], I.d_conv, I.d_g, I.d_beta, I.d_o, h.ssm_n_group, S, I.key_dim);
+                    d2d(I.d_qkvz + conv_dim, I.pb_qkvz + (size_t)t * (conv_dim + val_dim) + conv_dim, (size_t)val_dim * sizeof(float));
+                    Q4_LAUNCH(gk::k_dn_norm, NV, kSmBlock, gk::kRed, I.d_o, I.d_qkvz + conv_dim, L.ssm_norm, I.d_fin, S, h.rms_eps);
+                    d2d(I.pb_fin + (size_t)t * val_dim, I.d_fin, (size_t)val_dim * sizeof(float));
+                }
+                // batched ssm_out projection
+                mvb(L.ssm_out, I.pb_fin, I.pb_blk, val_dim, E, T);
+            } else {
+                // batched QKV projections
+                mvb(L.attn_q, I.pb_cur, I.pb_qf,   E, 2 * qh, T);
+                mvb(L.attn_k, I.pb_cur, I.pb_kraw, E, kvd,    T);
+                mvb(L.attn_v, I.pb_cur, I.pb_vraw, E, kvd,    T);
+                // QSA prefill: riempie idx_raw e idx_pool per le posizioni [pos, pos+T) come fa qsa_indexer() nel decode.
+                // k_matvec_batch scrive y[t*rows + r]: stesso layout di idx_raw (D float per token, contiguo).
+                if (I.qsa_on) {
+                    const int D = I.idx_dim, kp = I.idx_kpool;
+                    mvb(L.idx_k, I.pb_cur, I.idx_raw[il] + (size_t)I.pos * D, E, D, T);
+                    // pool completate in questo chunk: p in [pos/kp, (pos+T)/kp - 1]
+                    const int p0 = I.pos / kp, p1 = (I.pos + T) / kp - 1;
+                    if (p1 >= p0)
+                        Q4_LAUNCH(gk::k_idx_pool, p1 - p0 + 1, kSmBlock, (size_t)(2 * D + 32) * sizeof(float),
+                                  I.idx_raw[il], L.ikn, I.idx_pool[il], p0, h.rope_base, h.rms_eps, D, h.rope_dim, kp);
+                }
+                // Attention parallela sui token: 1) K/V (e query/gate) di tutti i T token in cache con un lancio, 2) attention
+                // causale di tutti i token con un lancio (token t -> posizione I.pos + t, vede le chiavi [0..I.pos+t]).
+                // Un blocco = (kv-head, token): le G teste GQA condividono la lettura della cache. Niente split-K/scratch per token.
+                if (pf_att) {
+                    const float att_scale = 1.0f / sqrtf((float)h.head_dim);
+                    const size_t pf_smem = (size_t)(pf_G * (gk::kAttnChunk + 2 * h.head_dim) + 32) * sizeof(float);
+                    if (I.kv_q8) {
+                        Q4_LAUNCH(gk::k_attn_prep_q8_b, dim3(h.n_head + h.n_head_kv, T), kSmBlock,
+                                  (size_t)(2 * h.head_dim + 32) * sizeof(float),
+                                  I.pb_qf, I.pb_kraw, I.pb_vraw, L.qn, L.kn,
+                                  I.pb_q, I.pb_gattn, I.kq8[il], I.vq8[il],
+                                  h.n_head, h.head_dim, kvd, h.rope_dim, I.pos,
+                                  h.rope_base, h.rms_eps, h.n_head_kv, I.kv_seg);
+                        Q4_LAUNCH(gk::k_attn_pf_q8, dim3(h.n_head_kv, T), kSmBlock, pf_smem,
+                                  I.pb_q, I.kq8[il], I.vq8[il], I.pb_gattn, I.pb_att,
+                                  h.n_head, h.n_head_kv, h.head_dim, I.pos, gk::kAttnChunk, att_scale, I.kv_seg);
+                    } else {
+                        Q4_LAUNCH(gk::k_attn_prep_b, dim3(h.n_head + h.n_head_kv, T), kSmBlock,
+                                  (size_t)(h.head_dim + 32) * sizeof(float),
+                                  I.pb_qf, I.pb_kraw, I.pb_vraw, L.qn, L.kn,
+                                  I.pb_q, I.pb_gattn, I.kcache[il], I.vcache[il],
+                                  h.n_head, h.head_dim, kvd, h.rope_dim, I.pos,
+                                  h.rope_base, h.rms_eps);
+                        Q4_LAUNCH(gk::k_attn_pf, dim3(h.n_head_kv, T), kSmBlock, pf_smem,
+                                  I.pb_q, I.kcache[il], I.vcache[il], I.pb_gattn, I.pb_att,
+                                  h.n_head, h.n_head_kv, h.head_dim, kvd, I.pos, gk::kAttnChunk, att_scale);
+                    }
+                } else
+                // percorso per-token originale (Q4_PF_ATT=0): causal attention token per token
+                for (int t = 0; t < T; ++t) {
+                    const int p = I.pos + t;  // position in KV cache
+                    d2d(I.d_qf, I.pb_qf + (size_t)t * 2 * qh, (size_t)2 * qh * sizeof(float));
+                    d2d(I.d_kraw, I.pb_kraw + (size_t)t * kvd, (size_t)kvd * sizeof(float));
+                    d2d(I.d_vraw, I.pb_vraw + (size_t)t * kvd, (size_t)kvd * sizeof(float));
+                    // attn_prep writes K/V to cache at position p
+                    if (I.kv_q8) {
+                        Q4_LAUNCH(gk::k_attn_prep_q8, h.n_head + h.n_head_kv, kSmBlock,
+                                  (size_t)(2 * h.head_dim + 32) * sizeof(float),
+                                  I.d_qf, I.d_kraw, I.d_vraw, L.qn, L.kn,
+                                  I.d_q, I.d_gattn, I.kq8[il], I.vq8[il],
+                                  h.n_head, h.head_dim, kvd, h.rope_dim, p, nullptr,
+                                  h.rope_base, h.rms_eps, h.n_head_kv, I.kv_seg);
+                        const int ns = (p + gk::kAttnChunk) / gk::kAttnChunk;
+                        Q4_LAUNCH(gk::k_attn_part_q8, dim3(h.n_head, ns), kSmBlock,
+                                  (size_t)(gk::kAttnChunk + h.head_dim + 32) * sizeof(float),
+                                  I.d_q, I.kq8[il], I.vq8[il], I.d_pm, I.d_pl, I.d_pacc,
+                                  h.n_head, h.n_head_kv, h.head_dim, p, nullptr, ns,
+                                  1.0f / sqrtf((float)h.head_dim), I.kv_seg);
+                        Q4_LAUNCH(gk::k_attn_comb, h.n_head, kSmBlock, (size_t)(ns + 32) * sizeof(float),
+                                  I.d_pm, I.d_pl, I.d_pacc, I.d_gattn, I.d_att, h.head_dim, ns);
+                    } else {
+                        Q4_LAUNCH(gk::k_attn_prep, h.n_head + h.n_head_kv, kSmBlock,
+                                  (size_t)(h.head_dim + 32) * sizeof(float),
+                                  I.d_qf, I.d_kraw, I.d_vraw, L.qn, L.kn,
+                                  I.d_q, I.d_gattn, I.kcache[il], I.vcache[il],
+                                  h.n_head, h.head_dim, kvd, h.rope_dim, p, nullptr,
+                                  h.rope_base, h.rms_eps);
+                        const int ns = (p + gk::kAttnChunk) / gk::kAttnChunk;
+                        Q4_LAUNCH(gk::k_attn_part, dim3(h.n_head, ns), kSmBlock,
+                                  (size_t)(gk::kAttnChunk + h.head_dim + 32) * sizeof(float),
+                                  I.d_q, I.kcache[il], I.vcache[il], I.d_pm, I.d_pl, I.d_pacc,
+                                  h.n_head, h.n_head_kv, h.head_dim, kvd, p, nullptr, ns,
+                                  1.0f / sqrtf((float)h.head_dim));
+                        Q4_LAUNCH(gk::k_attn_comb, h.n_head, kSmBlock, (size_t)(ns + 32) * sizeof(float),
+                                  I.d_pm, I.d_pl, I.d_pacc, I.d_gattn, I.d_att, h.head_dim, ns);
+                    }
+                    d2d(I.pb_att + (size_t)t * qh, I.d_att, (size_t)qh * sizeof(float));
+                }
+                // batched output projection
+                mvb(L.attn_o, I.pb_att, I.pb_blk, qh, E, T);
+            }
+
+            // --- HC attn combine ---
+            hc_combine_all(T);
+
+            // --- HC ffn mix (batched) ---
+            hc_rmsnorm(L.hc_ffn_norm, T);
+            mvb(L.hc_ffn_di, I.pb_xn, I.pb_li, HC, hc_lr + h.hc, T);
+            hc_lo_all(T);
+            mvb(L.hc_ffn_up, I.pb_lo, I.pb_gate, hc_lr, HC, T);
+            hc_mix_all(T);
+
+            // --- MoE (batched projections, per-token routing/experts) ---
+            mvb(L.gate_inp, I.pb_cur, I.pb_rl, E, NE, T);
+            // shared expert: gate/up (valori grezzi; la silu*mul la fa k_silu_mul_batch piu' sotto)
+            mvb(L.gate_shexp, I.pb_cur, I.pb_gs, E, FS, T);
+            mvb(L.up_shexp,   I.pb_cur, I.pb_us, E, FS, T);
+            mvb(L.gate_inp_shexp, I.pb_cur, I.pb_sg, E, 1, T);   // rows=1 => fallback automatico al vecchio kernel
+            // Router batch: un lancio per l'intero chunk.
+            {
+                int* ids_base = I.pb_ids + (size_t)il * K;
+                float* wts_base = I.pb_wts + (size_t)il * K;
+                Q4_LAUNCH(gk::k_router_topk_batch, T, kSmBlock,
+                          (size_t)(NE + 96) * sizeof(float),
+                          I.pb_rl, NE, K, ids_base, wts_base, NL * K, T);
+            }
+            // MoE batched: tutti i token del chunk in un singolo lancio.
+            {
+                const int* ids_base = I.pb_ids + (size_t)il * K;
+                const int ids_stride = NL * K;
+
+                const float* wts_base = I.pb_wts + (size_t)il * K;
+                const int wts_stride = NL * K;
+
+                const int nlg = std::min(pick_nl(L.tg, E), pick_nl(L.tu, E));
+                const int nld = pick_nl(L.td, FF);
+
+                const int rpbg = (kMvBlock >> 5) * (32 / nlg);
+                const int rpbd = (kMvBlock >> 5) * (32 / nld);
+
+                Q4_LAUNCH(gk::k_moe_gate_up_batch,
+                    dim3(cdiv(FF, rpbg), K, T),
+                    kMvBlock, xs_bytes(E),
+                    L.tg, L.tu, L.gtab, L.utab,
+                    ids_base, ids_stride,
+                    E, FF, L.rbg, L.rbu,
+                    I.pb_cur, I.pb_hgu, nlg);
+
+
+                Q4_LAUNCH(gk::k_silu_mul_batch,
+                    dim3(cdiv(FS, kSmBlock), 1, T),
+                    kSmBlock, 0,
+                    I.pb_gs, I.pb_us, FS);
+
+                // shared expert: down
+                mvb(L.down_shexp, I.pb_gs, I.pb_osh, FS, E, T);
+
+                Q4_LAUNCH(gk::k_moe_down_combine_batch,
+                    dim3(cdiv(E, rpbd), 1, T),
+                    kMvBlock, xs_bytes(FF),
+                    L.td, L.dtab,
+                    ids_base, ids_stride,
+                    wts_base, wts_stride,
+                    FF, E, K, L.rbd,
+                    I.pb_hgu, I.pb_osh, I.pb_sg,
+                    I.pb_blk, nld);
+            }
+
+            // --- HC ffn combine ---
+            hc_combine_all(T);
+        }
+
+        // 5. advance position and PLE history for all tokens in chunk
+        for (int t = 0; t < T; ++t) {
+            I.prev2 = I.prev1;
+            I.prev1 = tokens[off + t];
+            ++I.pos;
+        }
+    }
+
+    // 6. final LM head: only last token's residual
+    if (!want_logits) return nullptr;
+    // copy last token's residual to d_res for the output head
+    d2d(I.d_res, I.pb_res + (size_t)((n - 1) % CS) * HC, (size_t)HC * sizeof(float));
+    // HC output mix
+    {
+        Q4_LAUNCH(gk::k_rmsnorm_g, h.hc, kSmBlock, gk::kRed, I.d_res, I.out_hc_norm, I.d_xn, E, E, h.rms_eps);
+        I.mv(I.out_down, I.d_xn, I.d_li, hc_lr);
+        Q4_LAUNCH(gk::k_hc_lo, 1, kSmBlock, 0, I.d_li, I.d_lo, nullptr, hc_lr, 0, 1.0f / (float)h.hc);
+        I.mv(I.out_up, I.d_lo, I.d_gate, HC);
+        Q4_LAUNCH(gk::k_hc_mix, cdiv(E, kSmBlock), kSmBlock, 0, I.d_xn, I.d_gate, I.d_cur, E, h.hc);
+    }
+    I.mv(I.out_w, I.d_cur, I.d_logits, h.n_vocab);
+    d2h(I.h_logits.data(), I.d_logits, (size_t)h.n_vocab * sizeof(float));
+    return I.h_logits.data();
+}
+}  // namespace q4
