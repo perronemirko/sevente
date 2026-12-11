@@ -527,6 +527,243 @@ __global__ void k_gemm_batch(int type, const uint8_t* w, int64_t row_bytes, int 
     }
 }
 
+// ------------------------------------------------------------------ MoE raggruppato per esperto (prefill)
+// k_moe_bucket: ordina le coppie p = t*K + slot per esperto. 1 blocco, smem dinamica = T*K int.
+//   eoff[NE+1]: prefisso per esperto; list[T*K]: le p ordinate per esperto (p crescente dentro l'esperto => deterministico);
+//   tiles[i] = (esperto << 16) | indice del blocco da btm token dell'esperto (solo tile non vuote); ntiles[0] = quante.
+__global__ void k_moe_bucket(const int* ids, int ids_stride, int T, int K, int NE, int btm,
+                             int* eoff, int* list, int* tiles, int* ntiles) {
+    Q4_DYN_SMEM(float, smf);
+    int* sids = (int*)smf;
+    const int tid = threadIdx.x, bd = blockDim.x, n = T * K;
+    for (int p = tid; p < n; p += bd) sids[p] = ids[(size_t)(p / K) * ids_stride + (p % K)];
+    __syncthreads();
+    for (int e = tid; e < NE; e += bd) {
+        int c = 0;
+        for (int p = 0; p < n; ++p) c += (sids[p] == e) ? 1 : 0;
+        eoff[e + 1] = c;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        eoff[0] = 0;
+        int nt = 0;
+        for (int e = 0; e < NE; ++e) {
+            const int c = eoff[e + 1];
+            eoff[e + 1] = eoff[e] + c;
+            for (int tt = 0; tt * btm < c; ++tt) tiles[nt++] = (e << 16) | tt;
+        }
+        ntiles[0] = nt;
+    }
+    __syncthreads();
+    for (int e = tid; e < NE; e += bd) {
+        int pos = eoff[e];
+        for (int p = 0; p < n; ++p)
+            if (sids[p] == e) list[pos++] = p;
+    }
+}
+
+// gate+up raggruppati. grid = (ceil(FF/kGemmBR), max_tiles); block = kGemmThreads.
+// smem: (2*kGemmBR + btm)*kGemmLD float + btm int. btm in {16,32,64}. Output: h[p*FF + r] = silu(g)*u (p = t*K + slot).
+__global__ void k_moe_gate_up_grp(int tg, int tu, const uint8_t* const* gtab, const uint8_t* const* utab,
+                                  const int* eoff, const int* list, const int* tiles, const int* ntiles,
+                                  int K, int E, int FF, int64_t rbg, int64_t rbu, int btm,
+                                  const float* x, float* h) {
+    Q4_DYN_SMEM(float, sm);
+    const int ti = blockIdx.y;
+    if (ti >= ntiles[0]) return;   // uniforme per blocco
+    const int te = tiles[ti], e = te >> 16, tt = te & 0xFFFF;
+    const int off = eoff[e], ne = eoff[e + 1] - off;
+    const int r0 = blockIdx.x * kGemmBR;
+    float* Wg = sm;
+    float* Wu = Wg + kGemmBR * kGemmLD;
+    float* Xs = Wu + kGemmBR * kGemmLD;
+    int* pidx = (int*)(Xs + btm * kGemmLD);
+    const int tid = threadIdx.x;
+    for (int i = tid; i < btm; i += blockDim.x) {
+        const int q = tt * btm + i;
+        pidx[i] = (q < ne) ? list[off + q] : -1;
+    }
+    const uint8_t* gw = gtab[e];
+    const uint8_t* uw = utab[e];
+    const int tx = tid & 15, ty = tid >> 4, jn = btm >> 4;
+    float ag[4][4], au[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { ag[i][j] = 0.0f; au[i][j] = 0.0f; }
+    __syncthreads();   // pidx pronto
+    for (int k0 = 0; k0 < E; k0 += kGemmKS) {
+        for (int idx = tid; idx < kGemmBR * 4; idx += blockDim.x) {
+            const int dr = idx >> 2, dp = idx & 3;
+            float vg[8], vu[8];
+            if (r0 + dr < FF) {
+                dq8(tg, gw + (int64_t)(r0 + dr) * rbg, k0, dp, vg);
+                dq8(tu, uw + (int64_t)(r0 + dr) * rbu, k0, dp, vu);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) { vg[i] = 0.0f; vu[i] = 0.0f; }
+            }
+            F4 a0, a1, b0, b1;
+            a0.v[0] = vg[0]; a0.v[1] = vg[1]; a0.v[2] = vg[2]; a0.v[3] = vg[3];
+            a1.v[0] = vg[4]; a1.v[1] = vg[5]; a1.v[2] = vg[6]; a1.v[3] = vg[7];
+            b0.v[0] = vu[0]; b0.v[1] = vu[1]; b0.v[2] = vu[2]; b0.v[3] = vu[3];
+            b1.v[0] = vu[4]; b1.v[1] = vu[5]; b1.v[2] = vu[6]; b1.v[3] = vu[7];
+            F4* dg = (F4*)(Wg + dr * kGemmLD + 8 * dp);
+            F4* du = (F4*)(Wu + dr * kGemmLD + 8 * dp);
+            dg[0] = a0; dg[1] = a1;
+            du[0] = b0; du[1] = b1;
+        }
+        for (int idx = tid; idx < btm * 8; idx += blockDim.x) {
+            const int tl = idx >> 3, f = idx & 7;
+            const int p = pidx[tl];
+            F4 v;
+            if (p >= 0) {
+                v = *(const F4*)(x + (size_t)(p / K) * E + k0 + 4 * f);
+            } else {
+                v.v[0] = v.v[1] = v.v[2] = v.v[3] = 0.0f;
+            }
+            *(F4*)(Xs + tl * kGemmLD + 4 * f) = v;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < kGemmKS; kk += 4) {
+            F4 a[4], c[4], b[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                a[i] = *(const F4*)(Wg + (tx + 16 * i) * kGemmLD + kk);
+                c[i] = *(const F4*)(Wu + (tx + 16 * i) * kGemmLD + kk);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (j < jn) {
+                    b[j] = *(const F4*)(Xs + (ty + 16 * j) * kGemmLD + kk);
+                } else {
+                    b[j].v[0] = b[j].v[1] = b[j].v[2] = b[j].v[3] = 0.0f;
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    if (j < jn) {
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) {
+                            ag[i][j] += a[i].v[k] * b[j].v[k];
+                            au[i][j] += c[i].v[k] * b[j].v[k];
+                        }
+                    }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = r0 + tx + 16 * i;
+        if (r < FF) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (j < jn) {
+                    const int p = pidx[ty + 16 * j];
+                    if (p >= 0) h[(size_t)p * FF + r] = silu(ag[i][j]) * au[i][j];
+                }
+            }
+        }
+    }
+}
+
+// down raggruppato. grid = (ceil(E/kGemmBR), max_tiles); block = kGemmThreads.
+// smem: (kGemmBR + btm)*kGemmLD float + btm int. Output grezzo: o[p*E + r] (la somma pesata la fa k_moe_combine_batch).
+__global__ void k_moe_down_grp(int td, const uint8_t* const* dtab, const int* eoff, const int* list, const int* tiles,
+                               const int* ntiles, int FF, int E, int64_t rbd, int btm, const float* h, float* o) {
+    Q4_DYN_SMEM(float, sm);
+    const int ti = blockIdx.y;
+    if (ti >= ntiles[0]) return;
+    const int te = tiles[ti], e = te >> 16, tt = te & 0xFFFF;
+    const int off = eoff[e], ne = eoff[e + 1] - off;
+    const int r0 = blockIdx.x * kGemmBR;
+    float* Ws = sm;
+    float* Xs = Ws + kGemmBR * kGemmLD;
+    int* pidx = (int*)(Xs + btm * kGemmLD);
+    const int tid = threadIdx.x;
+    for (int i = tid; i < btm; i += blockDim.x) {
+        const int q = tt * btm + i;
+        pidx[i] = (q < ne) ? list[off + q] : -1;
+    }
+    const uint8_t* dw = dtab[e];
+    const int tx = tid & 15, ty = tid >> 4, jn = btm >> 4;
+    float acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+    __syncthreads();
+    for (int k0 = 0; k0 < FF; k0 += kGemmKS) {
+        for (int idx = tid; idx < kGemmBR * 4; idx += blockDim.x) {
+            const int dr = idx >> 2, dp = idx & 3;
+            float v[8];
+            if (r0 + dr < E) {
+                dq8(td, dw + (int64_t)(r0 + dr) * rbd, k0, dp, v);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) v[i] = 0.0f;
+            }
+            F4 a, b;
+            a.v[0] = v[0]; a.v[1] = v[1]; a.v[2] = v[2]; a.v[3] = v[3];
+            b.v[0] = v[4]; b.v[1] = v[5]; b.v[2] = v[6]; b.v[3] = v[7];
+            F4* d4 = (F4*)(Ws + dr * kGemmLD + 8 * dp);
+            d4[0] = a;
+            d4[1] = b;
+        }
+        for (int idx = tid; idx < btm * 8; idx += blockDim.x) {
+            const int tl = idx >> 3, f = idx & 7;
+            const int p = pidx[tl];
+            F4 v;
+            if (p >= 0) {
+                v = *(const F4*)(h + (size_t)p * FF + k0 + 4 * f);
+            } else {
+                v.v[0] = v.v[1] = v.v[2] = v.v[3] = 0.0f;
+            }
+            *(F4*)(Xs + tl * kGemmLD + 4 * f) = v;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < kGemmKS; kk += 4) {
+            F4 a[4], b[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = *(const F4*)(Ws + (tx + 16 * i) * kGemmLD + kk);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (j < jn) {
+                    b[j] = *(const F4*)(Xs + (ty + 16 * j) * kGemmLD + kk);
+                } else {
+                    b[j].v[0] = b[j].v[1] = b[j].v[2] = b[j].v[3] = 0.0f;
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    if (j < jn) {
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) acc[i][j] += a[i].v[k] * b[j].v[k];
+                    }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = r0 + tx + 16 * i;
+        if (r < E) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (j < jn) {
+                    const int p = pidx[ty + 16 * j];
+                    if (p >= 0) o[(size_t)p * E + r] = acc[i][j];
+                }
+            }
+        }
+    }
+}
+
 // esperti: tabelle di puntatori per esperto (device o host mappato). grid = (ceil(FF/rpb), K_sel)
 __global__ void k_moe_gate_up(int tg, int tu, const uint8_t* const* gtab, const uint8_t* const* utab, const int* ids,
                               int K, int FF, int64_t rbg, int64_t rbu, const float* x, float* h, int nl) {

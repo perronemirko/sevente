@@ -33,6 +33,14 @@ __global__ void k_matvec_batch(int type, const uint8_t* w, int64_t row_bytes, in
                                const float* x, float* y, int batch, int nl);
 __global__ void k_gemm_batch(int type, const uint8_t* w, int64_t row_bytes, int K, int rows,
                              const float* x, float* y, int T);
+__global__ void k_moe_bucket(const int* ids, int ids_stride, int T, int K, int NE, int btm,
+                             int* eoff, int* list, int* tiles, int* ntiles);
+__global__ void k_moe_gate_up_grp(int tg, int tu, const uint8_t* const* gtab, const uint8_t* const* utab,
+                                  const int* eoff, const int* list, const int* tiles, const int* ntiles,
+                                  int K, int E, int FF, int64_t rbg, int64_t rbu, int btm,
+                                  const float* x, float* h);
+__global__ void k_moe_down_grp(int td, const uint8_t* const* dtab, const int* eoff, const int* list, const int* tiles,
+                               const int* ntiles, int FF, int E, int64_t rbd, int btm, const float* h, float* o);
 __global__ void k_moe_gate_up(int tg, int tu, const uint8_t* const* gtab, const uint8_t* const* utab, const int* ids,
                               int K, int FF, int64_t rbg, int64_t rbu, const float* x, float* h, int nl);
 __global__ void k_moe_down(int td, const uint8_t* const* dtab, const int* ids, int FF, int E, int64_t rbd, const float* h,
