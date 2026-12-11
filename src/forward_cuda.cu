@@ -2154,6 +2154,9 @@ struct GpuForward::Impl {
     // repoint quantized tensors to it. bulk_dev = device buffers mirroring each mmap (for dev_ptr test).
     // bulk_host_reg = host mmaps registered with cudaHostRegister (need cudaHostUnregister on cleanup).
     bool bulk_vram = false;
+    // Q4_DENSE_ON_RAM=1: lae lae pesi densi (non-esperti) del tronco in host pinned RAM (zero-copy
+    // via PCIe, UVA alias) statt VRAM. Default 0 = VRAM (behavior atual).
+    bool dense_on_ram = false;
     std::vector<std::pair<const uint8_t*, size_t>> bulk_dev;
     std::vector<std::pair<void*, size_t>> bulk_host_reg;
     bool dev_ptr(const void* p) const {
@@ -2317,6 +2320,15 @@ struct GpuForward::Impl {
         // Wrap it directly: no new alloc, no H2D copy.
         if (bulk_vram && dev_ptr(t->data)) {
             d.p = (uint8_t*)t->data;
+        } else if (dense_on_ram) {
+            // Q4_DENSE_ON_RAM: lae lae pesi densi in host pinned RAM (zero-copy via PCIe, UVA alias).
+            // Free VRAM at the cost of PCIe traffic per access.
+            void* dptr = nullptr;
+            void* hp = hostalloc_mapped(t->nbytes, &dptr);
+            host_allocs.push_back(hp);
+            memcpy(hp, t->data, t->nbytes);
+            dense_bytes += t->nbytes;
+            d.p = (uint8_t*)dptr;
         } else {
             void* p = dmalloc(t->nbytes);
             dev_allocs.push_back(p);
@@ -2332,9 +2344,20 @@ struct GpuForward::Impl {
     }
     float* upvec(const TensorInfo* t) {   // qualsiasi tipo -> float32 sul device
         std::vector<float> v = load_f32(*t);
-        float* p = dalloc_f(v.size());
-        h2d(p, v.data(), v.size() * sizeof(float));
-        dense_bytes += v.size() * sizeof(float);
+        float* p;
+        if (dense_on_ram) {
+            // Q4_DENSE_ON_RAM: lae lae vec densi in host pinned RAM (zero-copy via PCIe, UVA alias).
+            void* dptr = nullptr;
+            void* hp = hostalloc_mapped(v.size() * sizeof(float), &dptr);
+            host_allocs.push_back(hp);
+            memcpy(hp, v.data(), v.size() * sizeof(float));
+            dense_bytes += v.size() * sizeof(float);
+            p = (float*)dptr;
+        } else {
+            p = dalloc_f(v.size());
+            h2d(p, v.data(), v.size() * sizeof(float));
+            dense_bytes += v.size() * sizeof(float);
+        }
         return p;
     }
 
@@ -2974,8 +2997,11 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
             I.graph_on = eg && atoi(eg) != 0;
             const char* eq = getenv("Q4_QSA");
             I.qsa_on = eq && atoi(eq) != 0;
-            if (I.fuse || I.graph_on || I.qsa_on)
-                fprintf(stderr, "[gpu] Q4_FUSE=%d Q4_GRAPH=%d Q4_QSA=%d\n", (int)I.fuse, (int)I.graph_on, (int)I.qsa_on);
+            const char* ed = getenv("Q4_DENSE_ON_RAM");
+            I.dense_on_ram = ed && atoi(ed) != 0;
+            if (I.fuse || I.graph_on || I.qsa_on || I.dense_on_ram)
+                fprintf(stderr, "[gpu] Q4_FUSE=%d Q4_GRAPH=%d Q4_QSA=%d Q4_DENSE_ON_RAM=%d\n",
+                        (int)I.fuse, (int)I.graph_on, (int)I.qsa_on, (int)I.dense_on_ram);
             const char* em = getenv("Q4_MTP_GPU");
             if (em && atoi(em) != 0) {
                 const bool has = h.n_nextn > 0 && h.n_layer_all > h.n_layer && m.layers[h.n_layer].nextn_eh_proj &&

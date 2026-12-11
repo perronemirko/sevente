@@ -1,0 +1,101 @@
+#!/bin/bash
+# AATEL ANTI-AI TRAINING Ethical License (aatel) v2.1
+# Copyright (c) 2026 Mirko Perrone
+# Full text + terms: see LICENSE (aatel.org mirko perrone)
+# NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
+#
+# make_89.sh - build optimized for the RTX 4090 (sm_89 / Ada) and then launch the server
+# (server/app.py) with the Q4_* environment variables read from a .conf file.
+#
+#   uso: ./make_89.sh [--conf serve_89.conf] [--host 127.0.0.1] [--port 4332] [--no-build]
+#
+#   --conf FILE   .conf di env var (default: serve_89.conf, next to this script).
+#   --host H      host for uvicorn (default: from conf, else 127.0.0.1).
+#   --port P      port for uvicorn (default: from conf, else 4332).
+#   --no-build    skip the build, only launch (reuse an existing build_cuda).
+#
+# The build uses the REAL nvcc (the /usr/bin/nvcc wrapper needs CUDAVER set) and targets
+# sm_89 with -O3 + --ptxas-options=-O3 (max SASS optimization for the 4090).
+set -u
+
+cd "$(dirname "$0")"
+
+# ---- parse args ----
+CONF="serve_89.conf"
+HOST=""
+PORT=""
+NO_BUILD=0
+args=("$@")
+i=0
+while [ $i -lt ${#args[@]} ]; do
+  case "${args[$i]}" in
+    --conf)     CONF="${args[$((i+1))]}"; i=$((i+2)) ;;
+    --host)     HOST="${args[$((i+1))]}"; i=$((i+2)) ;;
+    --port)     PORT="${args[$((i+1))]}"; i=$((i+2)) ;;
+    --no-build) NO_BUILD=1; i=$((i+1)) ;;
+    --*)        i=$((i+1)) ;;
+    *)          i=$((i+1)) ;;
+  esac
+done
+
+# ---- resolve a working nvcc + CUDAVER (the wrapper /usr/bin/nvcc needs CUDAVER) ----
+CUDA_HOME=""
+for v in 13.1 13.0 12.8; do
+  if [ -x "/usr/local/cuda-$v/bin/nvcc" ]; then CUDA_HOME="/usr/local/cuda-$v"; break; fi
+done
+if [ -z "$CUDA_HOME" ]; then
+  echo "ERRORE: no /usr/local/cuda-*/bin/nvcc found. Cannot build the GPU targets."
+  [ "$NO_BUILD" = "1" ] || exit 2
+fi
+CUDAVER="${CUDA_HOME#/usr/local/cuda-}"
+export CUDAVER
+
+# ---- [1/2] BUILD optimized sm_89 ----
+if [ "$NO_BUILD" != "1" ]; then
+  echo "== [1/2] BUILD sm_89 (nvcc -O3 --ptxas-options=-O3) =="
+  if [ -n "$CUDA_HOME" ]; then
+    cmake -S . -B build_cuda \
+      -DQ4_CUDA=ON \
+      -DCMAKE_CUDA_COMPILER="$CUDA_HOME/bin/nvcc" \
+      -DCMAKE_CUDA_ARCHITECTURES=89 \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_CUDA_FLAGS="-O3 --ptxas-options=-O3" >/dev/null
+    cmake --build build_cuda -j"$(nproc)" || { echo "BUILD FAILED"; exit 1; }
+  fi
+fi
+[ -f build_cuda/q4_serve_cuda ] || { echo "ERRORE: build_cuda/q4_serve_cuda not found (build skipped/failed)."; exit 2; }
+
+# ---- [2/2] LOAD conf -> export Q4_* -> LAUNCH server ----
+if [ ! -f "$CONF" ]; then
+  echo "ERRORE: conf not found at $CONF"
+  exit 2
+fi
+echo "== [2/2] LAUNCH server (env from $CONF) =="
+
+# Read KEY=VALUE lines (skip comments/blank), export them into the environment.
+while IFS= read -r line || [ -n "$line" ]; do
+  line="${line%%#*}"                       # strip trailing comment
+  line="${line#"${line%%[![:space:]]*}"}" # ltrim
+  line="${line%"${line##*[![:space:]]}"}" # rtrim
+  [ -z "$line" ] && continue
+  case "$line" in
+    *=*) ;;
+    *) continue ;;
+  esac
+  key="${line%%=*}"; val="${line#*=}"
+  key="${key#"${key%%[![:space:]]*}"}"; key="${key%"${key##*[![:space:]]}"}"
+  val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
+  case "$key" in
+    Q4_*|HOST|PORT) export "$key=$val" ;;
+  esac
+done < "$CONF"
+
+# CLI overrides win over the conf.
+[ -n "$HOST" ] && export HOST
+[ -n "$PORT" ] && export PORT
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-4332}"
+
+echo "env: $(env | grep -oE '^Q4_[A-Z_]+' | sort | tr '\n' ' ')"
+echo "uvicorn server.app:app --host $HOST --port $PORT"
+uvicorn server.app:app --host "$HOST" --port "$PORT"

@@ -25,6 +25,11 @@
 #define __host__
 #define __forceinline__ inline
 
+// CUDA built-in vector types used by the kernels (k_attn_pf reads the KV cache as float4).
+// The real nvcc build provides these; the CPU emulator must define them for the same layout.
+struct float4 { float x, y, z, w; };
+struct float2 { float x, y; };
+
 struct dim3 {
     unsigned x, y, z;
     dim3(unsigned x_ = 1, unsigned y_ = 1, unsigned z_ = 1) : x(x_), y(y_), z(z_) {}

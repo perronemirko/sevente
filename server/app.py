@@ -17,6 +17,9 @@
 #   Env:  Q4_PROMOTE_PATH=used.q4exp  (path to write the updated expert list; default "used.q4exp")
 #   Env:  Q4_KV_HOST=1  (only with Q4_GPU=1 / --gpu-full: keep the KV cache in host RAM (pinned,
 #         zero-copy via PCIe) instead of VRAM; frees VRAM for more experts, costs PCIe traffic/token)
+#   Env:  Q4_DENSE_ON_RAM=1  (only with Q4_GPU=1 / --gpu-full: keep the dense (non-expert) trunk
+#         weights in host pinned RAM (zero-copy via PCIe) instead of VRAM; frees VRAM at the cost of
+#         PCIe traffic per dense-weight access. Default 0 = VRAM. Incompatible with --mmap.)
 #   Env:  Q4_KV_Q8=1  (any path: store the KV cache quantized Q8 per segment (head_dim): one float
 #         scale + int8 per element, ~3.7x less memory, negligible error. Works on the CPU forward and
 #         the GPU-resident forward alike.)
@@ -69,6 +72,7 @@ _PROMOTE_EVERY = os.environ.get("Q4_PROMOTE_EVERY", "0")
 _PROMOTE_PATH = os.environ.get("Q4_PROMOTE_PATH", "used.q4exp")
 _KV_HOST = os.environ.get("Q4_KV_HOST", "0") == "1"
 _KV_Q8 = os.environ.get("Q4_KV_Q8", "0") == "1"
+_DENSE_ON_RAM = os.environ.get("Q4_DENSE_ON_RAM", "0") == "1"
 _FWD = os.environ.get("Q4_FORWARD_PARAMS", "1") == "1"
 _CORS = [o.strip() for o in os.environ.get("Q4_CORS", "*").split(",") if o.strip()]
 # Prefill throughput: the forward is launch-bound (hundreds of tiny kernels per token). The CUDA
@@ -78,6 +82,10 @@ _CORS = [o.strip() for o in os.environ.get("Q4_CORS", "*").split(",") if o.strip
 # graph capture path, so when mmap is set we leave graph/fuse off.
 _GRAPH = os.environ.get("Q4_GRAPH", "1") == "1"
 _FUSE = os.environ.get("Q4_FUSE", "1") == "1"
+# Batched projection GEMM (forward_cuda.cu): default ON. Q4_PF_GEMM=0 forces the old k_matvec_batch path.
+# Q4_PF_GEMM_DIAG=1 stamps per-prefill GEMM vs matvec path counts on the daemon stderr (goes to Q4_LOG).
+_PF_GEMM = os.environ.get("Q4_PF_GEMM", "1") == "1"
+_PF_GEMM_DIAG = os.environ.get("Q4_PF_GEMM_DIAG", "0") == "1"
 # Batched prefill chunk size (port from Strata): tokens per batched-matvec launch.
 # 0 = use engine default (256). Only affects the GPU-resident forward.
 _PREFILL_CHUNK = os.environ.get("Q4_PREFILL_CHUNK", "0")
@@ -115,6 +123,8 @@ def _start():
                 args += ["--expert-vram-gb", _EXPERT_VRAM_GB]
             if _KV_HOST:
                 args.append("--kv-host")
+            if _DENSE_ON_RAM:
+                args.append("--dense-on-ram")
         # --kv-q8 applies to BOTH the CPU forward and the GPU-resident forward: quantize the KV
         # cache (Q8 per head-segment) to save memory, on any path.
         if _KV_Q8:
@@ -127,6 +137,12 @@ def _start():
             args.append("--graph")
         if _FUSE and not _MMAP:
             args.append("--fuse")
+        # Batched projection GEMM: only meaningful on the GPU-resident forward (not --mmap).
+        if not _MMAP:
+            if not _PF_GEMM:
+                args.append("--no-gemm")
+            if _PF_GEMM_DIAG:
+                args.append("--gemm-diag")
         # Route daemon stderr to a log file (Q4_LOG) or inherit it into the uvicorn log.
         if _LOG and _LOGF is None:
             try:

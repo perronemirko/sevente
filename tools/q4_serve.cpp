@@ -279,7 +279,7 @@ static bool next_request(long& id, std::string& line) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "uso: %s <shard1.gguf> [--ctx 2048] [--gpu | --gpu-full [--expert-vram-gb X] [--expert-list FILE] [--kv-host] [--kv-q8] | --mmap] [--mtp] [--graph] [--fuse]\n", argv[0]); return 2; }
+    if (argc < 2) { fprintf(stderr, "uso: %s <shard1.gguf> [--ctx 2048] [--gpu | --gpu-full [--expert-vram-gb X] [--expert-list FILE] [--kv-host] [--kv-q8] [--dense-on-ram] | --mmap] [--mtp] [--graph] [--fuse]\n", argv[0]); return 2; }
     std::string path = argv[1];
     int ctx = 2048;
     bool gpu = false;
@@ -297,9 +297,12 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") mtp = true;
         else if (a == "--graph") setenv("Q4_GRAPH", "1", 1);   // CUDA graph per bucket di pos: elimina l'overhead di lancio
         else if (a == "--fuse") setenv("Q4_FUSE", "1", 1);     // matvec fuse
+        else if (a == "--no-gemm") setenv("Q4_PF_GEMM", "0", 1); // batched projection: force the old k_matvec_batch path
+        else if (a == "--gemm-diag") setenv("Q4_PF_GEMM_DIAG", "1", 1); // stamp GEMM vs matvec path counts per prefill
         else if (a == "--gpu-full") gpu_full = true;
         else if (a == "--kv-host") kv_host = true;
         else if (a == "--kv-q8") kv_q8 = true;
+        else if (a == "--dense-on-ram") setenv("Q4_DENSE_ON_RAM", "1", 1); // lae lae pesi densi in host pinned RAM (zero-copy via PCIe) statt VRAM: free VRAM, pay PCIe per access
         else if (a == "--mmap") mmap = true;
         else if (a == "--expert-vram-gb" && i + 1 < argc) evram = atof(argv[++i]);
         else if (a == "--expert-list" && i + 1 < argc) expert_list = argv[++i];
