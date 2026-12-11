@@ -1,0 +1,464 @@
+// AATEL ANTI-AI TRAINING Ethical License (aatel) v2.1
+// Copyright (c) 2026 Mirko Perrone
+// Full text + terms: see LICENSE (aatel.org mirko perrone)
+// NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
+//
+// forward_cuda.cu - forward GPU RESIDENTE per qwen35moe (Qwen3.6-35B-A3B): single-stream pre-norm GDN
+// hybrid. Reuses the arch-agnostic kernels in namespace gk (compiled in src/qwen/4/CUDA/forward_cuda_kernels.cu).
+// All weights uploaded to VRAM (the model fits a 24 GB RTX 4090); NO host-spill / rebalance / CUDA-graph /
+// QSA / PLE / hyper-connections. Correctness-first path; prefill = per-token loop. C++14 / CUDA 12.8.
+#include "qwen/3.6/forward_cuda.h"
+#include "cuda_rt.h"
+#include "dequant.h"
+#include "ops.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include "forward_cuda_launch.h"
+#include "forward_cuda_kernels.h"
+
+namespace q4 {
+
+struct Q36GpuForward::Impl {
+    const Model& m;
+    const Hparams& h;
+    int max_ctx, pos = 0;
+    int E, kc, key_dim, val_dim, conv_dim, qh, kvd;
+    int kv_seg = 0;
+
+    std::vector<void*> dev_allocs;
+    size_t dense_bytes = 0;
+
+    struct DevW { uint8_t* p = nullptr; int type = 0, K = 0; int64_t rows = 0, rb = 0; };
+
+    struct LayerDev {
+        float *attn_norm = nullptr, *post_attn_norm = nullptr;
+        // deltanet
+        DevW attn_qkv, attn_gate, ssm_beta, ssm_alpha, ssm_out;
+        float *conv1d = nullptr, *dt_bias = nullptr, *ssm_a = nullptr, *ssm_norm = nullptr;
+        // attention
+        DevW attn_q, attn_k, attn_v, attn_o;
+        float *qn = nullptr, *kn = nullptr;
+        // moe
+        DevW gate_inp, gate_shexp, up_shexp, down_shexp, gate_inp_shexp;
+        const uint8_t** gtab = nullptr, * *utab = nullptr, **dtab = nullptr;
+        int tg = 0, tu = 0, td = 0;
+        int64_t rbg = 0, rbu = 0, rbd = 0;
+        // MTP
+        DevW eh_proj;
+        float *enorm = nullptr, *hnorm = nullptr, *shnorm = nullptr;
+    };
+    std::vector<LayerDev> ld;
+    DevW out_w;
+    float* output_norm = nullptr;
+
+    // stati
+    std::vector<float*> st_conv, st_ssm, kcache, vcache;
+
+    // scratch device
+    float *d_emb, *d_res, *d_cur, *d_blk, *d_qkv, *d_z, *d_ba, *d_beta, *d_g, *d_conv, *d_o, *d_fin,
+        *d_qf, *d_q, *d_gattn, *d_kraw, *d_vraw, *d_att, *d_rl, *d_hgu, *d_oexp, *d_gs, *d_us, *d_osh,
+        *d_sg, *d_logits, *d_wts;
+    int* d_ids;
+    float *d_pm = nullptr, *d_pl = nullptr, *d_pacc = nullptr;
+    int attn_ns = 0;
+
+    // MTP
+    bool mtp_on = false;
+    int mtp_il = -1, mtp_pos = 0;
+    float *d_tres = nullptr, *d_men = nullptr, *d_mhn = nullptr, *d_meh = nullptr, *d_mlogits = nullptr;
+    std::vector<float> h_tres, h_mlogits;
+
+    std::vector<float> h_emb, h_logits;
+    std::vector<int32_t> h_ids;
+    std::vector<float> h_wts;
+
+    std::function<void(int, const int32_t*, const float*, int)>* on_route = nullptr;
+    std::function<void(int, const float*)>* on_layer = nullptr;
+
+    Impl(const Model& mm, int ctx) : m(mm), h(mm.hp), max_ctx(ctx) {}
+
+    // ---------------------------------------------------------------- helpers
+    float* dalloc_f(size_t n) {
+        void* p = dmalloc(n * sizeof(float));
+        dzero(p, n * sizeof(float));
+        dev_allocs.push_back(p);
+        return (float*)p;
+    }
+    DevW up(const TensorInfo* t) {
+        DevW d;
+        void* p = dmalloc(t->nbytes);
+        dev_allocs.push_back(p);
+        h2d(p, t->data, t->nbytes);
+        dense_bytes += t->nbytes;
+        d.p = (uint8_t*)p;
+        d.type = (int)t->type;
+        d.K = (int)t->ne[0];
+        d.rows = t->nelems() / t->ne[0];
+        d.rb = dtype_row_bytes(t->type, t->ne[0]);
+        return d;
+    }
+    float* upvec(const TensorInfo* t) {
+        std::vector<float> v = load_f32(*t);
+        float* p = dalloc_f(v.size());
+        h2d(p, v.data(), v.size() * sizeof(float));
+        dense_bytes += v.size() * sizeof(float);
+        return p;
+    }
+    void mv(const DevW& w, const float* x, float* y, int64_t rows, int64_t row0 = 0) {
+        const int nl = pick_nl(w.type, w.K), blk = mv_block(rows, nl, kMvBlock), rpb = (blk / 32) * (32 / nl);
+        Q4_LAUNCH(gk::k_matvec, cdiv(rows, rpb), blk, xs_bytes(w.K), w.type, w.p + row0 * w.rb, w.rb, w.K,
+                  (int)rows, x, y, nl);
+    }
+
+    void deltanet(int il);
+    void full_attn(int il);
+    void moe(int il);
+    void body(bool head);
+    const float* mtp_run(int token, bool want_logits);
+    void reset_states_();
+    ~Impl() { for (void* p : dev_allocs) dfree(p); }
+};
+
+// ------------------------------------------------------------------ deltanet (split tensors)
+void Q36GpuForward::Impl::deltanet(int il) {
+    const LayerDev& L = ld[il];
+    const int S = h.ssm_state, nk = h.ssm_n_group, nv = h.ssm_dt_rank;
+    mv(L.attn_qkv, d_cur, d_qkv, conv_dim);
+    mv(L.attn_gate, d_cur, d_z, val_dim);
+    mv(L.ssm_beta, d_cur, d_ba, nv);
+    mv(L.ssm_alpha, d_cur, d_ba + nv, nv);
+    Q4_LAUNCH(gk::k_dn_gates, 1, kSmBlock, 0, d_ba, L.dt_bias, L.ssm_a, d_beta, d_g, nv);
+    Q4_LAUNCH(gk::k_dn_conv, cdiv(conv_dim, kSmBlock), kSmBlock, 0, d_qkv, L.conv1d, st_conv[il], d_conv, conv_dim, kc);
+    Q4_LAUNCH(gk::k_l2norm_g, 2 * nk, kSmBlock, gk::kRed, d_conv, d_conv, S, h.rms_eps);
+    Q4_LAUNCH(gk::k_dn_recur, dim3(cdiv(S, kSmBlock / 32), nv), kSmBlock, (size_t)2 * S * sizeof(float), st_ssm[il], d_conv,
+              d_g, d_beta, d_o, nk, S, key_dim);
+    Q4_LAUNCH(gk::k_dn_norm, nv, kSmBlock, gk::kRed, d_o, d_z, L.ssm_norm, d_fin, S, h.rms_eps);
+    mv(L.ssm_out, d_fin, d_blk, E);
+}
+
+// ------------------------------------------------------------------ full attention
+void Q36GpuForward::Impl::full_attn(int il) {
+    const LayerDev& L = ld[il];
+    const int Dh = h.head_dim, nh = h.n_head, nkv = h.n_head_kv;
+    if (pos >= max_ctx) throw std::runtime_error("context over max_ctx");
+    {
+        const DevW* ws[3] = {&L.attn_q, &L.attn_k, &L.attn_v};
+        float* ys[3] = {d_qf, d_kraw, d_vraw};
+        for (int i = 0; i < 3; ++i) mv(*ws[i], d_cur, ys[i], ws[i]->rows);
+    }
+    Q4_LAUNCH(gk::k_attn_prep, nh + nkv, kSmBlock, (size_t)(Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
+              d_q, d_gattn, kcache[il], vcache[il], nh, Dh, kvd, h.rope_dim, pos, nullptr, h.rope_base, h.rms_eps);
+    Q4_LAUNCH(gk::k_attn_part, dim3(nh, attn_ns), kSmBlock, (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float), d_q, kcache[il], vcache[il],
+              d_pm, d_pl, d_pacc, nh, nkv, Dh, kvd, pos, nullptr, attn_ns, 1.0f / sqrtf((float)Dh));
+    Q4_LAUNCH(gk::k_attn_comb, nh, kSmBlock, (size_t)(attn_ns + 32) * sizeof(float), d_pm, d_pl, d_pacc, d_gattn, d_att, Dh, attn_ns);
+    mv(L.attn_o, d_att, d_blk, E);
+}
+
+// ------------------------------------------------------------------ MoE
+void Q36GpuForward::Impl::moe(int il) {
+    const LayerDev& L = ld[il];
+    const int NE = h.n_expert, K = h.n_expert_used, FF = h.n_ff_exp, FS = h.n_ff_shexp;
+    int* ids = d_ids + (size_t)il * K;
+    float* wts = d_wts + (size_t)il * K;
+    mv(L.gate_inp, d_cur, d_rl, NE);
+    mv(L.gate_shexp, d_cur, d_gs, FS);
+    mv(L.up_shexp, d_cur, d_us, FS);
+    mv(L.gate_inp_shexp, d_cur, d_sg, 1);
+    Q4_LAUNCH(gk::k_router_topk, 1, kSmBlock, (size_t)(NE + 96) * sizeof(float), d_rl, NE, K, ids, wts);
+    const int nlg = std::min(pick_nl(L.tg, E), pick_nl(L.tu, E)), nld = pick_nl(L.td, FF);
+    const int rpbg = (kMvBlock / 32) * (32 / nlg), rpbd = (kMvBlock / 32) * (32 / nld);
+    Q4_LAUNCH(gk::k_moe_gate_up, dim3(cdiv(FF, rpbg), K), kMvBlock, xs_bytes(E), L.tg, L.tu, L.gtab, L.utab,
+              ids, E, FF, L.rbg, L.rbu, d_cur, d_hgu, nlg);
+    Q4_LAUNCH(gk::k_moe_down, dim3(cdiv(E, rpbd), K), kMvBlock, xs_bytes(FF), L.td, L.dtab, ids, FF, E,
+              L.rbd, d_hgu, d_oexp, nld);
+    Q4_LAUNCH(gk::k_silu_mul, cdiv(FS, kSmBlock), kSmBlock, 0, d_gs, d_us, FS);
+    mv(L.down_shexp, d_gs, d_osh, E);
+    Q4_LAUNCH(gk::k_moe_combine, cdiv(E, kSmBlock), kSmBlock, 0, d_oexp, wts, d_osh, d_sg, d_blk, E, K);
+}
+
+// ------------------------------------------------------------------ body (single stream, pre-norm)
+void Q36GpuForward::Impl::body(bool head) {
+    Q4_LAUNCH(gk::k_bcast, cdiv(E, kSmBlock), kSmBlock, 0, d_emb, d_res, E, 1);   // hc=1: res = emb
+    for (int il = 0; il < h.n_layer; ++il) {
+        const LayerDev& L = ld[il];
+        Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_res, L.attn_norm, d_cur, E, 0, h.rms_eps);
+        if (h.recr(il)) deltanet(il);
+        else full_attn(il);
+        Q4_LAUNCH(gk::k_add2, cdiv(E, kSmBlock), kSmBlock, 0, d_res, d_res, d_blk, E);
+        Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_res, L.post_attn_norm, d_cur, E, 0, h.rms_eps);
+        moe(il);
+        Q4_LAUNCH(gk::k_add2, cdiv(E, kSmBlock), kSmBlock, 0, d_res, d_res, d_blk, E);
+        if (on_layer && *on_layer) {
+            std::vector<float> dbg(E);
+            dsync();
+            d2h(dbg.data(), d_res, (size_t)E * sizeof(float));
+            (*on_layer)(il, dbg.data());
+        }
+    }
+    if (!head) return;
+    Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_res, output_norm, d_cur, E, 0, h.rms_eps);
+    mv(out_w, d_cur, d_logits, h.n_vocab);
+}
+
+// ------------------------------------------------------------------ MTP draft block
+const float* Q36GpuForward::Impl::mtp_run(int token, bool want_logits) {
+    const LayerDev& L = ld[mtp_il];
+    if (mtp_pos >= max_ctx) throw std::runtime_error("mtp context full");
+    if (token < 0 || token >= h.n_vocab) throw std::runtime_error("mtp token out of vocabulary");
+    const int save_pos = pos, save_ns = attn_ns;
+    pos = mtp_pos;
+    try {
+        dequant_tensor_row(*m.tok_embd, token, h_emb.data());
+        h2d(d_emb, h_emb.data(), (size_t)E * sizeof(float));
+        Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_emb, L.enorm, d_men, E, 0, h.rms_eps);
+        Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_tres, L.hnorm, d_mhn, E, 0, h.rms_eps);
+        Q4_LAUNCH(gk::k_mtp_cat, cdiv(2 * E, kSmBlock), kSmBlock, 0, d_men, d_mhn, d_meh, E, 1);
+        mv(L.eh_proj, d_meh, d_res, E);
+        // full attention (draft cache)
+        {
+            const DevW* ws[3] = {&L.attn_q, &L.attn_k, &L.attn_v};
+            float* ys[3] = {d_qf, d_kraw, d_vraw};
+            for (int i = 0; i < 3; ++i) mv(*ws[i], d_res, ys[i], ws[i]->rows);
+            const int Dh = h.head_dim, nh = h.n_head, nkv = h.n_head_kv;
+            Q4_LAUNCH(gk::k_attn_prep, nh + nkv, kSmBlock, (size_t)(Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
+                      d_q, d_gattn, kcache[mtp_il], vcache[mtp_il], nh, Dh, kvd, h.rope_dim, pos, nullptr, h.rope_base, h.rms_eps);
+            Q4_LAUNCH(gk::k_attn_part, dim3(nh, attn_ns), kSmBlock, (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float), d_q, kcache[mtp_il], vcache[mtp_il],
+                      d_pm, d_pl, d_pacc, nh, nkv, Dh, kvd, pos, nullptr, attn_ns, 1.0f / sqrtf((float)Dh));
+            Q4_LAUNCH(gk::k_attn_comb, nh, kSmBlock, (size_t)(attn_ns + 32) * sizeof(float), d_pm, d_pl, d_pacc, d_gattn, d_att, Dh, attn_ns);
+            mv(L.attn_o, d_att, d_blk, E);
+        }
+        Q4_LAUNCH(gk::k_add2, cdiv(E, kSmBlock), kSmBlock, 0, d_res, d_res, d_blk, E);
+        // MoE (draft)
+        {
+            const int NE = h.n_expert, K = h.n_expert_used, FF = h.n_ff_exp, FS = h.n_ff_shexp;
+            int* ids = d_ids + (size_t)mtp_il * K;
+            float* wts = d_wts + (size_t)mtp_il * K;
+            mv(L.gate_inp, d_res, d_rl, NE);
+            mv(L.gate_shexp, d_res, d_gs, FS);
+            mv(L.up_shexp, d_res, d_us, FS);
+            mv(L.gate_inp_shexp, d_res, d_sg, 1);
+            Q4_LAUNCH(gk::k_router_topk, 1, kSmBlock, (size_t)(NE + 96) * sizeof(float), d_rl, NE, K, ids, wts);
+            const int nlg = std::min(pick_nl(L.tg, E), pick_nl(L.tu, E)), nld = pick_nl(L.td, FF);
+            const int rpbg = (kMvBlock / 32) * (32 / nlg), rpbd = (kMvBlock / 32) * (32 / nld);
+            Q4_LAUNCH(gk::k_moe_gate_up, dim3(cdiv(FF, rpbg), K), kMvBlock, xs_bytes(E), L.tg, L.tu, L.gtab, L.utab,
+                      ids, E, FF, L.rbg, L.rbu, d_res, d_hgu, nlg);
+            Q4_LAUNCH(gk::k_moe_down, dim3(cdiv(E, rpbd), K), kMvBlock, xs_bytes(FF), L.td, L.dtab, ids, FF, E,
+                      L.rbd, d_hgu, d_oexp, nld);
+            Q4_LAUNCH(gk::k_silu_mul, cdiv(FS, kSmBlock), kSmBlock, 0, d_gs, d_us, FS);
+            mv(L.down_shexp, d_gs, d_osh, E);
+            Q4_LAUNCH(gk::k_moe_combine, cdiv(E, kSmBlock), kSmBlock, 0, d_oexp, wts, d_osh, d_sg, d_blk, E, K);
+        }
+        Q4_LAUNCH(gk::k_add2, cdiv(E, kSmBlock), kSmBlock, 0, d_res, d_res, d_blk, E);
+        if (want_logits) {
+            Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_res, L.shnorm, d_cur, E, 0, h.rms_eps);
+            mv(out_w, d_cur, d_mlogits, h.n_vocab);
+            d2h(h_mlogits.data(), d_mlogits, (size_t)h.n_vocab * sizeof(float));
+        }
+    } catch (...) {
+        pos = save_pos; attn_ns = save_ns;
+        throw;
+    }
+    pos = save_pos; attn_ns = save_ns;
+    ++mtp_pos;
+    return want_logits ? h_mlogits.data() : nullptr;
+}
+
+void Q36GpuForward::Impl::reset_states_() {
+    pos = 0; mtp_pos = 0;
+    for (float* p : st_conv) if (p) dzero(p, 0);  // no-op size; states zeroed at alloc
+    for (size_t i = 0; i < st_conv.size(); ++i) {
+        if (st_conv[i]) dzero(st_conv[i], (size_t)(kc - 1) * conv_dim * sizeof(float));
+        if (st_ssm[i]) dzero(st_ssm[i], (size_t)h.ssm_dt_rank * h.ssm_state * h.ssm_state * sizeof(float));
+    }
+}
+
+// ------------------------------------------------------------------ constructor
+Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double, const std::string&, bool, bool, bool) : p_(new Impl(m, max_ctx)) {
+    Impl& I = *p_;
+    const Hparams& h = I.h;
+    try {
+        I.E = h.n_embd;
+        I.kc = h.ssm_conv;
+        I.key_dim = h.ssm_state * h.ssm_n_group;
+        I.val_dim = h.ssm_state * h.ssm_dt_rank;
+        I.conv_dim = 2 * I.key_dim + I.val_dim;
+        I.qh = h.head_dim * h.n_head;
+        I.kvd = h.head_dim * h.n_head_kv;
+        I.kv_seg = h.head_dim + 4;
+        if (h.ssm_dt_rank % h.ssm_n_group != 0) throw std::runtime_error("v heads non multiple of k heads");
+        if (h.hc != 0) throw std::runtime_error("qwen35moe GPU forward: hyper_connection.count must be 0");
+
+        const int NL = h.n_layer, NV = h.ssm_dt_rank, S = h.ssm_state, K = h.n_expert_used, NE = h.n_expert;
+        const bool has_mtp = h.n_nextn > 0 && h.n_layer_all > h.n_layer &&
+                             m.layers[h.n_layer].nextn_eh_proj && m.layers[h.n_layer].nextn_enorm &&
+                             m.layers[h.n_layer].nextn_hnorm && m.layers[h.n_layer].nextn_shared_head_norm &&
+                             !h.recr(h.n_layer);
+        I.mtp_on = has_mtp;
+        if (has_mtp) { I.mtp_il = h.n_layer; }
+        const int NLm = NL + (I.mtp_on ? 1 : 0);
+
+        I.ld.resize(NLm);
+        for (int il = 0; il < NLm; ++il) {
+            const Layer& L = m.layers[il];
+            Impl::LayerDev& D = I.ld[il];
+            D.attn_norm = I.upvec(L.attn_norm);
+            D.post_attn_norm = I.upvec(L.post_attention_norm);
+            if (h.recr(il)) {
+                D.attn_qkv = I.up(L.attn_qkv);
+                D.attn_gate = I.up(L.attn_gate);
+                D.ssm_beta = I.up(L.ssm_beta);
+                D.ssm_alpha = I.up(L.ssm_alpha);
+                D.ssm_out = I.up(L.ssm_out);
+                D.conv1d = I.upvec(L.ssm_conv1d);
+                D.dt_bias = I.upvec(L.ssm_dt_bias);
+                D.ssm_a = I.upvec(L.ssm_a);
+                D.ssm_norm = I.upvec(L.ssm_norm);
+            } else {
+                D.attn_q = I.up(L.attn_q);
+                D.attn_k = I.up(L.attn_k);
+                D.attn_v = I.up(L.attn_v);
+                D.attn_o = I.up(L.attn_output);
+                D.qn = I.upvec(L.attn_q_norm);
+                D.kn = I.upvec(L.attn_k_norm);
+            }
+            D.gate_inp = I.up(L.ffn_gate_inp);
+            D.gate_shexp = I.up(L.ffn_gate_shexp);
+            D.up_shexp = I.up(L.ffn_up_shexp);
+            D.down_shexp = I.up(L.ffn_down_shexp);
+            D.gate_inp_shexp = I.up(L.ffn_gate_inp_shexp);
+            // experts: all in VRAM (model fits). Build pointer tables directly.
+            const TensorInfo* tt[3] = {L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps};
+            for (int k = 0; k < 3; ++k) {
+                const int64_t per_expert = tt[k]->nbytes / tt[k]->ne[2];
+                std::vector<const uint8_t*> tab((size_t)NE, nullptr);
+                for (int e = 0; e < NE; ++e) tab[e] = tt[k]->data + (size_t)e * per_expert;
+                const uint8_t** dt = (const uint8_t**)dmalloc(NE * sizeof(void*));
+                I.dev_allocs.push_back((void*)dt);
+                h2d((void*)dt, tab.data(), NE * sizeof(void*));
+                if (k == 0) D.gtab = dt; else if (k == 1) D.utab = dt; else D.dtab = dt;
+                I.dense_bytes += tt[k]->nbytes;
+            }
+            D.tg = (int)tt[0]->type; D.tu = (int)tt[1]->type; D.td = (int)tt[2]->type;
+            D.rbg = dtype_row_bytes(tt[0]->type, tt[0]->ne[0]);
+            D.rbu = dtype_row_bytes(tt[1]->type, tt[1]->ne[0]);
+            D.rbd = dtype_row_bytes(tt[2]->type, tt[2]->ne[0]);
+            if (has_mtp && il == NL) {
+                D.eh_proj = I.up(L.nextn_eh_proj);
+                D.enorm = I.upvec(L.nextn_enorm);
+                D.hnorm = I.upvec(L.nextn_hnorm);
+                D.shnorm = I.upvec(L.nextn_shared_head_norm);
+            }
+        }
+        I.output_norm = I.upvec(m.output_norm);
+        I.out_w = I.up(m.output ? m.output : m.tok_embd);
+
+        // states + caches
+        I.st_conv.assign(NLm, nullptr);
+        I.st_ssm.assign(NLm, nullptr);
+        I.kcache.assign(NLm, nullptr);
+        I.vcache.assign(NLm, nullptr);
+        for (int il = 0; il < NLm; ++il) {
+            if (h.recr(il)) {
+                I.st_conv[il] = I.dalloc_f((size_t)(I.kc - 1) * I.conv_dim);
+                I.st_ssm[il] = I.dalloc_f((size_t)NV * S * S);
+            } else {
+                I.kcache[il] = I.dalloc_f((size_t)max_ctx * I.kvd);
+                I.vcache[il] = I.dalloc_f((size_t)max_ctx * I.kvd);
+            }
+        }
+
+        const int E = I.E;
+        I.d_emb = I.dalloc_f(E); I.d_res = I.dalloc_f(E); I.d_cur = I.dalloc_f(E); I.d_blk = I.dalloc_f(E);
+        I.d_qkv = I.dalloc_f(I.conv_dim); I.d_z = I.dalloc_f(I.val_dim);
+        I.d_ba = I.dalloc_f(2 * NV); I.d_beta = I.dalloc_f(NV); I.d_g = I.dalloc_f(NV);
+        I.d_conv = I.dalloc_f(I.conv_dim); I.d_o = I.dalloc_f(I.val_dim); I.d_fin = I.dalloc_f(I.val_dim);
+        I.d_qf = I.dalloc_f(2 * I.qh); I.d_q = I.dalloc_f(I.qh); I.d_gattn = I.dalloc_f(I.qh);
+        I.d_kraw = I.dalloc_f(I.kvd); I.d_vraw = I.dalloc_f(I.kvd); I.d_att = I.dalloc_f(I.qh);
+        I.d_rl = I.dalloc_f(NE); I.d_hgu = I.dalloc_f((size_t)K * I.h.n_ff_exp); I.d_oexp = I.dalloc_f((size_t)K * E);
+        I.d_gs = I.dalloc_f(I.h.n_ff_shexp); I.d_us = I.dalloc_f(I.h.n_ff_shexp); I.d_osh = I.dalloc_f(E);
+        I.d_sg = I.dalloc_f(1); I.d_logits = I.dalloc_f(h.n_vocab);
+        I.d_wts = I.dalloc_f((size_t)NLm * K);
+        I.d_ids = (int*)I.dalloc_f((size_t)NLm * K);
+        I.attn_ns = (max_ctx + gk::kAttnChunk - 1) / gk::kAttnChunk;
+        I.d_pm = I.dalloc_f((size_t)h.n_head * I.attn_ns);
+        I.d_pl = I.dalloc_f((size_t)h.n_head * I.attn_ns);
+        I.d_pacc = I.dalloc_f((size_t)h.n_head * I.attn_ns * h.head_dim);
+        if (I.mtp_on) {
+            I.d_tres = I.dalloc_f(E); I.d_men = I.dalloc_f(E); I.d_mhn = I.dalloc_f(E);
+            I.d_meh = I.dalloc_f((size_t)2 * E); I.d_mlogits = I.dalloc_f(h.n_vocab);
+            I.h_tres.assign(E, 0.0f);
+            I.h_mlogits.assign(h.n_vocab, 0.0f);
+        }
+        I.h_emb.assign(E, 0.0f);
+        I.h_logits.assign(h.n_vocab, 0.0f);
+        I.h_wts.assign((size_t)NL * K, 0.0f);
+        I.h_ids.assign((size_t)NL * K, 0);
+
+        I.reset_states_();
+    } catch (...) {
+        delete p_;
+        p_ = nullptr;
+        throw;
+    }
+}
+
+Q36GpuForward::~Q36GpuForward() { delete p_; }
+
+void Q36GpuForward::reset() { p_->reset_states_(); }
+int Q36GpuForward::pos() const { return p_->pos; }
+
+const float* Q36GpuForward::step(int token, bool want_logits) {
+    Impl& I = *p_;
+    if (token < 0 || token >= I.h.n_vocab) throw std::runtime_error("token out of vocabulary");
+    if (I.pos >= I.max_ctx) throw std::runtime_error("context full");
+    dequant_tensor_row(*I.m.tok_embd, token, I.h_emb.data());
+    h2d(I.d_emb, I.h_emb.data(), (size_t)I.E * sizeof(float));
+    I.body(want_logits);
+    if (want_logits) {
+        d2h(I.h_logits.data(), I.d_logits, (size_t)I.h.n_vocab * sizeof(float));
+        if (I.on_route && p_->on_route) {
+            // routing already captured via on_route hook inside moe? not wired here; skip.
+        }
+    }
+    ++I.pos;
+    return want_logits ? I.h_logits.data() : nullptr;
+}
+
+const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, int) {
+    const float* r = nullptr;
+    // Each token processed EXACTLY once; the last one also runs the LM head.
+    // Re-running tokens[n-1] (as the old code did) would advance pos and append the
+    // last token twice into the DeltaNet/KV state -> corrupted state -> garbled output.
+    for (int i = 0; i < n; ++i) r = step(tokens[i], want_logits && (i == n - 1));
+    return r;
+}
+
+bool Q36GpuForward::mtp_available() const { return p_->mtp_on; }
+const float* Q36GpuForward::mtp_step(int token, const float* trunk_res) {
+    Impl& I = *p_;
+    if (!I.mtp_on) throw std::runtime_error("MTP block absent");
+    if (trunk_res) h2d(I.d_tres, trunk_res, (size_t)I.E * sizeof(float));
+    else { dsync(); d2h(I.h_tres.data(), I.d_res, (size_t)I.E * sizeof(float)); h2d(I.d_tres, I.h_tres.data(), (size_t)I.E * sizeof(float)); }
+    return I.mtp_run(token, true);
+}
+void Q36GpuForward::mtp_warm(int token, const float* trunk_res) {
+    Impl& I = *p_;
+    if (!I.mtp_on) return;
+    if (trunk_res) h2d(I.d_tres, trunk_res, (size_t)I.E * sizeof(float));
+    I.mtp_run(token, false);
+}
+const float* Q36GpuForward::trunk_res() {
+    Impl& I = *p_;
+    dsync();
+    d2h(I.h_tres.data(), I.d_res, (size_t)I.E * sizeof(float));
+    return I.h_tres.data();
+}
+void Q36GpuForward::mtp_reset() { p_->mtp_pos = 0; }
+int Q36GpuForward::mtp_pos() const { return p_->mtp_pos; }
+
+}  // namespace q4
