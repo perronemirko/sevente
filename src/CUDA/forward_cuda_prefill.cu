@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 #include <chrono>
+#include <future>
 #include <map>
 #include "forward_cuda_launch.h"
 #include "forward_cuda_kernels.h"
@@ -194,6 +195,30 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
         I.pb_alloc = true;
     }
 
+    // ---- PLE: gather host degli embedding per-token (dipende solo dai token) con prefetch del chunk successivo ----
+    // tokat(g): token alla posizione g del prompt; g<0 = storico prima del prefill (prev1/prev2 all'ingresso).
+    const size_t ple_pe = (size_t)h.ple_n_heads * (size_t)h.ple_head_dim;
+    const long long ple_prev1_0 = I.prev1, ple_prev2_0 = I.prev2;
+    auto tokat = [&](long long g) -> long long {
+        return g >= 0 ? (long long)tokens[g] : (g == -1 ? ple_prev1_0 : (g == -2 ? ple_prev2_0 : -1LL));
+    };
+    std::vector<float> ple_buf[2];   // doppio buffer: chunk corrente / chunk successivo
+    std::future<double> ple_fut;
+    auto ple_start = [&](int o) {
+        if (h.ple_layer < 0 || o >= n) return;
+        const int Tn = std::min(CS, n - o);
+        std::vector<float>& b = ple_buf[(o / CS) & 1];
+        b.assign((size_t)Tn * ple_pe, 0.0f);
+        // 2) dentro ple_start: il lambda deve avere -> double e fare return
+        ple_fut = std::async(std::launch::async, [&I, &tokens, &tokat, &b, o, Tn, ple_pe]() -> double {
+            const auto g0 = std::chrono::steady_clock::now();
+            for (int t = 0; t < Tn; ++t)
+                I.ple_gather_to(tokens[o + t], tokat((long long)o + t - 1), tokat((long long)o + t - 2),
+                                b.data() + (size_t)t * ple_pe);
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g0).count();
+        });
+    };
+
     // 1. dequant the WHOLE prompt on host, then upload to VRAM in ONE bulk H2D transfer.
     // The chunk loop below reads the embeddings from device memory (pb_prompt_emb), so there is
     // no per-chunk H2D sync. This is the "move all context to VRAM, then start the prefill" path.
@@ -217,6 +242,15 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
     for (int off = 0; off < n; off += CS) {
         const int T = std::min(CS, n - off);  // tokens in this chunk
         const auto prof_c0 = std::chrono::steady_clock::now();
+        if (off == 0) ple_start(0);
+        // 3) all'inizio del chunk
+        if (ple_fut.valid()) {
+            const auto w0 = std::chrono::steady_clock::now();
+            const double g = ple_fut.get();
+            if (pf_prof) fprintf(stderr, "[ple] gather=%.1fms attesa=%.1fms\n", g,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count());
+        }
+        ple_start(off + CS);                  // prefetch del successivo mentre la GPU lavora
 
         // embeddings del t-esim token di quest chunk, sull device
         const float* emb = I.pb_prompt_emb + (size_t)off * E;
@@ -238,27 +272,23 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
         for (int il = 0; il < NL; ++il) {
             const Impl::LayerDev& L = I.ld[il];
 
-            // PLE block (sequential: updates res per token with n-gram state)
+            // PLE block: key/value dipendono solo dai token => proiezioni batched su tutto il chunk (un h2d + 2 GEMM);
+            // resta per token solo la parte che legge il residuo e l'anello di conv (sequenziale). Niente d2d, niente sync.
             if (il == h.ple_layer) {
                 prof_begin();
-                const auto pos0 = I.pos;
-                const auto p1 = I.prev1, p2 = I.prev2;
-                const bool graph = I.graph_on;
-                I.graph_on = false;   // ple_block deve usare la pos dell'host, non d_pos
+                h2d(I.pb_ple, ple_buf[(off / CS) & 1].data(), (size_t)T * ple_pe * sizeof(float));
+                // pb_xn e pb_blk sono liberi qui (li riscrivono hc_rmsnorm e le proiezioni dopo)
+                mvb(L.ple_key,   I.pb_ple, I.pb_xn,  L.ple_key.K,   HC, T);   // [T][HC]
+                mvb(L.ple_value, I.pb_ple, I.pb_blk, L.ple_value.K, E,  T);   // [T][E]
                 for (int t = 0; t < T; ++t) {
-                    const int tok = tokens[off + t];
-                    I.ple_gather(tok);  // uploads to d_ple_emb (single token)
-                    // PLE uses d_res (single token): copy from batch
-                    d2d(I.d_res, I.pb_res + (size_t)t * HC, (size_t)HC * sizeof(float));
-                    I.ple_block(il);   // writes into d_res
-                    d2d(I.pb_res + (size_t)t * HC, I.d_res, (size_t)HC * sizeof(float));
-                    I.prev2 = I.prev1;
-                    I.prev1 = tok;
-                    ++I.pos;
+                    float* res_t = I.pb_res + (size_t)t * HC;
+                    Q4_LAUNCH(gk::k_ple_gate, h.hc, kSmBlock, gk::kRed, I.pb_xn + (size_t)t * HC, I.pb_blk + (size_t)t * E,
+                              res_t, L.ple_nk, L.ple_nq, I.d_gated, E, h.rms_eps);
+                    Q4_LAUNCH(gk::k_rmsnorm_g, h.hc, kSmBlock, gk::kRed, I.d_gated, L.ple_nc, I.d_norm, E, E, h.rms_eps);
+                    Q4_LAUNCH(gk::k_ple_conv, cdiv(HC, kSmBlock), kSmBlock, 0, I.d_norm, I.ple_cw, I.ple_ring, I.d_convp,
+                              HC, h.ple_conv_kernel, h.ple_ngram, I.ple_L, I.pos + t, nullptr);
+                    Q4_LAUNCH(gk::k_add2, cdiv(HC, kSmBlock), kSmBlock, 0, res_t, I.d_gated, I.d_convp, HC);
                 }
-                // ripristina: gli altri layer e il passo 5 partono dall'inizio del chunk
-                I.pos = pos0; I.prev1 = p1; I.prev2 = p2;
-                I.graph_on = graph;
                 prof_end("ple");
             }
 

@@ -538,14 +538,16 @@ int main(int argc, char** argv) {
             // successivo) e il cancel e' controllato fra un blocco e l'altro. Con spec (MTP) resta per token,
             // perche' serve anche il warm del draft.
             if (batch_pf && !spec && !cancelled()) {
-                const int CS = 256;
+                static const int CS = [] { const char* e = getenv("Q4_PREFILL_CHUNK"); const int v = e ? atoi(e) : 0; return v > 0 ? v : 256; }();
+                static const int BLK = [] { const char* e = getenv("Q4_PREFILL_BLOCK"); const int v = e ? atoi(e) : 0; return v > 0 ? v : 4 * CS; }();
+
                 auto t_last = t_prefill0;
                 int i_last = (int)reuse;
                 int i = (int)reuse;
                 while (i < n_prompt && !cancelled()) {
                     int stop = n_prompt;
                     if (ck_on) stop = std::min(stop, (i / ck_every + 1) * ck_every);   // prossimo checkpoint
-                    const int n = std::min(stop - i, CS);
+                    const int n = std::min(stop - i, BLK);          // blocco per chiamata; prefill() lo spezza in chunk da CS
                     const bool last = (i + n == n_prompt);
                     const float* l = fw.prefill(seq.data() + i, n, last, CS);
                     for (int k = 0; k < n; ++k) fed.push_back(seq[i + k]);
