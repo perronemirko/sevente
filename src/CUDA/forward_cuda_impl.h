@@ -142,6 +142,7 @@ struct GpuForward::Impl {
     float *pb_rl = nullptr, *pb_hgu = nullptr, *pb_oexp = nullptr, *pb_gs = nullptr, *pb_us = nullptr, *pb_osh = nullptr, *pb_sg = nullptr;
     float *pb_wts = nullptr;
     int *pb_ids = nullptr;
+    int *pb_moe = nullptr;   // scratch del MoE raggruppato (eoff, list, tiles, ntiles)
     float *pb_ple = nullptr;
     // embeddings del WHOLE prompt in VRAM: lae uploadada once (bulk H2D) before the chunk loop,
     // then the chunk loop reads from here. Avoids one H2D sync per chunk.

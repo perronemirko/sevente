@@ -81,16 +81,17 @@ echo
 echo "-- [2/3] CALIBRATE experts list (q4_experts) --"
 # Prefer the GPU-resident forward (q4_experts_cuda --gpu) when the CUDA build is available;
 # routing is identical to the CPU path, so the list is the same. Fall back to CPU q4_experts.
-CAL=""
-[ -n "$PROMPTS" ] && CAL="--prompts $PROMPTS" || CAL="--stdin"
-if [ "$HAVE_GPU" = "1" ] && [ -f build_cuda/q4_experts_cuda ]; then
-  printf '%s\n' "$PROMPT" | ./build_cuda/q4_experts_cuda "$MODEL" "$LIST" --ctx "$CTX" --gpu $CAL
-else
-  printf '%s\n' "$PROMPT" | ./build/q4_experts "$MODEL" "$LIST" --ctx "$CTX" $CAL
-fi
-[ -f "$LIST" ] || { echo "ERRORE: experts list not produced"; exit 1; }
+# CAL=""
+# PROMPTS="calib.txt"
+# [ -n "$PROMPTS" ] && CAL="--prompts $PROMPTS" || CAL="--stdin"
+# if [ "$HAVE_GPU" = "1" ] && [ -f build_cuda/q4_experts_cuda ]; then
+#   printf '%s\n' "$PROMPT" | ./build_cuda/q4_experts_cuda "$MODEL" "$LIST" --ctx "$CTX" --gpu --prompts $CAL
+# else
+#   printf '%s\n' "$PROMPT" | ./build/q4_experts "$MODEL" "$LIST" --ctx "$CTX" --prompts $CAL
+# fi
+# [ -f "$LIST" ] || { echo "ERRORE: experts list not produced"; exit 1; }
 
-echo
+# echo
 echo "== [3/3] SERVE --gpu-full --expert-list =="
 if [ "$HAVE_GPU" != "1" ]; then
   echo "WARN: no GPU build -> cannot serve --gpu-full. CPU daemon would need Q4_SERVE_BIN path."

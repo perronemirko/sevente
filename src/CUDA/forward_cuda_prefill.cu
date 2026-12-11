@@ -15,6 +15,8 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <chrono>
+#include <map>
 #include "forward_cuda_launch.h"
 #include "forward_cuda_kernels.h"
 #include "forward_cuda_impl.h"
@@ -31,7 +33,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
 
     // chunk size: env Q4_PREFILL_CHUNK or param or default 256
     static const int env_chunk = [] { const char* e = getenv("Q4_PREFILL_CHUNK"); return e ? atoi(e) : 0; }();
-    const int CS = chunk_size > 0 ? chunk_size : (env_chunk > 0 ? env_chunk : 256);
+    const int CS = env_chunk > 0 ? env_chunk : (chunk_size > 0 ? chunk_size : 256);
 
     const int E = I.E, HC = I.HC, K = h.n_expert_used, NL = h.n_layer;
     const int FF = h.n_ff_exp, FS = h.n_ff_shexp, NE = h.n_expert;
@@ -123,12 +125,25 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
         }
     };
 
+    // ---- profilo del prefill (Q4_PF_PROF=1): sincronizza a ogni sezione (piu' lento): serve solo a misurare ----
+    static const bool pf_prof = [] { const char* e = getenv("Q4_PF_PROF"); return e && atoi(e) != 0; }();
+    std::map<std::string, double> prof_acc;
+    auto prof_t = std::chrono::steady_clock::now();
+    auto prof_begin = [&]() { if (pf_prof) { dsync(); prof_t = std::chrono::steady_clock::now(); } };
+    auto prof_end = [&](const char* name) {
+        if (!pf_prof) return;
+        dsync();
+        prof_acc[name] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_t).count();
+    };
+
     // batched scratch: allocate once, reuse across chunks
     // layout: [CS * size] for each buffer
     if (I.pb_alloc && I.pb_cs < CS) {
         float* pp_list[] = {I.pb_emb,I.pb_res,I.pb_xn,I.pb_cur,I.pb_blk,I.pb_li,I.pb_lo,I.pb_inj,I.pb_gate,I.pb_qkvz,I.pb_ba,I.pb_beta,I.pb_g,I.pb_conv,I.pb_o,I.pb_fin,I.pb_qf,I.pb_q,I.pb_gattn,I.pb_kraw,I.pb_vraw,I.pb_att,I.pb_rl,I.pb_hgu,I.pb_oexp,I.pb_gs,I.pb_us,I.pb_osh,I.pb_sg,I.pb_wts,I.pb_ple};
         for (int i = 0; i < 31; ++i) I.release(pp_list[i]);
         I.release(I.pb_ids);
+        I.release(I.pb_moe);
+        I.pb_moe = nullptr;
         I.pb_alloc = false; I.pb_cs = 0;
     }
     if (!I.pb_alloc || I.pb_cs < CS) {
@@ -173,6 +188,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
         I.pb_sg    = palloc((size_t)CS);
         I.pb_ids   = palloc_i((size_t)CS * NL * K);
         I.pb_wts   = palloc((size_t)CS * NL * K);
+        I.pb_moe   = palloc_i((size_t)2 * NE + 8 + 2 * (size_t)CS * K);
         I.pb_ple   = palloc((size_t)CS * std::max<size_t>(1, (size_t)h.ple_n_heads * h.ple_head_dim));
         I.pb_cs    = CS;
         I.pb_alloc = true;
@@ -200,6 +216,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
 
     for (int off = 0; off < n; off += CS) {
         const int T = std::min(CS, n - off);  // tokens in this chunk
+        const auto prof_c0 = std::chrono::steady_clock::now();
 
         // embeddings del t-esim token di quest chunk, sull device
         const float* emb = I.pb_prompt_emb + (size_t)off * E;
@@ -223,6 +240,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
 
             // PLE block (sequential: updates res per token with n-gram state)
             if (il == h.ple_layer) {
+                prof_begin();
                 const auto pos0 = I.pos;
                 const auto p1 = I.prev1, p2 = I.prev2;
                 const bool graph = I.graph_on;
@@ -241,6 +259,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                 // ripristina: gli altri layer e il passo 5 partono dall'inizio del chunk
                 I.pos = pos0; I.prev1 = p1; I.prev2 = p2;
                 I.graph_on = graph;
+                prof_end("ple");
             }
 
             // --- HC attn mix (batched) ---
@@ -253,6 +272,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
             hc_mix_all(T);
 
             // --- attention or deltanet ---
+            prof_begin();
             if (h.recr(il)) {
                 // batched projections
                 mvb(L.qkv_gate,   I.pb_cur, I.pb_qkvz, E, conv_dim + val_dim, T);
@@ -374,6 +394,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                 // batched output projection
                 mvb(L.attn_o, I.pb_att, I.pb_blk, qh, E, T);
             }
+            prof_end(h.recr(il) ? "deltanet" : "attention");
 
             // --- HC attn combine ---
             hc_combine_all(T);
@@ -386,6 +407,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
             hc_mix_all(T);
 
             // --- MoE (batched projections, per-token routing/experts) ---
+            prof_begin();
             mvb(L.gate_inp, I.pb_cur, I.pb_rl, E, NE, T);
             // shared expert: gate/up (valori grezzi; la silu*mul la fa k_silu_mul_batch piu' sotto)
             mvb(L.gate_shexp, I.pb_cur, I.pb_gs, E, FS, T);
@@ -399,6 +421,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                           (size_t)(NE + 96) * sizeof(float),
                           I.pb_rl, NE, K, ids_base, wts_base, NL * K, T);
             }
+            prof_end("moe_router+shared_gate_up");
             // MoE batched: tutti i token del chunk in un singolo lancio.
             {
                 const int* ids_base = I.pb_ids + (size_t)il * K;
@@ -413,15 +436,50 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                 const int rpbg = (kMvBlock >> 5) * (32 / nlg);
                 const int rpbd = (kMvBlock >> 5) * (32 / nld);
 
-                Q4_LAUNCH(gk::k_moe_gate_up_batch,
-                    dim3(cdiv(FF, rpbg), K, T),
-                    kMvBlock, xs_bytes(E),
-                    L.tg, L.tu, L.gtab, L.utab,
-                    ids_base, ids_stride,
-                    E, FF, L.rbg, L.rbu,
-                    I.pb_cur, I.pb_hgu, nlg);
+                prof_begin();
+                // MoE raggruppato per esperto (Q4_PF_MOE=0 ripristina il percorso per-token). Le coppie (token, slot) sono
+                // ordinate per esperto: ogni esperto e' dequantizzato UNA volta per tile di btm token, non una per coppia.
+                static const bool pf_moe_env = [] { const char* e = getenv("Q4_PF_MOE"); return !e || atoi(e) != 0; }();
+                auto moe_ty_ok = [](int ty, int Kd) {
+                    switch (ty) {
+                        case 0: case 1: case 30: case 8: case 20: return Kd % 32 == 0;
+                        case 12: case 13: case 14: return Kd % 256 == 0;
+                        default: return false;
+                    }
+                };
+                const double moe_avg = (double)T * K / (double)NE;
+                const int btm = moe_avg < 12.0 ? 16 : (moe_avg < 24.0 ? 32 : 64);
+                const bool grp = pf_moe_env && I.pb_moe != nullptr && T >= 16 &&
+                                 moe_ty_ok(L.tg, E) && moe_ty_ok(L.tu, E) && moe_ty_ok(L.td, FF) &&
+                                 (size_t)T * K * sizeof(int) <= 48 * 1024 &&
+                                 (((uintptr_t)I.pb_cur & 15) == 0) && (((uintptr_t)I.pb_hgu & 15) == 0);
+                static bool once=false; if(!once){once=true; fprintf(stderr,"[moe] grp=%d btm=%d avg=%.1f tg=%d tu=%d td=%d\n",(int)grp,btm,moe_avg,L.tg,L.tu,L.td);}
+                int* moe_eoff = I.pb_moe;
+                int* moe_list = I.pb_moe ? moe_eoff + (NE + 1) : nullptr;
+                int* moe_tiles = I.pb_moe ? moe_list + (size_t)I.pb_cs * K : nullptr;
+                int* moe_nt = I.pb_moe ? moe_tiles + (size_t)NE + (size_t)I.pb_cs * K : nullptr;
+                const int moe_max_tiles = (int)std::min<int64_t>((int64_t)NE * cdiv(T, btm),
+                                                                  (int64_t)NE + (int64_t)T * K / btm + 1);
+                if (grp) {
+                    Q4_LAUNCH(gk::k_moe_bucket, 1, kSmBlock, (size_t)T * K * sizeof(int),
+                              ids_base, ids_stride, T, K, NE, btm, moe_eoff, moe_list, moe_tiles, moe_nt);
+                    Q4_LAUNCH(gk::k_moe_gate_up_grp, dim3(cdiv(FF, gk::kGemmBR), moe_max_tiles), gk::kGemmThreads,
+                              (size_t)(2 * gk::kGemmBR + btm) * gk::kGemmLD * sizeof(float) + (size_t)btm * sizeof(int),
+                              L.tg, L.tu, L.gtab, L.utab, moe_eoff, moe_list, moe_tiles, moe_nt,
+                              K, E, FF, L.rbg, L.rbu, btm, I.pb_cur, I.pb_hgu);
+                } else {
+                    Q4_LAUNCH(gk::k_moe_gate_up_batch,
+                        dim3(cdiv(FF, rpbg), K, T),
+                        kMvBlock, xs_bytes(E),
+                        L.tg, L.tu, L.gtab, L.utab,
+                        ids_base, ids_stride,
+                        E, FF, L.rbg, L.rbu,
+                        I.pb_cur, I.pb_hgu, nlg);
+                }
 
 
+                prof_end("moe_gate_up");
+                prof_begin();
                 Q4_LAUNCH(gk::k_silu_mul_batch,
                     dim3(cdiv(FS, kSmBlock), 1, T),
                     kSmBlock, 0,
@@ -430,19 +488,43 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                 // shared expert: down
                 mvb(L.down_shexp, I.pb_gs, I.pb_osh, FS, E, T);
 
-                Q4_LAUNCH(gk::k_moe_down_combine_batch,
-                    dim3(cdiv(E, rpbd), 1, T),
-                    kMvBlock, xs_bytes(FF),
-                    L.td, L.dtab,
-                    ids_base, ids_stride,
-                    wts_base, wts_stride,
-                    FF, E, K, L.rbd,
-                    I.pb_hgu, I.pb_osh, I.pb_sg,
-                    I.pb_blk, nld);
+                if (grp) {
+                    Q4_LAUNCH(gk::k_moe_down_grp, dim3(cdiv(E, gk::kGemmBR), moe_max_tiles), gk::kGemmThreads,
+                              (size_t)(gk::kGemmBR + btm) * gk::kGemmLD * sizeof(float) + (size_t)btm * sizeof(int),
+                              L.td, L.dtab, moe_eoff, moe_list, moe_tiles, moe_nt, FF, E, L.rbd, btm, I.pb_hgu, I.pb_oexp);
+                    Q4_LAUNCH(gk::k_moe_combine_batch, dim3(cdiv(E, kSmBlock), 1, T), kSmBlock, 0,
+                              I.pb_oexp, wts_base, wts_stride, I.pb_osh, I.pb_sg, I.pb_blk, E, K);
+                } else {
+                    Q4_LAUNCH(gk::k_moe_down_combine_batch,
+                        dim3(cdiv(E, rpbd), 1, T),
+                        kMvBlock, xs_bytes(FF),
+                        L.td, L.dtab,
+                        ids_base, ids_stride,
+                        wts_base, wts_stride,
+                        FF, E, K, L.rbd,
+                        I.pb_hgu, I.pb_osh, I.pb_sg,
+                        I.pb_blk, nld);
+                }
+                prof_end("moe_down+shared_down");
             }
 
             // --- HC ffn combine ---
             hc_combine_all(T);
+        }
+
+        if (pf_prof) {
+            dsync();
+            const double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_c0).count();
+            double tot = 0.0;
+            for (const auto& kv : prof_acc) tot += kv.second;
+            static int prof_n = 0;
+            if (prof_n++ < 6) {
+                fprintf(stderr, "[prof] chunk off=%d T=%d wall=%.1fms (%.0f tok/s) non misurato=%.1fms\n", off, T, wall,
+                        1000.0 * T / wall, wall - tot);
+                for (const auto& kv : prof_acc)
+                    fprintf(stderr, "[prof]   %-26s %9.1fms (%4.1f%%)\n", kv.first.c_str(), kv.second, 100.0 * kv.second / wall);
+            }
+            prof_acc.clear();
         }
 
         // 5. advance position and PLE history for all tokens in chunk

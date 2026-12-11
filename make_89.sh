@@ -89,7 +89,19 @@ while IFS= read -r line || [ -n "$line" ]; do
     Q4_*|HOST|PORT) export "$key=$val" ;;
   esac
 done < "$CONF"
+echo "-- [2/3] CALIBRATE experts list (q4_experts) --"
+# Prefer the GPU-resident forward (q4_experts_cuda --gpu) when the CUDA build is available;
+# routing is identical to the CPU path, so the list is the same. Fall back to CPU q4_experts.
+CAL="calib.txt"
+[ -n "$PROMPTS" ] && CAL="--prompts $PROMPTS" || CAL="--stdin"
+if [ "$HAVE_GPU" = "1" ] && [ -f build_cuda/q4_experts_cuda ]; then
+  printf '%s\n' "$PROMPT" | ./build_cuda/q4_experts_cuda "$MODEL" "$LIST" --ctx "$CTX" --gpu --prompts $CAL
+else
+  printf '%s\n' "$PROMPT" | ./build/q4_experts "$MODEL" "$LIST" --ctx "$CTX" --prompts $CAL
+fi
+[ -f "$LIST" ] || { echo "ERRORE: experts list not produced"; exit 1; }
 
+echo
 # CLI overrides win over the conf.
 [ -n "$HOST" ] && export HOST
 [ -n "$PORT" ] && export PORT
