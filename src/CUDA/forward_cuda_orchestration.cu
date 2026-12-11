@@ -567,11 +567,15 @@ void GpuForward::Impl::reset_states_() {
         prev1 = prev2 = -1;
     }
 void GpuForward::Impl::ple_gather(int token) {
+    ple_gather_to(token, prev1, prev2, h_ple_emb.data());
+    h2d(d_ple_emb, h_ple_emb.data(), h_ple_emb.size() * sizeof(float));
+}
+void GpuForward::Impl::ple_gather_to(int token, long long pv1, long long pv2, float* out) {
         const int n_gram = h.ple_ngram, per = h.ple_heads_per_ngram;
         const long long eos = (long long)h.ple_eos;
         std::vector<long long> ctx(n_gram);
         ctx[0] = token;
-        const long long prev[2] = {prev1, prev2};
+        const long long prev[2] = {pv1, pv2};
         bool cut = false;
         for (int s = 1; s < n_gram; ++s) {
             const long long t = (cut || s > 2) ? -1 : prev[s - 1];
@@ -584,9 +588,8 @@ void GpuForward::Impl::ple_gather(int token) {
             for (int gi = 0; gi < per; ++gi) {
                 const int hi = (n - 2) * per + gi;
                 const uint64_t row = mixed % h.ple_vocab[hi] + h.ple_offsets[hi];
-                dequant_tensor_row(*m.ple_table, (int64_t)row, h_ple_emb.data() + (size_t)hi * h.ple_head_dim);
+                dequant_tensor_row(*m.ple_table, (int64_t)row, out + (size_t)hi * h.ple_head_dim);
             }
         }
-        h2d(d_ple_emb, h_ple_emb.data(), h_ple_emb.size() * sizeof(float));
     }
 }  // namespace q4

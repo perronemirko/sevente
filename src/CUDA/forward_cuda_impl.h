@@ -280,5 +280,7 @@ struct GpuForward::Impl {
 
     // n-gram hashing e lookup della tabella PLE: sull'host (la tabella da 11.5 GB resta nel mmap)
     void ple_gather(int token);
+    // versione pura (niente stato, niente upload): scrive ple_n_heads*ple_head_dim float in out. Usabile da un thread.
+    void ple_gather_to(int token, long long pv1, long long pv2, float* out);
 };
 }  // namespace q4
