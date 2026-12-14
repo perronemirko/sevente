@@ -16,8 +16,8 @@
 #include <string>
 #include <vector>
 
-#include "../src/forward_cpu.h"
-#include "../src/forward_cuda.h"
+#include "../src/qwen/4/forward_cpu.h"
+#include "../src/qwen/4/forward_cuda.h"
 #include "../src/ops.h"
 
 using namespace q4;

@@ -14,8 +14,8 @@
 #include <vector>
 
 #include "model.h"
-#include "forward_cpu.h"
-#include "forward_cuda.h"
+#include "qwen/4/forward_cpu.h"
+#include "qwen/4/forward_cuda.h"
 
 using namespace q4;
 

@@ -16,6 +16,17 @@
 #
 # The build uses the REAL nvcc (the /usr/bin/nvcc wrapper needs CUDAVER set) and targets
 # sm_89 with -O3 + --ptxas-options=-O3 (max SASS optimization for the 4090).
+#
+# Expert Streaming Ring (port da Strata):
+#   Q4_PF_RING=384           # ring slots (0 = disattiva, default 0)
+#   Q4_PF_RING_BUDGET=512    # budget MB (default 512)
+#   Q4_PF_STREAM_MIN=1024    # floor token (default 1024)
+#
+# Prefill optimization:
+#   Q4_PREFILL_CHUNK=1024    # chunk size (default 256)
+#   Q4_PF_PROF=1             # profiling (default 0)
+#   Q4_PF_GEMM=1             # GEMM batch (default 1)
+#   Q4_PF_MOE=1              # MoE grouped (default 1)
 set -u
 
 cd "$(dirname "$0")"
@@ -86,9 +97,22 @@ while IFS= read -r line || [ -n "$line" ]; do
   key="${key#"${key%%[![:space:]]*}"}"; key="${key%"${key##*[![:space:]]}"}"
   val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
   case "$key" in
-    Q4_*|HOST|PORT) export "$key=$val" ;;
+    Q4_*|HOST|PORT|Q4_PF_RING|Q4_PF_RING_BUDGET|Q4_PF_STREAM_MIN|Q4_PREFILL_CHUNK|Q4_PF_PROF|Q4_PF_GEMM|Q4_PF_MOE) export "$key=$val" ;;
   esac
 done < "$CONF"
+
+# ---- calibrate experts list (reuse the conf's model/ctx/list) ----
+MODEL="${Q4_MODEL:-}"
+LIST="${Q4_EXPERT_LIST:-used.q4exp}"
+CTX="${Q4_CTX:-2048}"
+PROMPT="The capital of France is"
+PROMPTS=""
+HAVE_GPU=0
+[ -f build_cuda/q4_experts_cuda ] && HAVE_GPU=1
+if [ ! -f "$MODEL" ]; then
+  echo "ERRORE: model GGUF not found at $MODEL (set Q4_MODEL in $CONF)"
+  exit 2
+fi
 echo "-- [2/3] CALIBRATE experts list (q4_experts) --"
 # Prefer the GPU-resident forward (q4_experts_cuda --gpu) when the CUDA build is available;
 # routing is identical to the CPU path, so the list is the same. Fall back to CPU q4_experts.
@@ -109,5 +133,14 @@ HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-4332}"
 
 echo "env: $(env | grep -oE '^Q4_[A-Z_]+' | sort | tr '\n' ' ')"
+echo "prefill/ring env:"
+echo "  Q4_PF_RING=${Q4_PF_RING:-0} (slots, 0=disattiva)"
+echo "  Q4_PF_RING_BUDGET=${Q4_PF_RING_BUDGET:-512} (MB)"
+echo "  Q4_PF_STREAM_MIN=${Q4_PF_STREAM_MIN:-1024} (floor token)"
+echo "  Q4_PREFILL_CHUNK=${Q4_PREFILL_CHUNK:-256} (chunk size)"
+echo "  Q4_PF_PROF=${Q4_PF_PROF:-0} (profiling)"
+echo "  Q4_PF_GEMM=${Q4_PF_GEMM:-1} (GEMM batch)"
+echo "  Q4_PF_MOE=${Q4_PF_MOE:-1} (MoE grouped)"
+echo "  Q4_MODEL=${Q4_MODEL:-1} (QWEN MODEL USED"
 echo "uvicorn server.app:app --host $HOST --port $PORT"
 uvicorn server.app:app --host "$HOST" --port "$PORT"

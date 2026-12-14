@@ -1,0 +1,244 @@
+// AATEL ANTI-AI TRAINING Ethical License (aatel) v2.1
+// Copyright (c) 2026 Mirko Perrone
+// Full text + terms: see LICENSE (aatel.org mirko perrone)
+// NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
+//
+// expert_ring.h - Expert streaming ring buffer per prefill batch.
+// Gestisce expert non resident in VRAM: DMA pinned RAM -> device slot.
+// Port da Strata (ring 384-1024 slot, byte budget).
+#pragma once
+#include <atomic>
+#include <vector>
+#include <cstdint>
+#include <algorithm>
+#include <cstring>
+
+// Forward declarations per evitare conflitti con cuda_emu.h nel build emulator.
+// Le definizioni complete sono in cuda_runtime.h (incluso dai file .cu).
+#ifdef Q4_CUDA_EMU
+// Mock CUDA types e API per emulatore CPU
+typedef int cudaError_t;
+typedef void* cudaEvent_t;
+typedef void* cudaStream_t;
+#define cudaSuccess 0
+#define cudaHostAllocDefault 0
+#define cudaEventBlockingSync 0
+#define cudaMemcpyHostToDevice 0
+inline cudaError_t cudaHostAlloc(uint8_t** ptr, size_t size, unsigned) { *ptr = (uint8_t*)malloc(size); return cudaSuccess; }
+inline cudaError_t cudaMalloc(uint8_t** ptr, size_t size) { *ptr = (uint8_t*)malloc(size); return cudaSuccess; }
+inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t* e, unsigned) { *e = (void*)1; return cudaSuccess; }
+inline cudaError_t cudaEventSynchronize(cudaEvent_t) { return cudaSuccess; }
+inline cudaError_t cudaEventRecord(cudaEvent_t, cudaStream_t) { return cudaSuccess; }
+inline cudaError_t cudaEventDestroy(cudaEvent_t) { return cudaSuccess; }
+inline cudaError_t cudaFreeHost(void* p) { free(p); return cudaSuccess; }
+inline cudaError_t cudaFree(void* p) { free(p); return cudaSuccess; }
+inline cudaError_t cudaMemcpy(void* d, const void* s, size_t n, int) { memcpy(d, s, n); return cudaSuccess; }
+inline cudaError_t cudaMemcpyAsync(void* d, const void* s, size_t n, int, cudaStream_t) { memcpy(d, s, n); return cudaSuccess; }
+#else
+#include <cuda_runtime.h>
+#endif
+
+namespace q4 {
+
+// Ring buffer per expert streaming.
+// Slot: host pinned RAM (source) + device VRAM (destination).
+// Expert non resident: stream_expert() copia da host a device.
+struct ExpertRing {
+    // Configurazione
+    int ring_slots = 0;           // numero slot (384 default, cap 1024)
+    size_t slot_bytes = 0;        // byte per slot (expert_bytes del layer)
+    uint64_t budget_bytes = 0;    // budget VRAM per ring (512MB default)
+    
+    // Host pinned RAM (DMA source)
+    std::vector<uint8_t*> host_slots;  // [ring_slots] puntatori a host pinned
+    
+    // Device VRAM (DMA destination)
+    std::vector<uint8_t*> dev_slots;   // [ring_slots] puntatori a VRAM
+    
+    // Ring state (atomic per thread-safe)
+    std::atomic<int> head{0};          // prossimo slot da riempire
+    std::atomic<int> tail{0};          // prossimo slot da liberare
+    
+    // CUDA events per sincronizzazione
+    std::vector<cudaEvent_t> events;   // [ring_slots] event per slot
+    
+    // Expert mapping: [ring_slots] expert ID in questo slot
+    std::vector<int> expert_id;
+    
+    // Layer mapping: [ring_slots] layer ID (per multi-layer)
+    std::vector<int> layer_id;
+    
+    // Inizializza ring.
+    // slots: numero slot (0 = auto da budget)
+    // bytes: byte per slot (expert_bytes del layer)
+    // budget: budget VRAM in bytes (default 512MB)
+    bool init(int slots, size_t bytes, uint64_t budget = 512ULL << 20) {
+        slot_bytes = bytes;
+        budget_bytes = budget;
+        
+        // Auto slots da budget se slots == 0
+        if (slots <= 0) {
+            slots = (int)(budget / bytes);
+            slots = std::min(slots, 1024);  // cap a 1024 (Strata max)
+            slots = std::max(slots, 16);    // floor a 16
+        }
+        ring_slots = slots;
+        
+        host_slots.resize(ring_slots, nullptr);
+        dev_slots.resize(ring_slots, nullptr);
+        events.resize(ring_slots, nullptr);
+        expert_id.resize(ring_slots, -1);
+        layer_id.resize(ring_slots, -1);
+        
+        // Alloca host pinned RAM + device VRAM + events
+        for (int i = 0; i < ring_slots; ++i) {
+            // Host pinned RAM (cudaHostAlloc con cudaHostAllocDefault)
+            cudaError_t err = cudaHostAlloc(&host_slots[i], bytes, cudaHostAllocDefault);
+            if (err != cudaSuccess) {
+                cleanup();
+                return false;
+            }
+            
+            // Device VRAM
+            err = cudaMalloc(&dev_slots[i], bytes);
+            if (err != cudaSuccess) {
+                cleanup();
+                return false;
+            }
+            
+            // Event per sincronizzazione (blocking sync)
+            err = cudaEventCreateWithFlags(&events[i], cudaEventBlockingSync);
+            if (err != cudaSuccess) {
+                cleanup();
+                return false;
+            }
+        }
+        
+        return true;
+    }
+    
+    // Libera risorse.
+    void cleanup() {
+        for (int i = 0; i < ring_slots; ++i) {
+            if (host_slots[i]) {
+                cudaFreeHost(host_slots[i]);
+                host_slots[i] = nullptr;
+            }
+            if (dev_slots[i]) {
+                cudaFree(dev_slots[i]);
+                dev_slots[i] = nullptr;
+            }
+            if (events[i]) {
+                cudaEventDestroy(events[i]);
+                events[i] = nullptr;
+            }
+        }
+        host_slots.clear();
+        dev_slots.clear();
+        events.clear();
+        expert_id.clear();
+        layer_id.clear();
+        ring_slots = 0;
+    }
+    
+    ~ExpertRing() {
+        cleanup();
+    }
+    
+    // Stream expert da host pinned a device slot.
+    // eid: expert ID
+    // lid: layer ID
+    // data: puntatore a dati expert in host (GGUF tensor data)
+    // stream: CUDA stream
+    // Ritorna: slot usato, o -1 se ring pieno
+    int stream_expert(int eid, int lid, const uint8_t* data, cudaStream_t stream) {
+        int h = head.load(std::memory_order_acquire);
+        int t = tail.load(std::memory_order_acquire);
+        
+        // Ring pieno: attendi che tail si liberi
+        if ((h + 1) % ring_slots == t) {
+            // Attendi event dello slot in tail
+            cudaEventSynchronize(events[t]);
+            // Ricarica tail
+            t = tail.load(std::memory_order_acquire);
+        }
+        
+        // Copia expert da host (GGUF data) a host pinned slot
+        cudaMemcpy(host_slots[h], data, slot_bytes, cudaMemcpyHostToDevice);
+        
+        // DMA async da host pinned a device slot
+        cudaMemcpyAsync(dev_slots[h], host_slots[h], slot_bytes, cudaMemcpyHostToDevice, stream);
+        
+        // Record event
+        cudaEventRecord(events[h], stream);
+        
+        // Aggiorna mapping
+        expert_id[h] = eid;
+        layer_id[h] = lid;
+        
+        // Avanza head
+        head.store((h + 1) % ring_slots, std::memory_order_release);
+        
+        return h;
+    }
+    
+    // Attendi che expert in slot sia pronto su device.
+    void wait_expert(int slot) {
+        if (slot >= 0 && slot < ring_slots) {
+            cudaEventSynchronize(events[slot]);
+        }
+    }
+    
+    // Libera slot (chiamare dopo uso expert).
+    void release_slot(int slot) {
+        if (slot >= 0 && slot < ring_slots) {
+            expert_id[slot] = -1;
+            layer_id[slot] = -1;
+            // Avanza tail
+            int t = tail.load(std::memory_order_acquire);
+            if (t == slot) {
+                tail.store((t + 1) % ring_slots, std::memory_order_release);
+            }
+        }
+    }
+    
+    // Check se expert è nel ring.
+    // Ritorna: slot se trovato, -1 se non trovato
+    int find_expert(int eid, int lid) const {
+        for (int i = 0; i < ring_slots; ++i) {
+            if (expert_id[i] == eid && layer_id[i] == lid) {
+                return i;
+            }
+        }
+        return -1;
+    }
+    
+    // Statistiche ring.
+    struct Stats {
+        int used_slots;      // slot usati
+        int free_slots;      // slot liberi
+        double utilization;  // % utilizzo
+    };
+    
+    Stats stats() const {
+        int h = head.load(std::memory_order_acquire);
+        int t = tail.load(std::memory_order_acquire);
+        int used = (h - t + ring_slots) % ring_slots;
+        Stats s;
+        s.used_slots = used;
+        s.free_slots = ring_slots - used;
+        s.utilization = 100.0 * used / ring_slots;
+        return s;
+    }
+};
+
+// Helper: calcola ring slots da budget e expert bytes.
+inline int calc_ring_slots(uint64_t budget_bytes, size_t expert_bytes) {
+    if (expert_bytes == 0) return 0;
+    int slots = (int)(budget_bytes / expert_bytes);
+    slots = std::min(slots, 1024);  // cap a 1024
+    slots = std::max(slots, 16);    // floor a 16
+    return slots;
+}
+
+}  // namespace q4

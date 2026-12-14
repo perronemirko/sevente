@@ -4,6 +4,7 @@
 // NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
 //
 #include "dequant.h"
+#include "iq3s_table.h"   // generated: iq3s_grid[512] + kmask_iq2xs (from llama.cpp ggml-common.h)
 
 #include <cstring>
 #include <stdexcept>
@@ -208,6 +209,43 @@ void deq_iq4_xs(const uint8_t* x, float* y, int64_t n) {
         }
     }
 }
+
+// block_iq3_s: half d; uint8 qs[64]; uint8 qh[8]; uint8 signs[32]; uint8 scales[4]   (110 B)
+// Ported verbatim from llama.cpp ggml/src/ggml-quants.c dequantize_row_iq3_s (scalar form).
+void deq_iq3_s(const uint8_t* x, float* y, int64_t n) {
+    for (int64_t b = 0; b < n / 256; ++b, x += 110, y += 256) {
+        const float d = fp16_to_fp32(ld16(x));
+        const uint8_t* qs = x + 2;
+        const uint8_t* qh = x + 2 + 64;
+        const uint8_t* signs = x + 2 + 64 + 8;
+        const uint8_t* scales = x + 2 + 64 + 8 + 32;
+        float* yy = y;
+        for (int ib32 = 0; ib32 < 8; ib32 += 2) {
+            const float db1 = d * (float)(1 + 2 * (scales[ib32 / 2] & 0xF));
+            const float db2 = d * (float)(1 + 2 * (scales[ib32 / 2] >> 4));
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t g1 = iq3s_grid[qs[2 * l + 0] | ((qh[0] << (8 - 2 * l)) & 256)];
+                const uint32_t g2 = iq3s_grid[qs[2 * l + 1] | ((qh[0] << (7 - 2 * l)) & 256)];
+                for (int j = 0; j < 4; ++j) {
+                    yy[j + 0] = db1 * (float)((g1 >> (8 * j)) & 0xFF) * ((signs[l] & kmask_iq2xs[j + 0]) ? -1.f : 1.f);
+                    yy[j + 4] = db1 * (float)((g2 >> (8 * j)) & 0xFF) * ((signs[l] & kmask_iq2xs[j + 4]) ? -1.f : 1.f);
+                }
+                yy += 8;
+            }
+            qs += 8; signs += 4;
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t g1 = iq3s_grid[qs[2 * l + 0] | ((qh[1] << (8 - 2 * l)) & 256)];
+                const uint32_t g2 = iq3s_grid[qs[2 * l + 1] | ((qh[1] << (7 - 2 * l)) & 256)];
+                for (int j = 0; j < 4; ++j) {
+                    yy[j + 0] = db2 * (float)((g1 >> (8 * j)) & 0xFF) * ((signs[l] & kmask_iq2xs[j + 0]) ? -1.f : 1.f);
+                    yy[j + 4] = db2 * (float)((g2 >> (8 * j)) & 0xFF) * ((signs[l] & kmask_iq2xs[j + 4]) ? -1.f : 1.f);
+                }
+                yy += 8;
+            }
+            qh += 2; qs += 8; signs += 4;
+        }
+    }
+}
 }  // namespace
 
 void dequant_row(DType t, const void* src, float* dst, int64_t n) {
@@ -223,6 +261,8 @@ void dequant_row(DType t, const void* src, float* dst, int64_t n) {
         case DType::Q5_K: deq_q5_k(x, dst, n); break;
         case DType::Q6_K: deq_q6_k(x, dst, n); break;
         case DType::IQ4_NL: deq_iq4_nl(x, dst, n); break;
+        case DType::IQ3_S:  deq_iq3_s(x, dst, n); break;
+        // IQ2_S (id 22): i-quant with its own codebook (qk2s), not implemented here.
         case DType::Q2_K: deq_q2_k(x, dst, n); break;
         case DType::Q3_K: deq_q3_k(x, dst, n); break;
         case DType::IQ4_XS: deq_iq4_xs(x, dst, n); break;

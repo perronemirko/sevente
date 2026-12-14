@@ -27,6 +27,8 @@
 
 // CUDA built-in vector types used by the kernels (k_attn_pf reads the KV cache as float4).
 // The real nvcc build provides these; the CPU emulator must define them for the same layout.
+// Guard: solo se NON compilato da nvcc (__CUDACC__ non definito) per evitare conflitti con header CUDA reali.
+#ifndef __CUDACC__
 struct float4 { float x, y, z, w; };
 struct float2 { float x, y; };
 
@@ -34,6 +36,7 @@ struct dim3 {
     unsigned x, y, z;
     dim3(unsigned x_ = 1, unsigned y_ = 1, unsigned z_ = 1) : x(x_), y(y_), z(z_) {}
 };
+#endif
 
 inline thread_local dim3 threadIdx;
 inline dim3 blockIdx, blockDim, gridDim;

@@ -8,6 +8,7 @@
 #pragma once
 #include "forward_cuda.h"
 #include "cuda_rt.h"
+#include "expert_ring.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -148,6 +149,13 @@ struct GpuForward::Impl {
     // then the chunk loop reads from here. Avoids one H2D sync per chunk.
     float *pb_prompt_emb = nullptr;
     int pb_prompt_n = 0;  // riga de' pb_prompt_emb ([pb_prompt_n * E])
+
+    // Expert streaming ring (port da Strata): expert non resident in VRAM, DMA pinned RAM -> device.
+    // Env: Q4_PF_STREAM_MIN (floor, default 1024), Q4_PF_RING (slots, 0=auto), Q4_PF_RING_BUDGET (MB, default 512).
+    ExpertRing exp_ring;
+    bool exp_ring_on = false;       // ring attivo (Q4_PF_RING > 0 o auto)
+    int64_t stream_floor = 1024;    // chunk sotto questo threshold: streaming attivo
+    int ring_budget_mb = 512;       // budget VRAM per ring in MB
 
     // MTP (Q4_MTP_GPU=1): il blocco di draft e' il layer di indice n_layer (ld/kcache/vcache/kq8/vq8/d_ids hanno n_layer+1 voci).
     // Usa gli stessi scratch del tronco (d_res ecc.): il residuo del tronco va copiato in d_tres a fine step().

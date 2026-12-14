@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 #include "forward_cuda_kernels.h"
+#include "iq3s_table_cuda.h"
 namespace q4 {
 namespace gk {
 
@@ -39,6 +40,7 @@ __device__ __forceinline__ float h2f(uint16_t h) {
     __builtin_memcpy(&f, &u, 4);
     return f;
 }
+__device__ __forceinline__ float fp16d(uint16_t h) { return h2f(h); }
 __device__ __forceinline__ float bf2f(uint16_t h) {
     const unsigned u = (unsigned)h << 16;
     float f;
@@ -50,6 +52,7 @@ __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x))
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
 
 Q4_CONSTANT int8_t kIq4[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+Q4_CONSTANT uint8_t kIq2xs[8] = {1, 2, 4, 8, 16, 32, 64, 128};
 
 __device__ __forceinline__ void scale_min(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
     if (j < 4) {
@@ -300,6 +303,57 @@ __device__ float row_dot(int type, const uint8_t* row, int K, const float* xs, i
             }
             break;
         }
+        case 11: {   // Q3_K: unita' = (blocco, gruppo da 16)
+            const int nu = (K / 256) * 16;
+            for (int u = lane; u < nu; u += nl) {
+                const int b = u >> 4, g = u & 15;
+                const uint8_t* p = row + (size_t)b * 110;
+                const float d = h2f(ld16(p + 108));
+                const uint8_t* hm = p;
+                const uint8_t* q = p + 32;
+                const uint8_t* sc = p + 96;
+                const int lo = (sc[g % 8] >> ((g / 8) * 4)) & 0xF;
+                const int hi = (sc[8 + g % 4] >> ((g / 4) * 2)) & 3;
+                const float dl = d * (float)(lo | (hi << 4)) - d * 32.0f;
+                float a = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    const int jj = g * 16 + j;
+                    const int bb = jj / 128, s = (jj % 128) / 32, l = jj % 32;
+                    const int ql = (q[bb * 32 + l] >> (s * 2)) & 3;
+                    const int m = jj / 32, l2 = jj % 32;
+                    const int qh = ((hm[l2] >> m) & 1) ^ 1;
+                    a += (float)(ql - (qh << 2)) * xs[xphys(jj)];
+                }
+                s += dl * a;
+            }
+            break;
+        }
+        case 21: {   // IQ3_S: unita' = (blocco, gruppo da 32)
+            const int nu = (K / 256) * 8;
+            for (int u = lane; u < nu; u += nl) {
+                const int b = u >> 3, half = u & 7;
+                const uint8_t* p = row + (size_t)b * 110;
+                const float d = h2f(ld16(p));
+                const uint8_t* qs = p + 2 + half * 16;
+                const uint8_t* qh = p + 66 + half * 2;
+                const uint8_t* sgn = p + 74 + half * 4;
+                const uint8_t* sc = p + 106;
+                const float scale = d * (float)(1 + 2 * (sc[half] & 0xF));
+                float a = 0.0f;
+                for (int l = 0; l < 4; ++l) {
+                    const uint32_t g1 = iq3s_grid_c[qs[2 * l] | ((qh[0] << (8 - 2 * l)) & 256)];
+                    const uint32_t g2 = iq3s_grid_c[qs[2 * l + 1] | ((qh[0] << (7 - 2 * l)) & 256)];
+                    const int base = half * 32 + l * 8;
+                    for (int j = 0; j < 4; ++j) {
+                        const float v1 = (float)((g1 >> (8 * j)) & 0xFF) * ((sgn[l] & kIq2xs[j]) ? -1.0f : 1.0f);
+                        const float v2 = (float)((g2 >> (8 * j)) & 0xFF) * ((sgn[l] & kIq2xs[j + 4]) ? -1.0f : 1.0f);
+                        a += v1 * xs[xphys(base + j)] + v2 * xs[xphys(base + j + 4)];
+                    }
+                }
+                s += scale * a;
+            }
+            break;
+        }
         default: break;
     }
     return s;
@@ -440,6 +494,45 @@ __device__ __forceinline__ void dq8(int type, const uint8_t* row, int k0, int pa
             for (int i = 0; i < 8; ++i) {
                 const int q = (int)(((ql[i] >> sh) & 0xF) | (((qh[i] >> hs) & 3) << 4)) - 32;
                 o[i] = ds * (float)q;
+            }
+            break;
+        }
+        case 11: {  // Q3_K: slab = chunk c (0..3) da 32 della meta' nn (0..1) del blocco
+            const int b = k0 >> 8, e = k0 & 255, nn = e >> 7, c = (e >> 5) & 3;
+            const uint8_t* p = row + (size_t)b * 110;
+            const float d = h2f(ld16(p + 108));
+            const uint8_t* hm = p;
+            const uint8_t* q = p + 32;
+            const uint8_t* sc = p + 96;
+            const int lo = (sc[c % 8] >> ((c / 8) * 4)) & 0xF;
+            const int hi = (sc[8 + c % 4] >> ((c / 4) * 2)) & 3;
+            const float dl = d * (float)(lo | (hi << 4)) - d * 32.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int jj = nn * 128 + c * 32 + 8 * part + i;
+                const int bb = jj / 128, s = (jj % 128) / 32, l = jj % 32;
+                const int ql = (q[bb * 32 + l] >> (s * 2)) & 3;
+                const int m = jj / 32, l2 = jj % 32;
+                const int qh = ((hm[l2] >> m) & 1) ^ 1;
+                o[i] = dl * (float)(ql - (qh << 2));
+            }
+            break;
+        }
+        case 21: {  // IQ3_S: slab = meta' (0..1) di un gruppo da 32 (half)
+            const int b = k0 >> 8, e = k0 & 255, half = e >> 5;
+            const uint8_t* p = row + (size_t)b * 110;
+            const float d = h2f(ld16(p));
+            const uint8_t* qs = p + 2 + half * 16;
+            const uint8_t* qh = p + 66 + half * 2;
+            const uint8_t* sgn = p + 74 + half * 4;
+            const uint8_t* sc = p + 106;
+            const float scale = d * (float)(1 + 2 * (sc[half] & 0xF));
+            const int l = part >> 1, j = part & 1;
+            const uint32_t g = iq3s_grid_c[qs[2 * l + j] | ((qh[0] << (8 - 2 * l - j)) & 256)];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float v = (float)((g >> (8 * (i & 3))) & 0xFF) * ((sgn[l] & kIq2xs[(j == 0 ? i : i + 4) & 7]) ? -1.0f : 1.0f);
+                o[i] = scale * v;
             }
             break;
         }
@@ -1233,7 +1326,7 @@ __global__ void k_dn_recur(float* S_state, const float* conv, const float* g, co
     a = warp_sum(a);
     if (lane == 0) o[(size_t)hv * S + j] = a * qscale;
 }
-// rmsnorm per head * ssm_norm * sigmoid(z)
+// rmsnorm per head * ssm_norm * silu(z) (ref build_norm_gated: ggml_silu, not sigmoid)
 __global__ void k_dn_norm(const float* o, const float* z, const float* w, float* fin, int S, float eps) {
     Q4_DYN_SMEM(float, sh);
     const int hv = blockIdx.x;
@@ -1242,7 +1335,7 @@ __global__ void k_dn_norm(const float* o, const float* z, const float* w, float*
     for (int i = threadIdx.x; i < S; i += blockDim.x) ss += oh[i] * oh[i];
     ss = block_sum(ss, sh);
     const float inv = 1.0f / sqrtf(ss / (float)S + eps);
-    for (int j = threadIdx.x; j < S; j += blockDim.x) fin[(size_t)hv * S + j] = oh[j] * inv * w[j] * sigm(z[(size_t)hv * S + j]);
+    for (int j = threadIdx.x; j < S; j += blockDim.x) fin[(size_t)hv * S + j] = oh[j] * inv * w[j] * silu(z[(size_t)hv * S + j]);
 }
 
 // ------------------------------------------------------------------ full attention
@@ -1939,7 +2032,7 @@ __global__ void k_dn_norm_b(const float* o, const float* z, const float* w, floa
     for (int i = threadIdx.x; i < S; i += blockDim.x) ss += oh[i] * oh[i];
     ss = block_sum(ss, sh);
     const float inv = 1.0f / sqrtf(ss / (float)S + eps);
-    for (int j = threadIdx.x; j < S; j += blockDim.x) fh[j] = oh[j] * inv * w[j] * sigm(zh[j]);
+    for (int j = threadIdx.x; j < S; j += blockDim.x) fh[j] = oh[j] * inv * w[j] * silu(zh[j]);
 }
 
 // ---- Stadio 3: full attention su un chunk

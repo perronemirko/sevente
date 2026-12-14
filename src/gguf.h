@@ -16,7 +16,7 @@ namespace q4 {
 // Tipi ggml usati da questo modello (id = quelli del formato GGUF).
 enum class DType : uint32_t {
     F32 = 0, F16 = 1, Q8_0 = 8, Q2_K = 10, Q3_K = 11, Q4_K = 12, Q5_K = 13, Q6_K = 14,
-    IQ4_NL = 20, IQ4_XS = 23, BF16 = 30,
+    IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, BF16 = 30,
     UNKNOWN = 0xFFFFFFFFu
 };
 const char* dtype_name(DType t);

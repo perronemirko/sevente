@@ -20,11 +20,17 @@ if(Q4_CUDA)
 endif()
 
 find_package(OpenMP)
-add_library(q4core STATIC src/gguf.cpp src/model.cpp src/dequant.cpp src/ops.cpp src/forward_cpu.cpp src/tokenizer.cpp)
+# q4core = shared infra (gguf/model-dispatch/dequant/ops/tokenizer) + per-arch loaders + per-arch CPU forwards.
+# model.cpp is the dispatcher; the qwen4exp loader/forward live in src/qwen/4/, the qwen35moe (Qwen3.6) in src/qwen/3.6/.
+add_library(q4core STATIC
+  src/gguf.cpp src/model.cpp src/dequant.cpp src/ops.cpp src/tokenizer.cpp
+  src/qwen/4/model.cpp src/qwen/4/forward_cpu.cpp
+  src/qwen/3.6/model.cpp src/qwen/3.6/forward_cpu.cpp
+)
 if(OpenMP_CXX_FOUND)
   target_link_libraries(q4core PUBLIC OpenMP::OpenMP_CXX)
 endif()
-target_include_directories(q4core PUBLIC src)
+target_include_directories(q4core PUBLIC src src/qwen/4 src/qwen/3.6)
 target_compile_options(q4core PRIVATE -Wall -Wextra)
 
 add_executable(gguf_check tools/gguf_check.cpp)
@@ -59,6 +65,7 @@ find_package(Threads REQUIRED)
 add_executable(test_gpu_forward_emu tests/test_gpu_forward.cpp tests/emu_forward_cuda.cpp)
 set_target_properties(test_gpu_forward_emu PROPERTIES CXX_STANDARD 17)
 target_compile_definitions(test_gpu_forward_emu PRIVATE Q4_CUDA_EMU=1)
+target_include_directories(test_gpu_forward_emu PRIVATE src/qwen/4/CUDA)
 target_link_libraries(test_gpu_forward_emu q4core Threads::Threads)
 
 # Fase 4: kernel CUDA (RTX 4090 / CC 8.9). cmake -DQ4_CUDA=ON
@@ -73,8 +80,8 @@ if(Q4_CUDA)
   # Cross-check the kernel dequantizer (deq_elem in ops_cuda.cu) vs the CPU dequantizer (dequant_row)
   # on random block bytes, for every quant type (needs the CUDA build / GPU).
   add_executable(test_dequant_cuda tests/test_dequant_cuda.cpp)
-  target_link_libraries(test_dequant_cuda q4core)
   target_link_libraries(test_dequant_cuda "-Wl,--whole-archive" q4cuda "-Wl,--no-whole-archive")
+  target_link_libraries(test_dequant_cuda q4core)
   add_executable(run_cpu_cuda tools/run_cpu.cpp)
   target_link_libraries(run_cpu_cuda q4core)
   target_link_libraries(run_cpu_cuda "-Wl,--whole-archive" q4cuda "-Wl,--no-whole-archive")
@@ -85,14 +92,15 @@ if(Q4_CUDA)
   # Forward GPU residente (--gpu-full): arkhitektura multi-TU in src/CUDA/.
   # kernels (namespace gk) + orchestration (Impl methods) + prefill (batched) + thin (ctor/step/MTP).
   add_library(q4gpu STATIC
-    src/CUDA/forward_cuda_kernels.cu
-    src/CUDA/forward_cuda_orchestration.cu
-    src/CUDA/forward_cuda_prefill.cu
-    src/CUDA/forward_cuda.cu
+    src/qwen/4/CUDA/forward_cuda_kernels.cu
+    src/qwen/4/CUDA/forward_cuda_orchestration.cu
+    src/qwen/4/CUDA/forward_cuda_prefill.cu
+    src/qwen/4/CUDA/forward_cuda.cu
+    src/qwen/3.6/CUDA/forward_cuda.cu
   )
   set_property(TARGET q4gpu PROPERTY CUDA_STANDARD 14)
   set_property(TARGET q4gpu PROPERTY CUDA_ARCHITECTURES 89)
-  target_include_directories(q4gpu PUBLIC src src/CUDA)
+  target_include_directories(q4gpu PUBLIC src src/qwen/4 src/qwen/4/CUDA src/qwen/3.6)
   target_link_libraries(q4gpu PUBLIC q4core)
   add_executable(test_gpu_forward tests/test_gpu_forward.cpp)
   target_link_libraries(test_gpu_forward q4gpu)

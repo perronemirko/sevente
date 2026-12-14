@@ -10,7 +10,7 @@
 #ifndef Q4_CUDA_EMU
 #define Q4_CUDA_EMU 1
 #endif
-#include "../src/CUDA/forward_cuda_kernels.cu"
-#include "../src/CUDA/forward_cuda_orchestration.cu"
-#include "../src/CUDA/forward_cuda_prefill.cu"
-#include "../src/CUDA/forward_cuda.cu"
+#include "../src/qwen/4/CUDA/forward_cuda_kernels.cu"
+#include "../src/qwen/4/CUDA/forward_cuda_orchestration.cu"
+#include "../src/qwen/4/CUDA/forward_cuda_prefill.cu"
+#include "../src/qwen/4/CUDA/forward_cuda.cu"

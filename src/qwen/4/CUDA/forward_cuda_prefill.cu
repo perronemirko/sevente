@@ -8,6 +8,7 @@
 #include "cuda_rt.h"
 #include "dequant.h"
 #include "ops.h"
+#include "model.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -26,6 +27,8 @@ namespace q4 {
 // Process a chunk of prompt tokens at once: batched matvec for projections, sequential
 // for DeltaNet state / causal attention / PLE. One sync at the end (last token's logits).
 // chunk_size: internal chunk (0 = auto from Q4_PREFILL_CHUNK or 256).
+// Expert streaming ring (port da Strata): expert non resident in VRAM, DMA pinned RAM -> device.
+// Env: Q4_PF_STREAM_MIN (floor, default 1024), Q4_PF_RING (slots, 0=auto), Q4_PF_RING_BUDGET (MB, default 512).
 const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int chunk_size) {
     Impl& I = *p_;
     const Hparams& h = I.h;
@@ -35,6 +38,29 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
     // chunk size: env Q4_PREFILL_CHUNK or param or default 256
     static const int env_chunk = [] { const char* e = getenv("Q4_PREFILL_CHUNK"); return e ? atoi(e) : 0; }();
     const int CS = env_chunk > 0 ? env_chunk : (chunk_size > 0 ? chunk_size : 256);
+
+    // Expert streaming ring: init lazy al primo prefill.
+    // Env: Q4_PF_RING (slots, 0=auto da budget), Q4_PF_RING_BUDGET (MB, default 512), Q4_PF_STREAM_MIN (floor, default 1024).
+    static const int ring_env = [] { const char* e = getenv("Q4_PF_RING"); return e ? atoi(e) : 0; }();
+    static const int ring_budget_env = [] { const char* e = getenv("Q4_PF_RING_BUDGET"); return e ? atoi(e) : 512; }();
+    static const int64_t stream_floor_env = [] { const char* e = getenv("Q4_PF_STREAM_MIN"); return e ? atoll(e) : 1024; }();
+    
+    if (!I.exp_ring_on && ring_env > 0) {
+        // Ring attivo: calcola expert_bytes dal primo layer
+        const Layer& L0 = I.m.layers[0];
+        size_t expert_bytes = L0.expert_bytes();
+        I.ring_budget_mb = ring_budget_env;
+        I.stream_floor = stream_floor_env;
+        
+        // Init ring
+        if (I.exp_ring.init(ring_env, expert_bytes, (uint64_t)I.ring_budget_mb << 20)) {
+            I.exp_ring_on = true;
+            fprintf(stderr, "[prefill] expert ring: %d slots, %d MB budget, stream_floor=%lld\n",
+                    I.exp_ring.ring_slots, I.ring_budget_mb, (long long)I.stream_floor);
+        } else {
+            fprintf(stderr, "[prefill] expert ring: init fallito (OOM?)\n");
+        }
+    }
 
     const int E = I.E, HC = I.HC, K = h.n_expert_used, NL = h.n_layer;
     const int FF = h.n_ff_exp, FS = h.n_ff_shexp, NE = h.n_expert;
@@ -113,6 +139,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
         switch (w.type) {
             case 0: case 1: case 30: case 8: case 20: break;
             case 12: case 13: case 14: if (Kd % 256 != 0) use_gemm = false; break;
+            case 11: case 21: if (Kd % 256 != 0) use_gemm = false; break;
             default: use_gemm = false; break;
         }
         if (use_gemm) {
@@ -453,6 +480,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
             }
             prof_end("moe_router+shared_gate_up");
             // MoE batched: tutti i token del chunk in un singolo lancio.
+            // Expert streaming ring: se T < stream_floor e ring attivo, usa ring per expert non resident.
             {
                 const int* ids_base = I.pb_ids + (size_t)il * K;
                 const int ids_stride = NL * K;
@@ -470,10 +498,21 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                 // MoE raggruppato per esperto (Q4_PF_MOE=0 ripristina il percorso per-token). Le coppie (token, slot) sono
                 // ordinate per esperto: ogni esperto e' dequantizzato UNA volta per tile di btm token, non una per coppia.
                 static const bool pf_moe_env = [] { const char* e = getenv("Q4_PF_MOE"); return !e || atoi(e) != 0; }();
+                
+                // Expert streaming: se chunk sotto stream_floor e ring attivo, usa ring per expert non resident.
+                // Altrimenti usa percorso attuale (dequant on-the-fly da host pinned o VRAM).
+                const bool use_ring = I.exp_ring_on && T < I.stream_floor;
+                (void)use_ring;  // Step 1: infrastructure only, not yet used in kernel path
+                
+                // Per ora: ring è solo infrastructure. Integrazione completa richiede modifica kernel MoE
+                // per leggere da ring slot invece di gtab/utab/dtab. Questo è step 1: init + logging.
+                // Step 2: modificare k_moe_gate_up_grp / k_moe_down_grp per accettare ring pointer.
+                // Step 3: test parità output.
                 auto moe_ty_ok = [](int ty, int Kd) {
                     switch (ty) {
                         case 0: case 1: case 30: case 8: case 20: return Kd % 32 == 0;
                         case 12: case 13: case 14: return Kd % 256 == 0;
+                        case 11: case 21: return Kd % 256 == 0;
                         default: return false;
                     }
                 };

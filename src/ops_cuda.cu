@@ -8,6 +8,7 @@
 // dequant.cpp (CPU) exactly -> serve da oracolo numerico. C++14 / CUDA 12.8.
 #include "ops_cuda.h"
 #include "ops.h"
+#include "iq3s_table_cuda.h"   // __constant__ iq3s_grid_c[512] + kmask_iq2xs_c (generated from ggml-common.h)
 
 #include <cstdio>
 #include <cstdlib>
@@ -143,6 +144,28 @@ __device__ float deq_elem(int type, const uint8_t* row, int64_t i) {
             int qh = ((hm[l2] >> m) & 1) ^ 1;
             return dl * (float)(ql - (qh << 2));
         }
+        case 21: {                                                   // IQ3_S (per-element port of dequantize_row_iq3_s)
+            int64_t b = i / 256; int j = (int)(i % 256);
+            const uint8_t* x = row + b * 110;
+            const float d = fp16d(*(const unsigned short*)x);
+            const uint8_t* qs0 = x + 2, * qh0 = x + 66, * sg0 = x + 74;
+            const uint8_t* sc = x + 106;
+            int iter = j / 64, within = j % 64;
+            const uint8_t* qs = qs0 + iter * 16;
+            const uint8_t* qh = qh0 + iter * 2;
+            const uint8_t* sgn = sg0 + iter * 4;
+            float scale; int l, jj, qhi; const uint8_t* qsel;
+            if (within < 32) { scale = d * (float)(1 + 2 * (sc[iter] & 0xF)); l = within / 8; jj = within % 8; qsel = qs; qhi = 0; }
+            else { scale = d * (float)(1 + 2 * (sc[iter] >> 4)); l = (within - 32) / 8; jj = (within - 32) % 8; qsel = qs + 8; qhi = 1; }
+            int qbyte, shift;
+            if (jj < 4) { qbyte = qsel[2 * l]; shift = 8 - 2 * l; }
+            else { qbyte = qsel[2 * l + 1]; shift = 7 - 2 * l; }
+            uint32_t grid = iq3s_grid_c[qbyte | (((uint32_t)qh[qhi] << shift) & 256)];
+            int byte = (jj < 4) ? jj : (jj - 4);
+            float v = (float)((grid >> (8 * byte)) & 0xFF);
+            if (sgn[l] & kmask_iq2xs_c[jj]) v = -v;
+            return scale * v;
+        }
         case 23: {                                                   // IQ4_XS
             int64_t b = i / 256; int j = (int)(i % 256);
             const uint8_t* x = row + b * 136;
@@ -255,7 +278,7 @@ void matvec_gpu(const TensorInfo& w, int64_t row0, int64_t nrows, const float* x
     if (row0 < 0 || nrows < 0 || row0 + nrows > total) throw std::runtime_error("matvec_gpu out of range: " + w.name);
     const int64_t rb = dtype_row_bytes(w.type, K);
     const int type = (int)w.type;
-    if (type != 0 && type != 1 && type != 30 && type != 8 && type != 12 && type != 13 && type != 14 && type != 20)
+    if (type != 0 && type != 1 && type != 30 && type != 8 && type != 12 && type != 13 && type != 14 && type != 20 && type != 21)
         throw std::runtime_error("matvec_gpu: unsupported dtype " + std::to_string(type));
 
     // x + y stay in grow-only scratch buffers (small).

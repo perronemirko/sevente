@@ -3,8 +3,9 @@
 // Full text + terms: see LICENSE (aatel.org mirko perrone)
 // NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
 //
-// engine.h - adattatore: stessa interfaccia per CpuForward (con matvec GPU opzionale) e GpuForward (forward residente,
-// -DQ4_GPU_FULL). Usato da run_cpu e q4_serve; i percorsi CPU restano invariati.
+// engine.h - adattatore: same interface for CpuForward (with optional GPU matvec) and GpuForward (resident forward,
+// -DQ4_GPU_FULL). Also dispatches by model architecture: qwen4exp -> CpuForward/GpuForward; qwen35moe (Qwen3.6)
+// -> Q36Forward (CPU) / Q36GpuForward (GPU-resident). Used by run_cpu and q4_serve; the CPU paths stay unchanged.
 #pragma once
 #include <cstdint>
 #include <cstdio>
@@ -12,15 +13,17 @@
 #include <memory>
 #include <stdexcept>
 
-#include "forward_cpu.h"
+#include "qwen/4/forward_cpu.h"
+#include "qwen/3.6/forward_cpu.h"
 #include "expert_list.h"
 #ifdef Q4_GPU_FULL
-#include "forward_cuda.h"
+#include "qwen/4/forward_cuda.h"
+#include "qwen/3.6/forward_cuda.h"
 #endif
 
 namespace q4 {
 
-// Checkpoint dello stato ricorrente (vedi GpuForward::StateBlob). Senza build CUDA e' un tipo vuoto: state_* ritornano false.
+// Checkpoint dello estado recurrente (see GpuForward::StateBlob). Without a CUDA build it is an empty type: state_* return false.
 #ifdef Q4_GPU_FULL
 using StateBlob = GpuForward::StateBlob;
 #else
@@ -33,32 +36,54 @@ public:
     std::function<void(int il, const float* res_hc)> on_layer;
 
     Engine(const Model& m, int ctx, bool gpu_full, double expert_vram_gb = -1.0, const std::string& expert_list = std::string(), bool kv_host = false, bool kv_q8 = false, bool bulk_vram = false) {
+        if (m.hp.arch == Arch::QWEN35MOE) {
+            if (gpu_full) {
+#ifdef Q4_GPU_FULL
+                q36gpu_.reset(new Q36GpuForward(m, ctx, expert_vram_gb, expert_list, kv_host, kv_q8, bulk_vram));
+#else
+                (void)expert_vram_gb; (void)expert_list; (void)kv_host; (void)kv_q8; (void)bulk_vram;
+                throw std::runtime_error("--gpu-full for Qwen3.6 requires the CUDA build: cmake -DQ4_CUDA=ON (target *_cuda)");
+#endif
+            } else {
+                (void)expert_vram_gb; (void)expert_list; (void)kv_host; (void)bulk_vram;
+                q36_.reset(new Q36Forward(m, ctx, kv_q8));
+            }
+            return;
+        }
         if (gpu_full) {
 #ifdef Q4_GPU_FULL
             gpu_.reset(new GpuForward(m, ctx, expert_vram_gb, expert_list, kv_host, kv_q8, bulk_vram));
 #else
             (void)expert_vram_gb; (void)expert_list; (void)kv_host; (void)kv_q8; (void)bulk_vram;
-            throw std::runtime_error("--gpu-full/--mmap richiede la build CUDA: cmake -DQ4_CUDA=ON (target *_cuda)");
+            throw std::runtime_error("--gpu-full/--mmap requires the CUDA build: cmake -DQ4_CUDA=ON (target *_cuda)");
 #endif
         } else {
             cpu_.reset(new CpuForward(m, ctx, kv_q8));
         }
     }
 
-    bool is_gpu_full() const { return !cpu_; }
-    void reset() { if (cpu_) cpu_->reset(); else gpu_reset(); }
-    int pos() const { return cpu_ ? cpu_->pos() : gpu_pos(); }
-    // Snapshot dello stato ricorrente per il riuso del prefisso del prompt (solo GPU; sul CPU ritorna false).
-    bool save_state() { return cpu_ ? false : gpu_save_state(); }
-    bool restore_state(int n) { return cpu_ ? false : gpu_restore_state(n); }
-    size_t state_bytes() { return cpu_ ? 0 : gpu_state_bytes(); }
-    bool state_get(StateBlob& b) { return cpu_ ? false : gpu_state_get(b); }
-    bool state_put(const StateBlob& b) { return cpu_ ? false : gpu_state_put(b); }
+    bool is_gpu_full() const { return !cpu_ && !q36_; }
+    void reset() { if (cpu_) cpu_->reset(); else if (q36_) q36_->reset(); else if (q36gpu_active()) q36gpu_reset(); else gpu_reset(); }
+    int pos() const { return cpu_ ? cpu_->pos() : (q36_ ? q36_->pos() : (q36gpu_active() ? q36gpu_pos() : gpu_pos())); }
+    // Snapshot of the recurrent state for reusing the prompt prefix (only GPU; on CPU returns false).
+    bool save_state() { return (cpu_ || q36_) ? false : (q36gpu_active() ? q36gpu_save_state() : gpu_save_state()); }
+    bool restore_state(int n) { return (cpu_ || q36_) ? false : (q36gpu_active() ? q36gpu_restore_state(n) : gpu_restore_state(n)); }
+    size_t state_bytes() { return (cpu_ || q36_) ? 0 : (q36gpu_active() ? q36gpu_state_bytes() : gpu_state_bytes()); }
+    bool state_get(StateBlob& b) { return (cpu_ || q36_) ? false : (q36gpu_active() ? q36gpu_state_get(b) : gpu_state_get(b)); }
+    bool state_put(const StateBlob& b) { return (cpu_ || q36_) ? false : (q36gpu_active() ? q36gpu_state_put(b) : gpu_state_put(b)); }
     const float* step(int token, bool want_logits = true) {
         if (cpu_) {
             cpu_->on_route = on_route;
             cpu_->on_layer = on_layer;
-            return cpu_->step(token);   // CPU: i logits si calcolano sempre
+            return cpu_->step(token);   // CPU: the logits are always computed
+        }
+        if (q36_) {
+            q36_->on_route = on_route;
+            q36_->on_layer = on_layer;
+            return q36_->step(token);
+        }
+        if (q36gpu_active()) {
+            return q36gpu_step(token, want_logits);
         }
         return gpu_step(token, want_logits);
     }
@@ -72,22 +97,34 @@ public:
                 r = cpu_->step(tokens[i]);
             return r;
         }
+        if (q36_) {
+            q36_->on_route = on_route;
+            q36_->on_layer = on_layer;
+            const float* r = nullptr;
+            for (int i = 0; i < n; ++i)
+                r = q36_->step(tokens[i]);
+            return r;
+        }
+        if (q36gpu_active()) {
+            return q36gpu_prefill(tokens, n, want_logits, chunk_size);
+        }
         return gpu_prefill(tokens, n, want_logits, chunk_size);
     }
-    // MTP: CPU sempre (se il modello ha il blocco); GPU solo con Q4_MTP_GPU=1 (vedi forward_cuda.h)
-    bool mtp_available() const { return cpu_ ? cpu_->mtp_available() : gpu_mtp_available(); }
-    const float* mtp_step(int token, const float* res) { return cpu_ ? cpu_->mtp_step(token, res) : gpu_mtp_step(token, res); }
-    // Percorsi senza copie inutili: su GPU il residuo del tronco e' gia' sul device (nessun d2h/h2d).
-    const float* mtp_draft(int token) { return cpu_ ? cpu_->mtp_step(token, cpu_->trunk_res()) : gpu_mtp_step(token, nullptr); }
-    void mtp_warm(int token) { if (cpu_) cpu_->mtp_step(token, cpu_->trunk_res()); else gpu_mtp_warm(token); }
-    const float* trunk_res() { return cpu_ ? cpu_->trunk_res() : gpu_trunk_res(); }
-    void mtp_reset() { if (cpu_) cpu_->mtp_reset(); else gpu_mtp_reset(); }
-    int mtp_pos() const { return cpu_ ? cpu_->mtp_pos() : gpu_mtp_pos(); }
+    // MTP: CPU always (if the model has the block); GPU only with Q4_MTP_GPU=1 (see forward_cuda.h)
+    bool mtp_available() const { return cpu_ ? cpu_->mtp_available() : (q36_ ? q36_->mtp_available() : (q36gpu_active() ? q36gpu_mtp_available() : gpu_mtp_available())); }
+    const float* mtp_step(int token, const float* res) { return cpu_ ? cpu_->mtp_step(token, res) : (q36_ ? q36_->mtp_step(token, res) : (q36gpu_active() ? q36gpu_mtp_step(token, res) : gpu_mtp_step(token, res))); }
+    // Paths without useless copies: on GPU the trunk residual is already on the device (no d2h/h2d).
+    const float* mtp_draft(int token) { return cpu_ ? cpu_->mtp_step(token, cpu_->trunk_res()) : (q36_ ? q36_->mtp_step(token, q36_->trunk_res()) : (q36gpu_active() ? q36gpu_mtp_step(token, q36gpu_trunk_res()) : gpu_mtp_step(token, nullptr))); }
+    void mtp_warm(int token) { if (cpu_) cpu_->mtp_step(token, cpu_->trunk_res()); else if (q36_) q36_->mtp_step(token, q36_->trunk_res()); else if (q36gpu_active()) q36gpu_mtp_warm(token); else gpu_mtp_warm(token); }
+    const float* trunk_res() { return cpu_ ? cpu_->trunk_res() : (q36_ ? q36_->trunk_res() : (q36gpu_active() ? q36gpu_trunk_res() : gpu_trunk_res())); }
+    void mtp_reset() { if (cpu_) cpu_->mtp_reset(); else if (q36_) q36_->mtp_reset(); else if (q36gpu_active()) q36gpu_mtp_reset(); else gpu_mtp_reset(); }
+    int mtp_pos() const { return cpu_ ? cpu_->mtp_pos() : (q36_ ? q36_->mtp_pos() : (q36gpu_active() ? q36gpu_mtp_pos() : gpu_mtp_pos())); }
 
     // Runtime expert promotion (GPU only; no-op on CPU path).
     void rebalance_experts(const ExpertList& elist, const std::vector<std::vector<int>>& priority) {
 #ifdef Q4_GPU_FULL
         if (gpu_) gpu_->rebalance_experts(elist, priority);
+        // Q36GpuForward uploads the whole model to VRAM: no host-spill, so no runtime rebalance.
 #else
         (void)elist; (void)priority;
 #endif
@@ -102,6 +139,8 @@ public:
             if (s.kv_q8)
                 fprintf(f, "[gpu-full] KV quantizzato Q8 per segment in %s: %.2f GB (head_dim+4 byte/seg)\n",
                         s.kv_host_gb > 0 ? "host RAM pinned (via PCIe)" : "VRAM", s.kv_q8_gb);
+        } else if (q36gpu_) {
+            fprintf(f, "[gpu-full qwen3.6] all weights in VRAM (single-stream GDN hybrid, no host-spill)\n");
         }
 #else
         (void)f;
@@ -110,6 +149,7 @@ public:
 
 private:
 #ifdef Q4_GPU_FULL
+    bool q36gpu_active() const { return q36gpu_.get() != nullptr; }
     void gpu_reset() { gpu_->reset(); }
     int gpu_pos() const { return gpu_->pos(); }
     bool gpu_save_state() { return gpu_->save_state(); }
@@ -134,7 +174,34 @@ private:
     void gpu_mtp_reset() { gpu_->mtp_reset(); }
     int gpu_mtp_pos() const { return gpu_->mtp_pos(); }
     std::unique_ptr<GpuForward> gpu_;
+
+    // Qwen3.6 GPU-resident forward (same interface as GpuForward).
+    void q36gpu_reset() { q36gpu_->reset(); }
+    int q36gpu_pos() const { return q36gpu_->pos(); }
+    bool q36gpu_save_state() { return false; }
+    bool q36gpu_restore_state(int) { return false; }
+    size_t q36gpu_state_bytes() { return 0; }
+    bool q36gpu_state_get(StateBlob&) { return false; }
+    bool q36gpu_state_put(const StateBlob&) { return false; }
+    const float* q36gpu_step(int t, bool want_logits) {
+        q36gpu_->on_route = on_route;
+        q36gpu_->on_layer = on_layer;
+        return q36gpu_->step(t, want_logits);
+    }
+    const float* q36gpu_prefill(const int* tokens, int n, bool wl, int cs) {
+        q36gpu_->on_route = on_route;
+        q36gpu_->on_layer = on_layer;
+        return q36gpu_->prefill(tokens, n, wl, cs);
+    }
+    bool q36gpu_mtp_available() const { return q36gpu_->mtp_available(); }
+    const float* q36gpu_mtp_step(int t, const float* r) { return q36gpu_->mtp_step(t, r); }
+    const float* q36gpu_trunk_res() { return q36gpu_->trunk_res(); }
+    void q36gpu_mtp_warm(int t) { q36gpu_->mtp_warm(t, nullptr); }
+    void q36gpu_mtp_reset() { q36gpu_->mtp_reset(); }
+    int q36gpu_mtp_pos() const { return q36gpu_->mtp_pos(); }
+    std::unique_ptr<Q36GpuForward> q36gpu_;
 #else
+    bool q36gpu_active() const { return false; }
     void gpu_reset() {}
     int gpu_pos() const { return 0; }
     bool gpu_save_state() { return false; }
@@ -150,8 +217,24 @@ private:
     void gpu_mtp_warm(int) {}
     void gpu_mtp_reset() {}
     int gpu_mtp_pos() const { return 0; }
+    void q36gpu_reset() {}
+    int q36gpu_pos() const { return 0; }
+    bool q36gpu_save_state() { return false; }
+    bool q36gpu_restore_state(int) { return false; }
+    size_t q36gpu_state_bytes() { return 0; }
+    bool q36gpu_state_get(StateBlob&) { return false; }
+    bool q36gpu_state_put(const StateBlob&) { return false; }
+    const float* q36gpu_step(int, bool) { return nullptr; }
+    const float* q36gpu_prefill(const int*, int, bool, int) { return nullptr; }
+    bool q36gpu_mtp_available() const { return false; }
+    const float* q36gpu_mtp_step(int, const float*) { return nullptr; }
+    const float* q36gpu_trunk_res() { return nullptr; }
+    void q36gpu_mtp_warm(int) {}
+    void q36gpu_mtp_reset() {}
+    int q36gpu_mtp_pos() const { return 0; }
 #endif
     std::unique_ptr<CpuForward> cpu_;
+    std::unique_ptr<Q36Forward> q36_;
 };
 
 }  // namespace q4

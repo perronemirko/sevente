@@ -13,6 +13,8 @@
 #include "ops.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <stdexcept>
@@ -70,7 +72,7 @@ struct Q36GpuForward::Impl {
     // MTP
     bool mtp_on = false;
     int mtp_il = -1, mtp_pos = 0;
-    float *d_tres = nullptr, *d_men = nullptr, *d_mhn = nullptr, *d_meh = nullptr, *d_mlogits = nullptr;
+    float *d_tres = nullptr, *d_men = nullptr, *d_mhn = nullptr, *d_meh = nullptr, *d_mlogits = nullptr, *d_mres = nullptr;
     std::vector<float> h_tres, h_mlogits;
 
     std::vector<float> h_emb, h_logits;
@@ -115,6 +117,31 @@ struct Q36GpuForward::Impl {
                   (int)rows, x, y, nl);
     }
 
+    // Q4_NANCHECK=1: dopo ogni blocco controlla errori CUDA, NaN/Inf e output tutto zero (lento, solo debug).
+    void check(const char* what, int il, const float* dev, int n) {
+        static const bool on = [] { const char* e = getenv("Q4_NANCHECK"); return e && atoi(e) != 0; }();
+        if (!on) return;
+        std::string err;
+#ifndef Q4_CUDA_EMU
+        const cudaError_t ce = cudaDeviceSynchronize();
+        if (ce != cudaSuccess) err = cudaGetErrorString(ce);
+#endif
+        if (err.empty()) {
+            std::vector<float> v((size_t)n);
+            d2h(v.data(), dev, (size_t)n * sizeof(float));
+            bool nonzero = false;
+            for (float x : v) {
+                if (!std::isfinite(x)) { err = "NaN/Inf"; break; }
+                if (x != 0.0f) nonzero = true;
+            }
+            if (err.empty() && !nonzero) err = "output tutto zero";
+        }
+        if (err.empty()) return;
+        err = std::string("[nancheck] layer ") + std::to_string(il) + " " + what + ": " + err;
+        fprintf(stderr, "%s\n", err.c_str());
+        throw std::runtime_error(err);
+    }
+
     void deltanet(int il);
     void full_attn(int il);
     void moe(int il);
@@ -129,16 +156,22 @@ void Q36GpuForward::Impl::deltanet(int il) {
     const LayerDev& L = ld[il];
     const int S = h.ssm_state, nk = h.ssm_n_group, nv = h.ssm_dt_rank;
     mv(L.attn_qkv, d_cur, d_qkv, conv_dim);
+    check("deltanet.attn_qkv", il, d_qkv, conv_dim);
     mv(L.attn_gate, d_cur, d_z, val_dim);
+    check("deltanet.attn_gate", il, d_z, val_dim);
     mv(L.ssm_beta, d_cur, d_ba, nv);
     mv(L.ssm_alpha, d_cur, d_ba + nv, nv);
     Q4_LAUNCH(gk::k_dn_gates, 1, kSmBlock, 0, d_ba, L.dt_bias, L.ssm_a, d_beta, d_g, nv);
     Q4_LAUNCH(gk::k_dn_conv, cdiv(conv_dim, kSmBlock), kSmBlock, 0, d_qkv, L.conv1d, st_conv[il], d_conv, conv_dim, kc);
+    check("deltanet.conv", il, d_conv, conv_dim);
     Q4_LAUNCH(gk::k_l2norm_g, 2 * nk, kSmBlock, gk::kRed, d_conv, d_conv, S, h.rms_eps);
     Q4_LAUNCH(gk::k_dn_recur, dim3(cdiv(S, kSmBlock / 32), nv), kSmBlock, (size_t)2 * S * sizeof(float), st_ssm[il], d_conv,
               d_g, d_beta, d_o, nk, S, key_dim);
+    check("deltanet.recur", il, d_o, nv * S);
     Q4_LAUNCH(gk::k_dn_norm, nv, kSmBlock, gk::kRed, d_o, d_z, L.ssm_norm, d_fin, S, h.rms_eps);
+    check("deltanet.norm", il, d_fin, nv * S);
     mv(L.ssm_out, d_fin, d_blk, E);
+    check("deltanet.ssm_out", il, d_blk, E);
 }
 
 // ------------------------------------------------------------------ full attention
@@ -189,9 +222,11 @@ void Q36GpuForward::Impl::body(bool head) {
         Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_res, L.attn_norm, d_cur, E, 0, h.rms_eps);
         if (h.recr(il)) deltanet(il);
         else full_attn(il);
+        check(h.recr(il) ? "deltanet" : "full_attn", il, d_blk, E);
         Q4_LAUNCH(gk::k_add2, cdiv(E, kSmBlock), kSmBlock, 0, d_res, d_res, d_blk, E);
         Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_res, L.post_attn_norm, d_cur, E, 0, h.rms_eps);
         moe(il);
+        check("moe", il, d_blk, E);
         Q4_LAUNCH(gk::k_add2, cdiv(E, kSmBlock), kSmBlock, 0, d_res, d_res, d_blk, E);
         if (on_layer && *on_layer) {
             std::vector<float> dbg(E);
@@ -203,6 +238,7 @@ void Q36GpuForward::Impl::body(bool head) {
     if (!head) return;
     Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_res, output_norm, d_cur, E, 0, h.rms_eps);
     mv(out_w, d_cur, d_logits, h.n_vocab);
+    check("lm_head", h.n_layer, d_logits, h.n_vocab);
 }
 
 // ------------------------------------------------------------------ MTP draft block
@@ -218,12 +254,13 @@ const float* Q36GpuForward::Impl::mtp_run(int token, bool want_logits) {
         Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_emb, L.enorm, d_men, E, 0, h.rms_eps);
         Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_tres, L.hnorm, d_mhn, E, 0, h.rms_eps);
         Q4_LAUNCH(gk::k_mtp_cat, cdiv(2 * E, kSmBlock), kSmBlock, 0, d_men, d_mhn, d_meh, E, 1);
-        mv(L.eh_proj, d_meh, d_res, E);
+        mv(L.eh_proj, d_meh, d_mres, E);
+        Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_mres, L.attn_norm, d_cur, E, 0, h.rms_eps);
         // full attention (draft cache)
         {
             const DevW* ws[3] = {&L.attn_q, &L.attn_k, &L.attn_v};
             float* ys[3] = {d_qf, d_kraw, d_vraw};
-            for (int i = 0; i < 3; ++i) mv(*ws[i], d_res, ys[i], ws[i]->rows);
+            for (int i = 0; i < 3; ++i) mv(*ws[i], d_cur, ys[i], ws[i]->rows);
             const int Dh = h.head_dim, nh = h.n_head, nkv = h.n_head_kv;
             Q4_LAUNCH(gk::k_attn_prep, nh + nkv, kSmBlock, (size_t)(Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
                       d_q, d_gattn, kcache[mtp_il], vcache[mtp_il], nh, Dh, kvd, h.rope_dim, pos, nullptr, h.rope_base, h.rms_eps);
@@ -232,30 +269,31 @@ const float* Q36GpuForward::Impl::mtp_run(int token, bool want_logits) {
             Q4_LAUNCH(gk::k_attn_comb, nh, kSmBlock, (size_t)(attn_ns + 32) * sizeof(float), d_pm, d_pl, d_pacc, d_gattn, d_att, Dh, attn_ns);
             mv(L.attn_o, d_att, d_blk, E);
         }
-        Q4_LAUNCH(gk::k_add2, cdiv(E, kSmBlock), kSmBlock, 0, d_res, d_res, d_blk, E);
+        Q4_LAUNCH(gk::k_add2, cdiv(E, kSmBlock), kSmBlock, 0, d_mres, d_mres, d_blk, E);
+        Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_mres, L.post_attn_norm, d_cur, E, 0, h.rms_eps);
         // MoE (draft)
         {
             const int NE = h.n_expert, K = h.n_expert_used, FF = h.n_ff_exp, FS = h.n_ff_shexp;
             int* ids = d_ids + (size_t)mtp_il * K;
             float* wts = d_wts + (size_t)mtp_il * K;
-            mv(L.gate_inp, d_res, d_rl, NE);
-            mv(L.gate_shexp, d_res, d_gs, FS);
-            mv(L.up_shexp, d_res, d_us, FS);
-            mv(L.gate_inp_shexp, d_res, d_sg, 1);
+            mv(L.gate_inp, d_cur, d_rl, NE);
+            mv(L.gate_shexp, d_cur, d_gs, FS);
+            mv(L.up_shexp, d_cur, d_us, FS);
+            mv(L.gate_inp_shexp, d_cur, d_sg, 1);
             Q4_LAUNCH(gk::k_router_topk, 1, kSmBlock, (size_t)(NE + 96) * sizeof(float), d_rl, NE, K, ids, wts);
             const int nlg = std::min(pick_nl(L.tg, E), pick_nl(L.tu, E)), nld = pick_nl(L.td, FF);
             const int rpbg = (kMvBlock / 32) * (32 / nlg), rpbd = (kMvBlock / 32) * (32 / nld);
             Q4_LAUNCH(gk::k_moe_gate_up, dim3(cdiv(FF, rpbg), K), kMvBlock, xs_bytes(E), L.tg, L.tu, L.gtab, L.utab,
-                      ids, E, FF, L.rbg, L.rbu, d_res, d_hgu, nlg);
+                      ids, E, FF, L.rbg, L.rbu, d_cur, d_hgu, nlg);
             Q4_LAUNCH(gk::k_moe_down, dim3(cdiv(E, rpbd), K), kMvBlock, xs_bytes(FF), L.td, L.dtab, ids, FF, E,
                       L.rbd, d_hgu, d_oexp, nld);
             Q4_LAUNCH(gk::k_silu_mul, cdiv(FS, kSmBlock), kSmBlock, 0, d_gs, d_us, FS);
             mv(L.down_shexp, d_gs, d_osh, E);
             Q4_LAUNCH(gk::k_moe_combine, cdiv(E, kSmBlock), kSmBlock, 0, d_oexp, wts, d_osh, d_sg, d_blk, E, K);
         }
-        Q4_LAUNCH(gk::k_add2, cdiv(E, kSmBlock), kSmBlock, 0, d_res, d_res, d_blk, E);
+        Q4_LAUNCH(gk::k_add2, cdiv(E, kSmBlock), kSmBlock, 0, d_mres, d_mres, d_blk, E);
         if (want_logits) {
-            Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_res, L.shnorm, d_cur, E, 0, h.rms_eps);
+            Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_mres, L.shnorm, d_cur, E, 0, h.rms_eps);
             mv(out_w, d_cur, d_mlogits, h.n_vocab);
             d2h(h_mlogits.data(), d_mlogits, (size_t)h.n_vocab * sizeof(float));
         }
@@ -281,6 +319,8 @@ void Q36GpuForward::Impl::reset_states_() {
 Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double, const std::string&, bool, bool, bool) : p_(new Impl(m, max_ctx)) {
     Impl& I = *p_;
     const Hparams& h = I.h;
+    I.on_route = &on_route;
+    I.on_layer = &on_layer;   // senza questo il dump per layer non scattava mai
     try {
         I.E = h.n_embd;
         I.kc = h.ssm_conv;
@@ -335,8 +375,13 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double, const std::str
             const TensorInfo* tt[3] = {L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps};
             for (int k = 0; k < 3; ++k) {
                 const int64_t per_expert = tt[k]->nbytes / tt[k]->ne[2];
+                // tt[k]->data e' memoria HOST (mmap del GGUF): prima si copia il tensore in VRAM,
+                // poi la tabella punta alla copia sul device.
+                uint8_t* wdev = (uint8_t*)dmalloc(tt[k]->nbytes);
+                I.dev_allocs.push_back((void*)wdev);
+                h2d(wdev, tt[k]->data, tt[k]->nbytes);
                 std::vector<const uint8_t*> tab((size_t)NE, nullptr);
-                for (int e = 0; e < NE; ++e) tab[e] = tt[k]->data + (size_t)e * per_expert;
+                for (int e = 0; e < NE; ++e) tab[e] = wdev + (size_t)e * per_expert;
                 const uint8_t** dt = (const uint8_t**)dmalloc(NE * sizeof(void*));
                 I.dev_allocs.push_back((void*)dt);
                 h2d((void*)dt, tab.data(), NE * sizeof(void*));
@@ -390,7 +435,7 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double, const std::str
         I.d_pacc = I.dalloc_f((size_t)h.n_head * I.attn_ns * h.head_dim);
         if (I.mtp_on) {
             I.d_tres = I.dalloc_f(E); I.d_men = I.dalloc_f(E); I.d_mhn = I.dalloc_f(E);
-            I.d_meh = I.dalloc_f((size_t)2 * E); I.d_mlogits = I.dalloc_f(h.n_vocab);
+            I.d_meh = I.dalloc_f((size_t)2 * E); I.d_mres = I.dalloc_f(E); I.d_mlogits = I.dalloc_f(h.n_vocab);
             I.h_tres.assign(E, 0.0f);
             I.h_mlogits.assign(h.n_vocab, 0.0f);
         }
@@ -449,7 +494,8 @@ const float* Q36GpuForward::mtp_step(int token, const float* trunk_res) {
 void Q36GpuForward::mtp_warm(int token, const float* trunk_res) {
     Impl& I = *p_;
     if (!I.mtp_on) return;
-    if (trunk_res) h2d(I.d_tres, trunk_res, (size_t)I.E * sizeof(float));
+    if (!trunk_res) trunk_res = this->trunk_res();
+    h2d(I.d_tres, trunk_res, (size_t)I.E * sizeof(float));
     I.mtp_run(token, false);
 }
 const float* Q36GpuForward::trunk_res() {

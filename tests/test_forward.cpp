@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-#include "../src/forward_cpu.h"
+#include "../src/qwen/4/forward_cpu.h"
 
 using namespace q4;
 

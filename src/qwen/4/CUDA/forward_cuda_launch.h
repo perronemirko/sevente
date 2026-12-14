@@ -24,6 +24,7 @@ inline int work_units(int type, int K) {
         case 8: case 20: return K / 32;
         case 12: case 13: return (K / 256) * 4;
         case 14: return (K / 256) * 2;
+        case 11: case 21: return (K / 256) * 8;
         default: return K;
     }
 }
