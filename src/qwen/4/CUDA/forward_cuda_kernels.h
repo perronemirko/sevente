@@ -131,6 +131,7 @@ __global__ void k_ple_gate(const float* key, const float* value, const float* re
 __global__ void k_ple_conv(const float* norm, const float* cw, float* ring, float* out, int HC, int kern, int dil, int L, int t_arg,
                            const int* dpos);
 __global__ void k_add2(float* r, const float* a, const float* b, int n);
+__global__ void k_res_add(float* res, const float* blk, int n);   // res += blk (sicura con aliasing)
 __global__ void k_mtp_cat(const float* en, const float* hn, float* out, int E, int hc);
 __global__ void k_rmsnorm_gb(const float* x, const float* w, float* y, int n, int w_stride, float eps);
 __global__ void k_hc_lo_b(const float* li, float* lo, float* inj, int n_lo, int n_inj, float inv_hc);

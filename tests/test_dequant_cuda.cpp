@@ -33,6 +33,7 @@ int main() {
         {"Q2_K", DType::Q2_K, 256, 84, {80, 82}},
         {"Q3_K", DType::Q3_K, 256, 110, {108}},
         {"IQ4_XS", DType::IQ4_XS, 256, 136, {0}},
+        {"IQ3_S", DType::IQ3_S, 256, 110, {0}},
     };
     int fails = 0;
     for (auto& e : T) {

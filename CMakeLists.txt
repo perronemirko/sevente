@@ -109,6 +109,23 @@ if(Q4_CUDA)
   target_compile_definitions(q4_serve_cuda PRIVATE Q4_GPU_FULL)
   target_link_libraries(q4_serve_cuda q4gpu)
 
+  # Tool one-shot minimale per Qwen3.6 (debug: niente riuso/ckpt/MTP/streaming).
+  add_executable(q4_serve_q36 tools/q4_serve_q36.cpp)
+  target_compile_definitions(q4_serve_q36 PRIVATE Q4_GPU_FULL)
+  target_link_libraries(q4_serve_q36 q4gpu)
+
+  # GPU forward (Q36GpuForward) vs numpy reference su mini.gguf: isolate bug dei kernel GPU qwen35moe.
+  add_executable(test_gpu_q36 tests/test_gpu_q36.cpp)
+  target_compile_definitions(test_gpu_q36 PRIVATE Q4_GPU_FULL)
+  target_link_libraries(test_gpu_q36 q4gpu)
+
+  # Direct cross-check of the qwen3.6 GPU matvec path (k_matvec -> row_dot) vs CPU matvec
+  # on REAL tensors at real K (2048). Isolates the GPU-specific dequant/reduction bug.
+  add_executable(test_row_dot_q36 tests/test_row_dot_q36.cu)
+  set_property(TARGET test_row_dot_q36 PROPERTY CUDA_STANDARD 14)
+  set_property(TARGET test_row_dot_q36 PROPERTY CUDA_ARCHITECTURES 89)
+  target_link_libraries(test_row_dot_q36 q4gpu)
+
   # GPU variant of the calibration tool: run the experts list on the GPU-resident forward (--gpu).
   add_executable(q4_experts_cuda tools/q4_experts.cpp)
   target_link_libraries(q4_experts_cuda q4core)

@@ -185,7 +185,7 @@ class Ref:
             St = St + np.outer(d, k[hv % NK])
             self.ssm[il][hv] = St
             o[hv] = St @ q[hv % NK] / np.sqrt(S)
-        o = rms(o, w[p + "ssm_norm.weight"]) * sig(z.reshape(NV, S))
+        o = rms(o, w[p + "ssm_norm.weight"]) * silu(z.reshape(NV, S))  # ref build_norm_gated usa ggml_silu
         return w[p + "ssm_out.weight"] @ o.reshape(-1)
 
     def attn(self, il, cur):

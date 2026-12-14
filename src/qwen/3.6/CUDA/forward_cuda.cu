@@ -142,6 +142,24 @@ struct Q36GpuForward::Impl {
         throw std::runtime_error(err);
     }
 
+    // Q4_DBG_RES=1: log per-layer della norma del residuo (debug collasso a zero / overflow).
+    void dbg_res(const char* tag, int il) {
+        static const bool on = [] { const char* e = getenv("Q4_DBG_RES"); return e && atoi(e) != 0; }();
+        if (!on) return;
+        dsync();
+        std::vector<float> v((size_t)E);
+        d2h(v.data(), d_res, (size_t)E * sizeof(float));
+        double ss = 0.0; float mx = 0.0f; long nz = 0;
+        for (float x : v) {
+            if (!std::isfinite(x)) { fprintf(stderr, "[dbg] %s il=%d NONFINITE\n", tag, il); return; }
+            ss += (double)x * x;
+            const float ax = x < 0.0f ? -x : x;
+            if (ax > mx) mx = ax;
+            if (x != 0.0f) ++nz;
+        }
+        fprintf(stderr, "[dbg] %s il=%d ||res||=%.4f max|.|=%.6f nz=%ld\n", tag, il, sqrt(ss), mx, nz);
+    }
+
     void deltanet(int il);
     void full_attn(int il);
     void moe(int il);
@@ -249,11 +267,15 @@ void Q36GpuForward::Impl::body(bool head) {
         if (h.recr(il)) deltanet(il);
         else full_attn(il);
         check(h.recr(il) ? "deltanet" : "full_attn", il, d_blk, E);
-        Q4_LAUNCH(gk::k_add2, cdiv(E, kSmBlock), kSmBlock, 0, d_res, d_res, d_blk, E);
+        // BUG FIX: k_add2(d_res,d_res,d_blk) contava il residuo DOPPIO (res = 2*res + blk).
+        Q4_LAUNCH(gk::k_res_add, cdiv(E, kSmBlock), kSmBlock, 0, d_res, d_blk, E);
+        dbg_res("post-attn", il);
         Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_res, L.post_attn_norm, d_cur, E, 0, h.rms_eps);
         moe(il);
         check("moe", il, d_blk, E);
-        Q4_LAUNCH(gk::k_add2, cdiv(E, kSmBlock), kSmBlock, 0, d_res, d_res, d_blk, E);
+        // BUG FIX: come sopra, niente aliasing r == a.
+        Q4_LAUNCH(gk::k_res_add, cdiv(E, kSmBlock), kSmBlock, 0, d_res, d_blk, E);
+        dbg_res("post-moe", il);
         if (on_layer && *on_layer) {
             std::vector<float> dbg(E);
             dsync();
@@ -295,7 +317,7 @@ const float* Q36GpuForward::Impl::mtp_run(int token, bool want_logits) {
             Q4_LAUNCH(gk::k_attn_comb, nh, kSmBlock, (size_t)(attn_ns + 32) * sizeof(float), d_pm, d_pl, d_pacc, d_gattn, d_att, Dh, attn_ns);
             mv(L.attn_o, d_att, d_blk, E);
         }
-        Q4_LAUNCH(gk::k_add2, cdiv(E, kSmBlock), kSmBlock, 0, d_mres, d_mres, d_blk, E);
+        Q4_LAUNCH(gk::k_res_add, cdiv(E, kSmBlock), kSmBlock, 0, d_mres, d_blk, E);   // BUG FIX aliasing r==a
         Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_mres, L.post_attn_norm, d_cur, E, 0, h.rms_eps);
         // MoE (draft)
         {
@@ -317,7 +339,7 @@ const float* Q36GpuForward::Impl::mtp_run(int token, bool want_logits) {
             mv(L.down_shexp, d_gs, d_osh, E);
             Q4_LAUNCH(gk::k_moe_combine, cdiv(E, kSmBlock), kSmBlock, 0, d_oexp, wts, d_osh, d_sg, d_blk, E, K);
         }
-        Q4_LAUNCH(gk::k_add2, cdiv(E, kSmBlock), kSmBlock, 0, d_mres, d_mres, d_blk, E);
+        Q4_LAUNCH(gk::k_res_add, cdiv(E, kSmBlock), kSmBlock, 0, d_mres, d_blk, E);   // BUG FIX aliasing r==a
         if (want_logits) {
             Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_mres, L.shnorm, d_cur, E, 0, h.rms_eps);
             mv(out_w, d_cur, d_mlogits, h.n_vocab);

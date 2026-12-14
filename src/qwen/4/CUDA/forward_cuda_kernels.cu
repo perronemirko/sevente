@@ -322,7 +322,7 @@ __device__ float row_dot(int type, const uint8_t* row, int K, const float* xs, i
                     const int ql = (q[bb * 32 + l] >> (s * 2)) & 3;
                     const int m = jj / 32, l2 = jj % 32;
                     const int qh = ((hm[l2] >> m) & 1) ^ 1;
-                    a += (float)(ql - (qh << 2)) * xs[xphys(jj)];
+                    a += (float)(ql - (qh << 2)) * xs[xphys(b * 256 + jj)];
                 }
                 s += dl * a;
             }
@@ -334,16 +334,21 @@ __device__ float row_dot(int type, const uint8_t* row, int K, const float* xs, i
                 const int b = u >> 3, half = u & 7;
                 const uint8_t* p = row + (size_t)b * 110;
                 const float d = h2f(ld16(p));
-                const uint8_t* qs = p + 2 + half * 16;
-                const uint8_t* qh = p + 66 + half * 2;
-                const uint8_t* sgn = p + 74 + half * 4;
-                const uint8_t* sc = p + 106;
-                const float scale = d * (float)(1 + 2 * (sc[half] & 0xF));
+                // IQ3_S: qs[64] condiviso tra 8 halves -> ogni half usa qs[half*8:(half+1)*8]
+                // qh[8]: ogni half usa qh[half*2:(half+1)*2]
+                // signs[32]: ogni half usa signs[half*4:(half+1)*4]
+                const uint8_t* qs = p + 2 + (size_t)half * 8;
+                const uint8_t* qh = p + 66 + (size_t)half;  // ONE byte per half (CPU: qh += 2 per PAIR)
+                const uint8_t* sgn = p + 74 + (size_t)half * 4;
+                // scale: 4 bytes per blocco, ogni byte split in low/high nibble per due halves consecutive
+                const int sidx = half >> 1;
+                const uint8_t sb = *(const uint8_t*)(p + 106 + sidx);
+                const float scale = d * (float)(1 + 2.0f * ((half & 1) ? (sb >> 4) : (sb & 0x0F)));
                 float a = 0.0f;
                 for (int l = 0; l < 4; ++l) {
                     const uint32_t g1 = iq3s_grid_c[qs[2 * l] | ((qh[0] << (8 - 2 * l)) & 256)];
                     const uint32_t g2 = iq3s_grid_c[qs[2 * l + 1] | ((qh[0] << (7 - 2 * l)) & 256)];
-                    const int base = half * 32 + l * 8;
+                    const int base = b * 256 + half * 32 + l * 8;
                     for (int j = 0; j < 4; ++j) {
                         const float v1 = (float)((g1 >> (8 * j)) & 0xFF) * ((sgn[l] & kIq2xs[j]) ? -1.0f : 1.0f);
                         const float v2 = (float)((g2 >> (8 * j)) & 0xFF) * ((sgn[l] & kIq2xs[j + 4]) ? -1.0f : 1.0f);
@@ -522,11 +527,14 @@ __device__ __forceinline__ void dq8(int type, const uint8_t* row, int k0, int pa
             const int b = k0 >> 8, e = k0 & 255, half = e >> 5;
             const uint8_t* p = row + (size_t)b * 110;
             const float d = h2f(ld16(p));
-            const uint8_t* qs = p + 2 + half * 16;
-            const uint8_t* qh = p + 66 + half * 2;
+            // qs: avanza di 8 byte per half (come CPU deq_iq3_s)
+            const uint8_t* qs = p + 2 + half * 8;
+            const uint8_t* qh = p + 66 + half;  // ONE byte per half (CPU: qh += 2 per PAIR of halves)
             const uint8_t* sgn = p + 74 + half * 4;
+            // scale: 4 bytes per blocco, ogni byte split in low/high nibble per due halves (come CPU scales[ib32/2])
             const uint8_t* sc = p + 106;
-            const float scale = d * (float)(1 + 2 * (sc[half] & 0xF));
+            const int sidx = half >> 1;
+            const float scale = d * (float)(1 + 2.0f * ((half & 1) ? (sc[sidx] >> 4) : (sc[sidx] & 0x0F)));
             const int l = part >> 1, j = part & 1;
             const uint32_t g = iq3s_grid_c[qs[2 * l + j] | ((qh[0] << (8 - 2 * l - j)) & 256)];
 #pragma unroll
@@ -1857,9 +1865,16 @@ __global__ void k_ple_conv(const float* norm, const float* cw, float* ring, floa
     out[ch] = silu(a);
     ring[(size_t)(t % L) * HC + ch] = norm[ch];
 }
+// r[i] += a[i] + b[i]. Attenzione: se r == a il residuo viene contato DOPPIO
+// (2*r + b): i call-site con aliasing devono usare k_res_add.
 __global__ void k_add2(float* r, const float* a, const float* b, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) r[i] += a[i] + b[i];
+}
+// res[i] += blk[i]: forma senza aliasing (sicura anche se res == a). Usata dal body di qwen3.6/qwen4.
+__global__ void k_res_add(float* res, const float* blk, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) res[i] += blk[i];
 }
 
 // ------------------------------------------------------------------ MTP

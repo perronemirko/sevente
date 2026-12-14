@@ -114,16 +114,26 @@ if [ ! -f "$MODEL" ]; then
   exit 2
 fi
 echo "-- [2/3] CALIBRATE experts list (q4_experts) --"
-# Prefer the GPU-resident forward (q4_experts_cuda --gpu) when the CUDA build is available;
-# routing is identical to the CPU path, so the list is the same. Fall back to CPU q4_experts.
-CAL="calib.txt"
-[ -n "$PROMPTS" ] && CAL="--prompts $PROMPTS" || CAL="--stdin"
-if [ "$HAVE_GPU" = "1" ] && [ -f build_cuda/q4_experts_cuda ]; then
-  printf '%s\n' "$PROMPT" | ./build_cuda/q4_experts_cuda "$MODEL" "$LIST" --ctx "$CTX" --gpu --prompts $CAL
+# Arch detection: qwen35moe (Qwen3.6) carica TUTTI i pesi in VRAM con Q36GpuForward e ignora
+# expert-list/budget -> niente calibrazione, niente used.q4exp.
+ARCH="$(python3 tools/gguf_dump.py "$MODEL" 2>/dev/null | grep -m1 'general.architecture' | awk '{print $NF}')"
+if [ "$ARCH" = "qwen35moe" ]; then
+  echo "arch=qwen35moe (Qwen3.6): skip calibrazione esperti (forward all-in-VRAM, niente host-spill)"
+  unset Q4_EXPERT_LIST Q4_EXPERT_VRAM_GB Q4_PROMOTE_EVERY
+  # Tool di debug one-shot (niente riuso/ckpt/MTP/streaming) per isolare bug del forward:
+  echo "debug tool: ./build_cuda/q4_serve_q36 $MODEL --ctx $CTX --max 64 --temp 0.7 \"prompt\""
 else
-  printf '%s\n' "$PROMPT" | ./build/q4_experts "$MODEL" "$LIST" --ctx "$CTX" --prompts $CAL
+  # Prefer the GPU-resident forward (q4_experts_cuda --gpu) when the CUDA build is available;
+  # routing is identical to the CPU path, so the list is the same. Fall back to CPU q4_experts.
+  CAL="calib.txt"
+  [ -n "$PROMPTS" ] && CAL="--prompts $PROMPTS" || CAL="--stdin"
+  if [ "$HAVE_GPU" = "1" ] && [ -f build_cuda/q4_experts_cuda ]; then
+    printf '%s\n' "$PROMPT" | ./build_cuda/q4_experts_cuda "$MODEL" "$LIST" --ctx "$CTX" --gpu --prompts $CAL
+  else
+    printf '%s\n' "$PROMPT" | ./build/q4_experts "$MODEL" "$LIST" --ctx "$CTX" --prompts $CAL
+  fi
+  [ -f "$LIST" ] || { echo "ERRORE: experts list not produced"; exit 1; }
 fi
-[ -f "$LIST" ] || { echo "ERRORE: experts list not produced"; exit 1; }
 
 echo
 # CLI overrides win over the conf.
