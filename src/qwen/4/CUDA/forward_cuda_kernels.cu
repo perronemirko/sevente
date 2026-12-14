@@ -1326,8 +1326,19 @@ __global__ void k_dn_recur(float* S_state, const float* conv, const float* g, co
     a = warp_sum(a);
     if (lane == 0) o[(size_t)hv * S + j] = a * qscale;
 }
-// rmsnorm per head * ssm_norm * silu(z) (ref build_norm_gated: ggml_silu, not sigmoid)
+// rmsnorm per head * ssm_norm * sigmoid(z). qwen4exp: build_norm_gated usa ggml_sigmoid (ref qwen4exp.cpp);
+// la variante _silu serve a qwen35moe, il cui build_norm_gated usa ggml_silu.
 __global__ void k_dn_norm(const float* o, const float* z, const float* w, float* fin, int S, float eps) {
+    Q4_DYN_SMEM(float, sh);
+    const int hv = blockIdx.x;
+    const float* oh = o + (size_t)hv * S;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < S; i += blockDim.x) ss += oh[i] * oh[i];
+    ss = block_sum(ss, sh);
+    const float inv = 1.0f / sqrtf(ss / (float)S + eps);
+    for (int j = threadIdx.x; j < S; j += blockDim.x) fin[(size_t)hv * S + j] = oh[j] * inv * w[j] * sigm(z[(size_t)hv * S + j]);
+}
+__global__ void k_dn_norm_silu(const float* o, const float* z, const float* w, float* fin, int S, float eps) {
     Q4_DYN_SMEM(float, sh);
     const int hv = blockIdx.x;
     const float* oh = o + (size_t)hv * S;
@@ -2022,6 +2033,19 @@ __global__ void k_dn_recur_seq(float* S_state, const float* conv, const float* g
 }
 // grid = (nv, T). Come k_dn_norm per token: o [T][o_stride], z [T][z_stride] (z gia' offsettato), fin [T][o_stride]
 __global__ void k_dn_norm_b(const float* o, const float* z, const float* w, float* fin, int S, float eps, int o_stride, int z_stride) {
+    Q4_DYN_SMEM(float, sh);
+    const int hv = blockIdx.x;
+    const size_t t = blockIdx.y;
+    const float* oh = o + t * o_stride + (size_t)hv * S;
+    const float* zh = z + t * z_stride + (size_t)hv * S;
+    float* fh = fin + t * o_stride + (size_t)hv * S;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < S; i += blockDim.x) ss += oh[i] * oh[i];
+    ss = block_sum(ss, sh);
+    const float inv = 1.0f / sqrtf(ss / (float)S + eps);
+    for (int j = threadIdx.x; j < S; j += blockDim.x) fh[j] = oh[j] * inv * w[j] * sigm(zh[j]);
+}
+__global__ void k_dn_norm_b_silu(const float* o, const float* z, const float* w, float* fin, int S, float eps, int o_stride, int z_stride) {
     Q4_DYN_SMEM(float, sh);
     const int hv = blockIdx.x;
     const size_t t = blockIdx.y;

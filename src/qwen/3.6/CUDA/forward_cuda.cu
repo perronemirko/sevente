@@ -155,7 +155,32 @@ struct Q36GpuForward::Impl {
 void Q36GpuForward::Impl::deltanet(int il) {
     const LayerDev& L = ld[il];
     const int S = h.ssm_state, nk = h.ssm_n_group, nv = h.ssm_dt_rank;
+    
+    // DEBUG layer 32
+    static const bool debug_l32 = [] { const char* e = getenv("Q4_DEBUG_LAYER32"); return e && atoi(e) != 0; }();
+    if (debug_l32 && il == 32) {
+        fprintf(stderr, "[DEBUG] layer 32 deltanet start\n");
+        fprintf(stderr, "[DEBUG] attn_qkv: p=%p type=%d K=%d rows=%ld rb=%ld\n",
+                L.attn_qkv.p, L.attn_qkv.type, L.attn_qkv.K, L.attn_qkv.rows, L.attn_qkv.rb);
+        fprintf(stderr, "[DEBUG] d_cur: %p\n", d_cur);
+        fprintf(stderr, "[DEBUG] d_qkv: %p\n", d_qkv);
+        fprintf(stderr, "[DEBUG] conv_dim=%d\n", conv_dim);
+    }
+    
     mv(L.attn_qkv, d_cur, d_qkv, conv_dim);
+    
+    if (debug_l32 && il == 32) {
+        dsync();
+        std::vector<float> dbg(conv_dim);
+        d2h(dbg.data(), d_qkv, conv_dim * sizeof(float));
+        fprintf(stderr, "[DEBUG] d_qkv after matvec: first 10 values: ");
+        for (int i = 0; i < 10 && i < conv_dim; ++i) fprintf(stderr, "%.6f ", dbg[i]);
+        fprintf(stderr, "\n");
+        bool all_zero = true;
+        for (int i = 0; i < conv_dim; ++i) if (dbg[i] != 0.0f) { all_zero = false; break; }
+        fprintf(stderr, "[DEBUG] d_qkv all zero: %s\n", all_zero ? "YES" : "NO");
+    }
+    
     check("deltanet.attn_qkv", il, d_qkv, conv_dim);
     mv(L.attn_gate, d_cur, d_z, val_dim);
     check("deltanet.attn_gate", il, d_z, val_dim);
@@ -168,7 +193,8 @@ void Q36GpuForward::Impl::deltanet(int il) {
     Q4_LAUNCH(gk::k_dn_recur, dim3(cdiv(S, kSmBlock / 32), nv), kSmBlock, (size_t)2 * S * sizeof(float), st_ssm[il], d_conv,
               d_g, d_beta, d_o, nk, S, key_dim);
     check("deltanet.recur", il, d_o, nv * S);
-    Q4_LAUNCH(gk::k_dn_norm, nv, kSmBlock, gk::kRed, d_o, d_z, L.ssm_norm, d_fin, S, h.rms_eps);
+    // qwen35moe: build_norm_gated usa ggml_silu (ref qwen35moe.cpp), non sigmoid come qwen4exp.
+    Q4_LAUNCH(gk::k_dn_norm_silu, nv, kSmBlock, gk::kRed, d_o, d_z, L.ssm_norm, d_fin, S, h.rms_eps);
     check("deltanet.norm", il, d_fin, nv * S);
     mv(L.ssm_out, d_fin, d_blk, E);
     check("deltanet.ssm_out", il, d_blk, E);
@@ -346,10 +372,27 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double, const std::str
         for (int il = 0; il < NLm; ++il) {
             const Layer& L = m.layers[il];
             Impl::LayerDev& D = I.ld[il];
+            
+            // DEBUG layer 32 caricamento
+            static const bool debug_l32_load = [] { const char* e = getenv("Q4_DEBUG_LAYER32"); return e && atoi(e) != 0; }();
+            if (debug_l32_load && il == 32) {
+                fprintf(stderr, "[DEBUG LOAD] layer 32: recr=%d\n", h.recr(il) ? 1 : 0);
+                fprintf(stderr, "[DEBUG LOAD] attn_qkv tensor: %p\n", L.attn_qkv);
+                if (L.attn_qkv) {
+                    fprintf(stderr, "[DEBUG LOAD] attn_qkv: type=%d ne=[%ld,%ld] nbytes=%zu\n",
+                            (int)L.attn_qkv->type, L.attn_qkv->ne[0], L.attn_qkv->ne[1], L.attn_qkv->nbytes);
+                }
+            }
+            
             D.attn_norm = I.upvec(L.attn_norm);
             D.post_attn_norm = I.upvec(L.post_attention_norm);
             if (h.recr(il)) {
                 D.attn_qkv = I.up(L.attn_qkv);
+                
+                if (debug_l32_load && il == 32) {
+                    fprintf(stderr, "[DEBUG LOAD] layer 32 attn_qkv uploaded: p=%p type=%d K=%d rows=%ld rb=%ld\n",
+                            D.attn_qkv.p, D.attn_qkv.type, D.attn_qkv.K, D.attn_qkv.rows, D.attn_qkv.rb);
+                }
                 D.attn_gate = I.up(L.attn_gate);
                 D.ssm_beta = I.up(L.ssm_beta);
                 D.ssm_alpha = I.up(L.ssm_alpha);

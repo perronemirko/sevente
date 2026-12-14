@@ -102,6 +102,8 @@ __global__ void k_dn_conv(const float* qkv, const float* cw, float* st, float* o
 __global__ void k_dn_recur(float* S_state, const float* conv, const float* g, const float* beta, float* o, int nk, int S,
                            int key_dim);
 __global__ void k_dn_norm(const float* o, const float* z, const float* w, float* fin, int S, float eps);
+// Variante silu (qwen35moe: build_norm_gated = ggml_silu; qwen4exp usa sigmoid in k_dn_norm).
+__global__ void k_dn_norm_silu(const float* o, const float* z, const float* w, float* fin, int S, float eps);
 __global__ void k_attn_prep(const float* qf, const float* kraw, const float* vraw, const float* qnw, const float* knw,
                             float* q_out, float* gate_out, float* kcache, float* vcache, int nh, int Dh, int kvd, int rd,
                             int pos_arg, const int* dpos, float base, float eps);
