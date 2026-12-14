@@ -52,11 +52,11 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
         I.ring_budget_mb = ring_budget_env;
         I.stream_floor = stream_floor_env;
         
-        // Init ring
-        if (I.exp_ring.init(ring_env, expert_bytes, (uint64_t)I.ring_budget_mb << 20)) {
+        // Init ring con expert/layer count per mapping expert->slot
+        if (I.exp_ring.init(ring_env, expert_bytes, (uint64_t)I.ring_budget_mb << 20, h.n_expert, h.n_layer)) {
             I.exp_ring_on = true;
-            fprintf(stderr, "[prefill] expert ring: %d slots, %d MB budget, stream_floor=%lld\n",
-                    I.exp_ring.ring_slots, I.ring_budget_mb, (long long)I.stream_floor);
+            fprintf(stderr, "[prefill] expert ring: %d slots, %d MB budget, stream_floor=%lld, experts=%d, layers=%d\n",
+                    I.exp_ring.ring_slots, I.ring_budget_mb, (long long)I.stream_floor, h.n_expert, h.n_layer);
         } else {
             fprintf(stderr, "[prefill] expert ring: init fallito (OOM?)\n");
         }
@@ -502,12 +502,65 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                 // Expert streaming: se chunk sotto stream_floor e ring attivo, usa ring per expert non resident.
                 // Altrimenti usa percorso attuale (dequant on-the-fly da host pinned o VRAM).
                 const bool use_ring = I.exp_ring_on && T < I.stream_floor;
-                (void)use_ring;  // Step 1: infrastructure only, not yet used in kernel path
                 
-                // Per ora: ring è solo infrastructure. Integrazione completa richiede modifica kernel MoE
-                // per leggere da ring slot invece di gtab/utab/dtab. Questo è step 1: init + logging.
-                // Step 2: modificare k_moe_gate_up_grp / k_moe_down_grp per accettare ring pointer.
-                // Step 3: test parità output.
+                // Tabelle ring-aware: puntatori ai ring slot per expert non resident.
+                // Se ring attivo, queste tabelle puntano ai ring slot; altrimenti puntano a gtab/utab/dtab originali.
+                const uint8_t** ring_gtab = L.gtab;
+                const uint8_t** ring_utab = L.utab;
+                const uint8_t** ring_dtab = L.dtab;
+                
+                // Buffer temporanei per tabelle ring-aware (allocati una volta, riutilizzati)
+                static std::vector<const uint8_t*> ring_gtab_buf, ring_utab_buf, ring_dtab_buf;
+                static std::vector<int> ring_slot_for_expert;  // [NE] slot ring per expert, -1 se non in ring
+                
+                if (use_ring) {
+                    // Ridiimensiona buffer se necessario
+                    if ((int)ring_gtab_buf.size() != NE) {
+                        ring_gtab_buf.resize(NE);
+                        ring_utab_buf.resize(NE);
+                        ring_dtab_buf.resize(NE);
+                        ring_slot_for_expert.resize(NE);
+                    }
+                    
+                    // Riempi tabelle ring-aware: per ogni expert, usa ring slot se disponibile, altrimenti originale
+                    const uint8_t* exp_src_g = L.exp_src[0];  // gate expert source (GGUF tensor data)
+                    int64_t exp_per_g = L.exp_per[0];
+                    
+                    for (int e = 0; e < NE; ++e) {
+                        // Check se expert è in VRAM (residente)
+                        bool resident = (L.exp_slot[0][e] == 1);
+                        
+                        if (resident) {
+                            // Expert in VRAM: usa puntatore originale
+                            ring_gtab_buf[e] = L.gtab[e];
+                            ring_utab_buf[e] = L.utab[e];
+                            ring_dtab_buf[e] = L.dtab[e];
+                            ring_slot_for_expert[e] = -1;
+                        } else {
+                            // Expert non in VRAM: streamma dal ring (usa default stream)
+                            int slot = I.exp_ring.get_or_stream(e, il, exp_src_g + e * exp_per_g, 0);
+                            if (slot >= 0) {
+                                // Expert streammato: usa ring slot
+                                ring_gtab_buf[e] = I.exp_ring.dev_slots[slot];
+                                ring_utab_buf[e] = I.exp_ring.dev_slots[slot];  // TODO: separare gate/up/down se necessario
+                                ring_dtab_buf[e] = I.exp_ring.dev_slots[slot];
+                                ring_slot_for_expert[e] = slot;
+                            } else {
+                                // Ring pieno: fallback a expert originale (sarà in host pinned)
+                                ring_gtab_buf[e] = L.gtab[e];
+                                ring_utab_buf[e] = L.utab[e];
+                                ring_dtab_buf[e] = L.dtab[e];
+                                ring_slot_for_expert[e] = -1;
+                            }
+                        }
+                    }
+                    
+                    // Usa tabelle ring-aware
+                    ring_gtab = ring_gtab_buf.data();
+                    ring_utab = ring_utab_buf.data();
+                    ring_dtab = ring_dtab_buf.data();
+                }
+                
                 auto moe_ty_ok = [](int ty, int Kd) {
                     switch (ty) {
                         case 0: case 1: case 30: case 8: case 20: return Kd % 32 == 0;
@@ -534,13 +587,13 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                               ids_base, ids_stride, T, K, NE, btm, moe_eoff, moe_list, moe_tiles, moe_nt);
                     Q4_LAUNCH(gk::k_moe_gate_up_grp, dim3(cdiv(FF, gk::kGemmBR), moe_max_tiles), gk::kGemmThreads,
                               (size_t)(2 * gk::kGemmBR + btm) * gk::kGemmLD * sizeof(float) + (size_t)btm * sizeof(int),
-                              L.tg, L.tu, L.gtab, L.utab, moe_eoff, moe_list, moe_tiles, moe_nt,
+                              L.tg, L.tu, ring_gtab, ring_utab, moe_eoff, moe_list, moe_tiles, moe_nt,
                               K, E, FF, L.rbg, L.rbu, btm, I.pb_cur, I.pb_hgu);
                 } else {
                     Q4_LAUNCH(gk::k_moe_gate_up_batch,
                         dim3(cdiv(FF, rpbg), K, T),
                         kMvBlock, xs_bytes(E),
-                        L.tg, L.tu, L.gtab, L.utab,
+                        L.tg, L.tu, ring_gtab, ring_utab,
                         ids_base, ids_stride,
                         E, FF, L.rbg, L.rbu,
                         I.pb_cur, I.pb_hgu, nlg);
@@ -560,14 +613,14 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                 if (grp) {
                     Q4_LAUNCH(gk::k_moe_down_grp, dim3(cdiv(E, gk::kGemmBR), moe_max_tiles), gk::kGemmThreads,
                               (size_t)(gk::kGemmBR + btm) * gk::kGemmLD * sizeof(float) + (size_t)btm * sizeof(int),
-                              L.td, L.dtab, moe_eoff, moe_list, moe_tiles, moe_nt, FF, E, L.rbd, btm, I.pb_hgu, I.pb_oexp);
+                              L.td, ring_dtab, moe_eoff, moe_list, moe_tiles, moe_nt, FF, E, L.rbd, btm, I.pb_hgu, I.pb_oexp);
                     Q4_LAUNCH(gk::k_moe_combine_batch, dim3(cdiv(E, kSmBlock), 1, T), kSmBlock, 0,
                               I.pb_oexp, wts_base, wts_stride, I.pb_osh, I.pb_sg, I.pb_blk, E, K);
                 } else {
                     Q4_LAUNCH(gk::k_moe_down_combine_batch,
                         dim3(cdiv(E, rpbd), 1, T),
                         kMvBlock, xs_bytes(FF),
-                        L.td, L.dtab,
+                        L.td, ring_dtab,
                         ids_base, ids_stride,
                         wts_base, wts_stride,
                         FF, E, K, L.rbd,

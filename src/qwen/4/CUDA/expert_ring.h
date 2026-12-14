@@ -68,13 +68,25 @@ struct ExpertRing {
     // Layer mapping: [ring_slots] layer ID (per multi-layer)
     std::vector<int> layer_id;
     
+    // Frequency tracking per LRU eviction: [ring_slots] contatore accessi
+    std::vector<uint32_t> access_count;
+    
+    // Expert -> slot mapping (per lookup veloce): [n_experts * n_layers] slot index, -1 se non in ring
+    std::vector<int> expert_slot_map;
+    int n_experts = 0;
+    int n_layers = 0;
+    
     // Inizializza ring.
     // slots: numero slot (0 = auto da budget)
     // bytes: byte per slot (expert_bytes del layer)
     // budget: budget VRAM in bytes (default 512MB)
-    bool init(int slots, size_t bytes, uint64_t budget = 512ULL << 20) {
+    // n_experts: numero esperti per layer (per mapping expert->slot)
+    // n_layers: numero layer (per mapping expert->slot)
+    bool init(int slots, size_t bytes, uint64_t budget = 512ULL << 20, int n_experts = 0, int n_layers = 0) {
         slot_bytes = bytes;
         budget_bytes = budget;
+        n_experts = n_experts;
+        n_layers = n_layers;
         
         // Auto slots da budget se slots == 0
         if (slots <= 0) {
@@ -89,6 +101,12 @@ struct ExpertRing {
         events.resize(ring_slots, nullptr);
         expert_id.resize(ring_slots, -1);
         layer_id.resize(ring_slots, -1);
+        access_count.resize(ring_slots, 0);
+        
+        // Expert -> slot mapping: [n_experts * n_layers] slot index, -1 se non in ring
+        if (n_experts > 0 && n_layers > 0) {
+            expert_slot_map.assign(n_experts * n_layers, -1);
+        }
         
         // Alloca host pinned RAM + device VRAM + events
         for (int i = 0; i < ring_slots; ++i) {
@@ -117,6 +135,59 @@ struct ExpertRing {
         return true;
     }
     
+    // Ottieni slot per expert (lo streamma se non presente).
+    // eid: expert ID
+    // lid: layer ID
+    // data: puntatore a dati expert in host (GGUF tensor data)
+    // stream: CUDA stream
+    // Ritorna: slot usato, o -1 se ring pieno e non può essere liberato
+    int get_or_stream(int eid, int lid, const uint8_t* data, cudaStream_t stream) {
+        // Check se expert già in ring
+        int slot = find_expert(eid, lid);
+        if (slot >= 0) {
+            // Aggiorna contatore accessi
+            access_count[slot]++;
+            return slot;
+        }
+        
+        // Expert non in ring: streamma
+        slot = stream_expert(eid, lid, data, stream);
+        if (slot >= 0) {
+            // Aggiorna mapping
+            if (n_experts > 0 && n_layers > 0 && eid >= 0 && eid < n_experts && lid >= 0 && lid < n_layers) {
+                int old_slot = expert_slot_map[eid * n_layers + lid];
+                if (old_slot >= 0) {
+                    // Expert era in un altro slot: decrementa contatore vecchio slot
+                    access_count[old_slot] = std::max(0u, access_count[old_slot] - 1);
+                }
+                expert_slot_map[eid * n_layers + lid] = slot;
+            }
+            access_count[slot] = 1;
+        }
+        return slot;
+    }
+    
+    // Aggiorna contatore accessi (chiamato quando expert viene usato)
+    void update_access(int slot) {
+        if (slot >= 0 && slot < ring_slots) {
+            access_count[slot]++;
+        }
+    }
+    
+    // Trova slot con minor accesso (LRU eviction)
+    int find_lru_slot() const {
+        int min_slot = -1;
+        uint32_t min_count = UINT32_MAX;
+        for (int i = 0; i < ring_slots; ++i) {
+            if (expert_id[i] == -1) continue;  // slot libero
+            if (access_count[i] < min_count) {
+                min_count = access_count[i];
+                min_slot = i;
+            }
+        }
+        return min_slot;
+    }
+    
     // Libera risorse.
     void cleanup() {
         for (int i = 0; i < ring_slots; ++i) {
@@ -138,7 +209,11 @@ struct ExpertRing {
         events.clear();
         expert_id.clear();
         layer_id.clear();
+        access_count.clear();
+        expert_slot_map.clear();
         ring_slots = 0;
+        n_experts = 0;
+        n_layers = 0;
     }
     
     ~ExpertRing() {
