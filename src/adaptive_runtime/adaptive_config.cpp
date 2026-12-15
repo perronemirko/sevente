@@ -95,6 +95,15 @@ AdaptiveConfig AdaptiveConfig::load_ini(
             continue;
         }
 
+        // strip inline comments (" # ..." or "\t#..."): values never contain '#'
+        const auto hash = line.find('#');
+        if (hash != std::string::npos) {
+            line = trim(line.substr(0, hash));
+            if (line.empty()) {
+                continue;
+            }
+        }
+
         const auto separator = line.find('=');
 
         if (separator == std::string::npos) {
