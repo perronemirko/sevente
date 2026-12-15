@@ -53,6 +53,17 @@ std::uint64_t parse_number(
     }
 }
 
+double parse_double(
+    const std::string& value,
+    double fallback
+) {
+    try {
+        return std::stod(value);
+    } catch (...) {
+        return fallback;
+    }
+}
+
 }
 
 AdaptiveConfig AdaptiveConfig::load_ini(
@@ -182,6 +193,114 @@ AdaptiveConfig AdaptiveConfig::load_ini(
             else if (key == "pinned_budget_mb") {
                 config.pinned_budget_mb =
                     parse_number(value, config.pinned_budget_mb);
+            }
+        }
+
+        else if (section == "runtime") {
+            // Engine tuning knobs. Defaults match the daemon defaults; the Q4_* env
+            // vars override these values (the daemon applies them with setenv overwrite=0).
+            if (key == "expert_vram_pct") {
+                config.expert_vram_pct = parse_double(value, config.expert_vram_pct);
+            }
+            else if (key == "vram_margin_mb") {
+                config.vram_margin_mb = parse_number(value, config.vram_margin_mb);
+            }
+            else if (key == "graph_margin_mb") {
+                config.graph_margin_mb = parse_number(value, config.graph_margin_mb);
+            }
+            else if (key == "vram_pin_gb") {
+                config.vram_pin_gb = parse_double(value, config.vram_pin_gb);
+            }
+            else if (key == "promote_every") {
+                config.promote_every = int(parse_number(value, (std::uint64_t)config.promote_every));
+            }
+            else if (key == "promote_path") {
+                config.promote_path = value;
+            }
+            else if (key == "kv_host") {
+                config.kv_host = parse_bool(value, config.kv_host);
+            }
+            else if (key == "kv_q8") {
+                config.kv_q8 = parse_bool(value, config.kv_q8);
+            }
+            else if (key == "dense_on_ram") {
+                config.dense_on_ram = parse_bool(value, config.dense_on_ram);
+            }
+            else if (key == "fuse") {
+                config.fuse = parse_bool(value, config.fuse);
+            }
+            else if (key == "graph") {
+                config.graph = parse_bool(value, config.graph);
+            }
+            else if (key == "qsa") {
+                config.qsa = parse_bool(value, config.qsa);
+            }
+            else if (key == "mtp_gpu") {
+                config.mtp_gpu = parse_bool(value, config.mtp_gpu);
+            }
+            else if (key == "pf_gemm") {
+                config.pf_gemm = parse_bool(value, config.pf_gemm);
+            }
+            else if (key == "pf_gemm_diag") {
+                config.pf_gemm_diag = parse_bool(value, config.pf_gemm_diag);
+            }
+            else if (key == "pf_hc") {
+                config.pf_hc = parse_bool(value, config.pf_hc);
+            }
+            else if (key == "pf_dn") {
+                config.pf_dn = parse_bool(value, config.pf_dn);
+            }
+            else if (key == "pf_att") {
+                config.pf_att = parse_bool(value, config.pf_att);
+            }
+            else if (key == "pf_moe") {
+                config.pf_moe = parse_bool(value, config.pf_moe);
+            }
+            else if (key == "pf_prof") {
+                config.pf_prof = parse_bool(value, config.pf_prof);
+            }
+            else if (key == "pf_ring") {
+                config.pf_ring = int(parse_number(value, (std::uint64_t)config.pf_ring));
+            }
+            else if (key == "pf_ring_budget_mb") {
+                config.pf_ring_budget_mb = int(parse_number(value, (std::uint64_t)config.pf_ring_budget_mb));
+            }
+            else if (key == "pf_stream_min") {
+                config.pf_stream_min = int(parse_number(value, (std::uint64_t)config.pf_stream_min));
+            }
+            else if (key == "prefill_chunk") {
+                config.prefill_chunk = int(parse_number(value, (std::uint64_t)config.prefill_chunk));
+            }
+            else if (key == "prefill_block") {
+                config.prefill_block = int(parse_number(value, (std::uint64_t)config.prefill_block));
+            }
+            else if (key == "batch_prefill") {
+                config.batch_prefill = int(parse_number(value, (std::uint64_t)(config.batch_prefill < 0 ? 0 : (unsigned)config.batch_prefill)));
+                if (value == "auto" || value.empty()) config.batch_prefill = -1;
+            }
+            else if (key == "ckpt_every") {
+                config.ckpt_every = int(parse_number(value, (std::uint64_t)config.ckpt_every));
+            }
+            else if (key == "ckpt_mb") {
+                config.ckpt_mb = parse_number(value, config.ckpt_mb);
+            }
+            else if (key == "ckpt_file") {
+                config.ckpt_file = value;
+            }
+            else if (key == "nancheck") {
+                config.nancheck = int(parse_number(value, (std::uint64_t)config.nancheck));
+            }
+            else if (key == "dbg_res") {
+                config.dbg_res = int(parse_number(value, (std::uint64_t)config.dbg_res));
+            }
+            else if (key == "debug_layer32") {
+                config.debug_layer32 = int(parse_number(value, (std::uint64_t)config.debug_layer32));
+            }
+            else if (key == "nl_thresh") {
+                config.nl_thresh = int(parse_number(value, (std::uint64_t)config.nl_thresh));
+            }
+            else if (key == "mv_minblk") {
+                config.mv_minblk = int(parse_number(value, (std::uint64_t)config.mv_minblk));
             }
         }
     }

@@ -209,6 +209,7 @@ supera il limite per-block CUDA oltre). MTP su GPU-full solo con `Q4_MTP_GPU=1`.
 - **Memory planner**: a startup (solo `--gpu-full`) costruisce un `MemorySnapshot` da `gpu_stats()` + `Engine::stats()` e calcola il piano (`MemoryPlanner::make_plan`): budget expert VRAM, KV e checkpoint pinned; il budget checkpoint (`checkpoint_pinned_budget`) limita `Q4_CKPT_MB`.
 - **PCIe scheduler**: admission control D2H sui checkpoint (`PcieScheduler::try_admit`, classe `Checkpoint`); in `observe_only=1` (default) logga le statistiche senza rifiutare. Log periodico ogni `sample_interval_ms`.
 - **Checkpoint persistence**: con `persist=1` + `checkpoint_host=1` l'ultimo checkpoint ricorrente (`StateBlob`) è salvato su disco via `CheckpointManager` (scrittura atomica + CRC32, metadata: model_id + fingerprint hardware + token position). Percorso: `Q4_CKPT_FILE` (default `q4_checkpoint.ckpt`).
+- **Config unificata `[runtime]`**: la sezione `[runtime]` del conf fornisce i default di TUTTI i knob `Q4_*` del motore (env/CLI vince sempre: il daemon li applica con `setenv(..., overwrite=0)` prima che il motore li legga). Mappatura: `expert_vram_pct`→`Q4_EXPERT_VRAM_PCT`, `vram_margin_mb`→`Q4_VRAM_MARGIN_MB`, `graph_margin_mb`→`Q4_GRAPH_MARGIN_MB`, `vram_pin_gb`→`Q4_VRAM_PIN_GB`, `promote_every`/`promote_path`→`Q4_PROMOTE_*`, `kv_host`/`kv_q8`/`dense_on_ram`→`Q4_KV_HOST`/`Q4_KV_Q8`/`Q4_DENSE_ON_RAM`, `fuse`/`graph`/`qsa`/`mtp_gpu`→`Q4_FUSE`/`Q4_GRAPH`/`Q4_QSA`/`Q4_MTP_GPU`, `pf_*`→`Q4_PF_*`, `prefill_chunk`/`prefill_block`/`batch_prefill`→`Q4_PREFILL_*`/`Q4_BATCH_PREFILL`, `ckpt_every`/`ckpt_mb`/`ckpt_file`→`Q4_CKPT_*`, `nancheck`/`dbg_res`/`debug_layer32`/`nl_thresh`/`mv_minblk`→`Q4_NANCHECK`/`Q4_DBG_RES`/`Q4_DEBUG_LAYER32`/`Q4_NL_THRESH`/`Q4_MV_MINBLK`.
 
 ```bash
 # config custom
@@ -313,7 +314,7 @@ NOTE: chat template `` role\n...`` e' un fallback; se il GGUF porta `tokenizer.c
 | `Q4_CKPT_EVERY` | `2048` | checkpoint del state recurrent (DeltaNet) in host RAM every N token (`0` = off) |
 | `Q4_CKPT_MB` | `2048` | budget RAM (MB) for the checkpoints (capped da `adaptive_runtime.conf` se adaptive attivo) |
 | `Q4_ADAPTIVE` | — | `1`/`0`: override on/off dell'adaptive runtime (config da `Q4_ADAPTIVE_CONF` o default) |
-| `Q4_ADAPTIVE_CONF` | `adaptive_runtime.conf` | path del config INI dell'adaptive runtime |
+| `Q4_ADAPTIVE_CONF` | `adaptive_runtime.conf` | path del config INI dell'adaptive runtime; la sezione `[runtime]` fornisce i default di tutti i knob `Q4_*` qui sopra (env/CLI vince) |
 | `Q4_CKPT_FILE` | `q4_checkpoint.ckpt` | dove persistere l'ultimo checkpoint su disco (adaptive `persist=1`) |
 | `Q4_NL_THRESH` | `16` | units per riga under which use a partial warp in matvec (`1<<30` = always full warp) |
 | `Q4_MV_MINBLK` | `0` | minimum number of blocks for a matvec; shrink block until grid has >= this |

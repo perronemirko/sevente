@@ -443,11 +443,11 @@ int main(int argc, char** argv) {
     // --mtp sul percorso GPU richiede Q4_MTP_GPU=1 (letta nel costruttore di GpuForward): lo imposta il flag stesso.
     if (mtp && gpu_full) setenv("Q4_MTP_GPU", "1", 0);
 
-    // Log completo della configurazione env (dopo i setenv dei flag CLI): una riga per variabile.
-    dump_q4_env();
-
     // --- Adaptive Runtime integration ---
-    // Load adaptive config from file or use defaults
+    // Load adaptive config from file or use defaults. The [runtime] section of the conf provides
+    // defaults for the Q4_* engine knobs: they are applied with setenv(..., overwrite=0) BEFORE
+    // dump_q4_env() and before the engine reads them, so an explicit env var (or a CLI flag,
+    // which setenv's with overwrite=1 above) always wins over the conf file.
     AdaptiveConfig adaptive_cfg;
     std::string adaptive_conf_file = adaptive_conf_path;
     if (adaptive_conf_file.empty()) {
@@ -462,7 +462,6 @@ int main(int argc, char** argv) {
             }
         }
     }
-    
     bool adaptive_enabled = false;
     if (!adaptive_conf_file.empty()) {
         std::ifstream test(adaptive_conf_file);
@@ -473,34 +472,70 @@ int main(int argc, char** argv) {
                     adaptive_conf_file.c_str(), adaptive_enabled ? 1 : 0, adaptive_cfg.observe_only ? 1 : 0);
         }
     }
-    
-    // Environment variable override
     const char* adaptive_env = getenv("Q4_ADAPTIVE");
     if (adaptive_env) {
         adaptive_enabled = (atoi(adaptive_env) != 0);
         fprintf(stderr, "[adaptive] Q4_ADAPTIVE=%s override: enabled=%d\n", adaptive_env, adaptive_enabled ? 1 : 0);
     }
-    // Env override on adaptive config (env wins over conf file). Only the fields whose
-    // semantics match an existing Q4_* env var; Q4_EXPERT_VRAM_PCT is NOT mapped here
-    // (it is a VRAM residency percent, not the PCIe expert quota of the adaptive config).
+    // Apply the [runtime] knobs as env DEFAULTS (overwrite=0): an explicit env var or a CLI
+    // flag (which setenv's with overwrite=1 above) always wins. The engine reads these via getenv.
     if (adaptive_enabled) {
-        if (const char* e = getenv("Q4_VRAM_MARGIN_MB")) {
-            adaptive_cfg.vram_headroom_mb = (uint64_t)atoll(e);
-            fprintf(stderr, "[adaptive] Q4_VRAM_MARGIN_MB override: vram_headroom_mb=%llu\n",
-                    (unsigned long long)adaptive_cfg.vram_headroom_mb);
-        }
-        if (const char* e = getenv("Q4_CKPT_MB")) {
-            adaptive_cfg.pinned_budget_mb = (uint64_t)atof(e);
-            fprintf(stderr, "[adaptive] Q4_CKPT_MB override: pinned_budget_mb=%llu\n",
-                    (unsigned long long)adaptive_cfg.pinned_budget_mb);
-        }
-        if (const char* e = getenv("Q4_KV_HOST")) {
-            // explicit KV placement wins over the adaptive auto-placement decision
-            adaptive_cfg.auto_kv_placement = (atoi(e) == 0);
-            fprintf(stderr, "[adaptive] Q4_KV_HOST=%s override: auto_kv_placement=%d\n", e,
-                    adaptive_cfg.auto_kv_placement ? 1 : 0);
-        }
+        auto setenv_if_unset = [](const char* name, const std::string& v) {
+            if (getenv(name) == nullptr) setenv(name, v.c_str(), 0);
+        };
+        char buf[64];
+        #define Q4_SETENV_INT(name, val) do { snprintf(buf, sizeof(buf), "%d", (int)(val)); setenv_if_unset(name, buf); } while (0)
+        #define Q4_SETENV_LL(name, val)  do { snprintf(buf, sizeof(buf), "%lld", (long long)(val)); setenv_if_unset(name, buf); } while (0)
+        #define Q4_SETENV_BOOL(name, val) setenv_if_unset(name, (val) ? "1" : "0")
+        Q4_SETENV_LL("Q4_VRAM_MARGIN_MB", adaptive_cfg.vram_margin_mb);
+        Q4_SETENV_LL("Q4_GRAPH_MARGIN_MB", adaptive_cfg.graph_margin_mb);
+        if (adaptive_cfg.vram_pin_gb > 0.0) { snprintf(buf, sizeof(buf), "%.3f", adaptive_cfg.vram_pin_gb); setenv_if_unset("Q4_VRAM_PIN_GB", buf); }
+        Q4_SETENV_INT("Q4_PROMOTE_EVERY", adaptive_cfg.promote_every);
+        if (!adaptive_cfg.promote_path.empty()) setenv_if_unset("Q4_PROMOTE_PATH", adaptive_cfg.promote_path);
+        Q4_SETENV_BOOL("Q4_KV_HOST", adaptive_cfg.kv_host);
+        Q4_SETENV_BOOL("Q4_KV_Q8", adaptive_cfg.kv_q8);
+        Q4_SETENV_BOOL("Q4_DENSE_ON_RAM", adaptive_cfg.dense_on_ram);
+        Q4_SETENV_BOOL("Q4_FUSE", adaptive_cfg.fuse);
+        Q4_SETENV_BOOL("Q4_GRAPH", adaptive_cfg.graph);
+        Q4_SETENV_BOOL("Q4_QSA", adaptive_cfg.qsa);
+        Q4_SETENV_BOOL("Q4_MTP_GPU", adaptive_cfg.mtp_gpu);
+        Q4_SETENV_BOOL("Q4_PF_GEMM", adaptive_cfg.pf_gemm);
+        Q4_SETENV_BOOL("Q4_PF_GEMM_DIAG", adaptive_cfg.pf_gemm_diag);
+        Q4_SETENV_BOOL("Q4_PF_HC", adaptive_cfg.pf_hc);
+        Q4_SETENV_BOOL("Q4_PF_DN", adaptive_cfg.pf_dn);
+        Q4_SETENV_BOOL("Q4_PF_ATT", adaptive_cfg.pf_att);
+        Q4_SETENV_BOOL("Q4_PF_MOE", adaptive_cfg.pf_moe);
+        Q4_SETENV_BOOL("Q4_PF_PROF", adaptive_cfg.pf_prof);
+        Q4_SETENV_INT("Q4_PF_RING", adaptive_cfg.pf_ring);
+        Q4_SETENV_INT("Q4_PF_RING_BUDGET", adaptive_cfg.pf_ring_budget_mb);
+        Q4_SETENV_INT("Q4_PF_STREAM_MIN", adaptive_cfg.pf_stream_min);
+        Q4_SETENV_INT("Q4_PREFILL_CHUNK", adaptive_cfg.prefill_chunk);
+        Q4_SETENV_INT("Q4_PREFILL_BLOCK", adaptive_cfg.prefill_block);
+        if (adaptive_cfg.batch_prefill >= 0) Q4_SETENV_INT("Q4_BATCH_PREFILL", adaptive_cfg.batch_prefill);
+        Q4_SETENV_INT("Q4_CKPT_EVERY", adaptive_cfg.ckpt_every);
+        Q4_SETENV_LL("Q4_CKPT_MB", adaptive_cfg.ckpt_mb);
+        if (!adaptive_cfg.ckpt_file.empty()) setenv_if_unset("Q4_CKPT_FILE", adaptive_cfg.ckpt_file);
+        Q4_SETENV_INT("Q4_NANCHECK", adaptive_cfg.nancheck);
+        Q4_SETENV_INT("Q4_DBG_RES", adaptive_cfg.dbg_res);
+        Q4_SETENV_INT("Q4_DEBUG_LAYER32", adaptive_cfg.debug_layer32);
+        Q4_SETENV_INT("Q4_NL_THRESH", adaptive_cfg.nl_thresh);
+        Q4_SETENV_INT("Q4_MV_MINBLK", adaptive_cfg.mv_minblk);
+        #undef Q4_SETENV_INT
+        #undef Q4_SETENV_LL
+        #undef Q4_SETENV_BOOL
+        // Memory-planner fields: env wins over the conf file.
+        if (const char* e = getenv("Q4_VRAM_MARGIN_MB")) adaptive_cfg.vram_headroom_mb = (uint64_t)atoll(e);
+        if (const char* e = getenv("Q4_CKPT_MB")) adaptive_cfg.pinned_budget_mb = (uint64_t)atof(e);
+        if (const char* e = getenv("Q4_KV_HOST")) adaptive_cfg.auto_kv_placement = (atoi(e) == 0);
+        // CLI flags win over the conf file for the engine args parsed above.
+        if (evram < 0.0 && adaptive_cfg.expert_vram_pct >= 0.0) evram = adaptive_cfg.expert_vram_pct;
+        if (adaptive_cfg.kv_host) kv_host = true;
+        if (adaptive_cfg.kv_q8) kv_q8 = true;
+        if (adaptive_cfg.mtp_gpu) mtp = true;
     }
+
+    // Log completo della configurazione env (dopo i setenv dei flag CLI e dell'adaptive config).
+    dump_q4_env();
     
     // Hardware profiling
     HardwareProfile hw_profile;
