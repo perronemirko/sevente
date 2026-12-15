@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <numeric>
@@ -40,8 +41,87 @@
 #include "../src/ops.h"
 #include "../src/expert_list.h"
 #include "../src/safetensors.h"
+#include "../src/adaptive_runtime/adaptive_runtime.h"
+#include "../src/adaptive_runtime/checkpoint_manager.h"
 
 using namespace q4;
+using namespace q4::adaptive;
+
+// ---------- adaptive runtime: StateBlob <-> bytes (per CheckpointManager) ----------
+// Layout: u64 data_floats | i32 pos | i32 mtp_pos | i64 prev1 | i64 prev2 | float data[]
+// (GPU build: + i32 qsa_max_ctx, qsa_idx_dim, qsa_kpool | u64 qsa_raw_n, qsa_pool_n | float qsa_raw[], qsa_pool[])
+static void append_u64(std::vector<uint8_t>& out, uint64_t v) {
+    for (int i = 0; i < 8; ++i) out.push_back((uint8_t)((v >> (i * 8)) & 0xff));
+}
+static void append_i32(std::vector<uint8_t>& out, int32_t v) {
+    uint32_t u; memcpy(&u, &v, 4);
+    for (int i = 0; i < 4; ++i) out.push_back((uint8_t)((u >> (i * 8)) & 0xff));
+}
+static void append_i64(std::vector<uint8_t>& out, int64_t v) {
+    uint64_t u; memcpy(&u, &v, 8);
+    for (int i = 0; i < 8; ++i) out.push_back((uint8_t)((u >> (i * 8)) & 0xff));
+}
+static void append_f32s(std::vector<uint8_t>& out, const std::vector<float>& v) {
+    append_u64(out, v.size());
+    const uint8_t* p = (const uint8_t*)v.data();
+    out.insert(out.end(), p, p + v.size() * sizeof(float));
+}
+
+static void state_blob_serialize(const StateBlob& b, std::vector<uint8_t>& out) {
+    append_u64(out, b.data.size());
+    append_i32(out, b.pos); append_i32(out, b.mtp_pos); append_i64(out, b.prev1); append_i64(out, b.prev2);
+    const uint8_t* p = (const uint8_t*)b.data.data();
+    out.insert(out.end(), p, p + b.data.size() * sizeof(float));
+#ifdef Q4_GPU_FULL
+    append_i32(out, b.qsa_max_ctx); append_i32(out, b.qsa_idx_dim); append_i32(out, b.qsa_kpool);
+    append_f32s(out, b.qsa_raw);
+    append_f32s(out, b.qsa_pool);
+#endif
+}
+
+static bool state_blob_deserialize(const std::vector<uint8_t>& in, StateBlob& b) {
+    size_t off = 0;
+    auto rd_u64 = [&in, &off](uint64_t& v) -> bool {
+        if (off + 8 > in.size()) return false;
+        v = 0; for (int i = 0; i < 8; ++i) v |= (uint64_t)in[off + i] << (i * 8);
+        off += 8; return true;
+    };
+    auto rd_i32 = [&in, &off](int32_t& v) -> bool {
+        uint32_t u = 0;
+        if (off + 4 > in.size()) return false;
+        for (int i = 0; i < 4; ++i) u |= (uint32_t)in[off + i] << (i * 8);
+        off += 4; memcpy(&v, &u, 4); return true;
+    };
+    auto rd_i64 = [&rd_u64](int64_t& v) -> bool {
+        uint64_t u = 0;
+        if (!rd_u64(u)) return false;
+        memcpy(&v, &u, 8); return true;
+    };
+    auto rd_f32s = [&in, &off, &rd_u64](std::vector<float>& v) -> bool {
+        uint64_t n = 0;
+        if (!rd_u64(n)) return false;
+        if (off + n * sizeof(float) > in.size()) return false;
+        v.resize((size_t)n);
+        if (n) memcpy(v.data(), in.data() + off, (size_t)n * sizeof(float));
+        off += (size_t)n * sizeof(float);
+        return true;
+    };
+    uint64_t n = 0;
+    if (!rd_u64(n)) return false;
+    if (off + n * sizeof(float) > in.size()) return false;
+    b.data.resize((size_t)n);
+    if (n) memcpy(b.data.data(), in.data() + off, (size_t)n * sizeof(float));
+    off += (size_t)n * sizeof(float);
+    int32_t pos_val = 0, mtp_val = 0;
+    int64_t prev1_val = 0, prev2_val = 0;
+    if (!rd_i32(pos_val) || !rd_i32(mtp_val) || !rd_i64(prev1_val) || !rd_i64(prev2_val)) return false;
+    b.pos = pos_val; b.mtp_pos = mtp_val; b.prev1 = prev1_val; b.prev2 = prev2_val;
+#ifdef Q4_GPU_FULL
+    if (!rd_i32(b.qsa_max_ctx) || !rd_i32(b.qsa_idx_dim) || !rd_i32(b.qsa_kpool)) return false;
+    if (!rd_f32s(b.qsa_raw) || !rd_f32s(b.qsa_pool)) return false;
+#endif
+    return true;
+}
 
 // ---------- parametri di campionamento ----------
 struct Sampling {
@@ -328,7 +408,7 @@ static void dump_q4_env() {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "uso: %s <shard1.gguf> [--ctx 2048] [--gpu | --gpu-full [--expert-vram-pct P] [--expert-list FILE] [--kv-host] [--kv-q8] [--dense-on-ram] | --mmap] [--mtp] [--graph] [--fuse]\n", argv[0]); return 2; }
+    if (argc < 2) { fprintf(stderr, "uso: %s <shard1.gguf> [--ctx 2048] [--gpu | --gpu-full [--expert-vram-pct P] [--expert-list FILE] [--kv-host] [--kv-q8] [--dense-on-ram] | --mmap] [--mtp] [--graph] [--fuse] [--adaptive-conf FILE]\n", argv[0]); return 2; }
     std::string path = argv[1];
     int ctx = 2048;
     bool gpu = false;
@@ -339,6 +419,7 @@ int main(int argc, char** argv) {
     bool mmap = false;
     double evram = -1.0;
     std::string expert_list;
+    std::string adaptive_conf_path;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--ctx" && i + 1 < argc) ctx = atoi(argv[++i]);
@@ -355,6 +436,7 @@ int main(int argc, char** argv) {
         else if (a == "--mmap") mmap = true;
         else if (a == "--expert-vram-pct" && i + 1 < argc) evram = atof(argv[++i]);
         else if (a == "--expert-list" && i + 1 < argc) expert_list = argv[++i];
+        else if (a == "--adaptive-conf" && i + 1 < argc) adaptive_conf_path = argv[++i];
     }
     // --mmap: push the WHOLE model in VRAM with ONE bulk transfer (fastest load). Implies --gpu-full.
     if (mmap) gpu_full = true;
@@ -363,6 +445,59 @@ int main(int argc, char** argv) {
 
     // Log completo della configurazione env (dopo i setenv dei flag CLI): una riga per variabile.
     dump_q4_env();
+
+    // --- Adaptive Runtime integration ---
+    // Load adaptive config from file or use defaults
+    AdaptiveConfig adaptive_cfg;
+    std::string adaptive_conf_file = adaptive_conf_path;
+    if (adaptive_conf_file.empty()) {
+        const char* env_conf = getenv("Q4_ADAPTIVE_CONF");
+        if (env_conf) adaptive_conf_file = env_conf;
+        else {
+            // Try default locations
+            const char* defaults[] = {"adaptive_runtime.conf", "src/adaptive_runtime/adaptive_runtime.conf"};
+            for (const char* p : defaults) {
+                std::ifstream test(p);
+                if (test.good()) { adaptive_conf_file = p; break; }
+            }
+        }
+    }
+    
+    bool adaptive_enabled = false;
+    if (!adaptive_conf_file.empty()) {
+        std::ifstream test(adaptive_conf_file);
+        if (test.good()) {
+            adaptive_cfg = AdaptiveConfig::load_ini(adaptive_conf_file);
+            adaptive_enabled = adaptive_cfg.enabled;
+            fprintf(stderr, "[adaptive] loaded config from %s (enabled=%d, observe_only=%d)\n",
+                    adaptive_conf_file.c_str(), adaptive_enabled ? 1 : 0, adaptive_cfg.observe_only ? 1 : 0);
+        }
+    }
+    
+    // Environment variable override
+    const char* adaptive_env = getenv("Q4_ADAPTIVE");
+    if (adaptive_env) {
+        adaptive_enabled = (atoi(adaptive_env) != 0);
+        fprintf(stderr, "[adaptive] Q4_ADAPTIVE=%s override: enabled=%d\n", adaptive_env, adaptive_enabled ? 1 : 0);
+    }
+    
+    // Hardware profiling
+    HardwareProfile hw_profile;
+    if (adaptive_enabled) {
+        hw_profile = HardwareProfiler::probe();
+        fprintf(stderr, "[adaptive] hardware: %s %s, RAM: %.1f GB, CPUs: %u\n",
+                hw_profile.os.c_str(), hw_profile.arch.c_str(),
+                hw_profile.ram_total_bytes / 1e9, hw_profile.logical_cpus);
+        fprintf(stderr, "[adaptive] fingerprint: %s\n", hw_profile.fingerprint.c_str());
+    }
+    
+    // Initialize adaptive runtime
+    std::unique_ptr<AdaptiveRuntime> adaptive_rt;
+    if (adaptive_enabled) {
+        adaptive_rt.reset(new AdaptiveRuntime(adaptive_cfg));
+        fprintf(stderr, "[adaptive] runtime initialized (pcie_adaptive=%d, expert_pct=%u, checkpoint_pct=%u)\n",
+                adaptive_cfg.pcie_adaptive ? 1 : 0, adaptive_cfg.expert_pct, adaptive_cfg.checkpoint_pct);
+    }
 
     GGUFFile* g = nullptr;
     try {
@@ -381,6 +516,36 @@ int main(int argc, char** argv) {
         if (gpu) { register_gpu_matvec(); }
         Engine fw(m, ctx, gpu_full, evram, expert_list, kv_host, kv_q8, mmap);
         if (gpu_full) fw.print_gpu_stats(stderr);
+
+        // --- Adaptive memory planning (GPU only) ---
+        std::unique_ptr<MemoryPlan> mem_plan;
+        if (adaptive_enabled && gpu_full && adaptive_rt) {
+            MemorySnapshot snapshot;
+            size_t pinned = 0, freeb = 0, total = 0;
+            gpu_stats(&pinned, &freeb, &total);
+            snapshot.vram_total = total;
+            snapshot.vram_free = freeb;
+            snapshot.vram_process_used = total - freeb;
+            snapshot.ram_available = hw_profile.ram_available_bytes;
+            
+            // Get current GPU memory usage from engine stats
+            Engine::EngineStats stats = fw.stats();
+            snapshot.dense_weights = (uint64_t)(stats.dense_vram_gb * 1e9);
+            snapshot.experts_resident = (uint64_t)(stats.expert_vram_gb * 1e9);
+            snapshot.kv_bytes = (uint64_t)((stats.kv_host_gb + stats.kv_q8_gb) * 1e9);
+            
+            MemoryRequest request;
+            request.desired_experts_vram = snapshot.experts_resident;
+            request.desired_kv_vram = snapshot.kv_bytes;
+            request.desired_checkpoint_pinned = adaptive_cfg.pinned_budget_mb * 1024 * 1024;
+            
+            MemoryPlan plan = adaptive_rt->plan(snapshot, request);
+            mem_plan.reset(new MemoryPlan(plan));
+            
+            fprintf(stderr, "[adaptive] memory plan: %s\n", mem_plan->explanation.c_str());
+            fprintf(stderr, "[adaptive] expert_vram_budget=%.1f MB, kv_vram_budget=%.1f MB, checkpoint_pinned_budget=%.1f MB\n",
+                    mem_plan->expert_vram_budget / 1e6, mem_plan->kv_vram_budget / 1e6, mem_plan->checkpoint_pinned_budget / 1e6);
+        }
 
         // --- expert promotion tracking (runtime rebalance) ---
         // Count expert usage per layer per expert via on_route hook. After every Q4_PROMOTE_EVERY
@@ -441,7 +606,18 @@ int main(int argc, char** argv) {
         const char* ck_e1 = getenv("Q4_CKPT_EVERY");
         const char* ck_e2 = getenv("Q4_CKPT_MB");
         const int ck_every = ck_e1 ? atoi(ck_e1) : 2048;
-        const size_t ck_budget = (size_t)((ck_e2 ? atof(ck_e2) : 2048.0) * 1048576.0);
+        size_t ck_budget = (size_t)((ck_e2 ? atof(ck_e2) : 2048.0) * 1048576.0);
+        
+        // Adaptive runtime: use memory plan to cap checkpoint budget if available
+        if (adaptive_enabled && mem_plan && adaptive_cfg.checkpoint_host) {
+            size_t adaptive_budget = (size_t)mem_plan->checkpoint_pinned_budget;
+            if (adaptive_budget > 0 && adaptive_budget < ck_budget) {
+                fprintf(stderr, "[adaptive] checkpoint budget capped by memory plan: %.1f MB -> %.1f MB\n",
+                        ck_budget / 1048576.0, adaptive_budget / 1048576.0);
+                ck_budget = adaptive_budget;
+            }
+        }
+        
         const size_t ck_base_bytes = fw.state_bytes();
         const bool ck_on = ck_every > 0 && ck_base_bytes > 0 && ck_budget > 0;
 
@@ -463,11 +639,37 @@ int main(int argc, char** argv) {
             return sizeof(Ckpt) + b.data.capacity() * sizeof(float);
         };
 
+        // Adaptive runtime: checkpoint persistence path (if enabled)
+        std::string ckpt_persist_path;
+        if (adaptive_enabled && adaptive_cfg.persist && adaptive_cfg.checkpoint_host) {
+            const char* ckpt_file_env = getenv("Q4_CKPT_FILE");
+            if (ckpt_file_env && ckpt_file_env[0]) {
+                ckpt_persist_path = ckpt_file_env;
+            } else {
+                ckpt_persist_path = "q4_checkpoint.ckpt";
+            }
+            fprintf(stderr, "[adaptive] checkpoint persistence enabled: %s\n", ckpt_persist_path.c_str());
+        }
+
         auto ck_save = [&](int at) {
             if (!ck_on) return;
 
             for (const Ckpt& c : ckpts)
                 if (c.pos == at) return;
+
+            // Adaptive runtime: PCIe admission control for the D2H state transfer.
+            // observe_only: just account the transfer; otherwise reject when over quota.
+            if (adaptive_enabled && adaptive_rt && adaptive_cfg.pcie_adaptive && ck_base_bytes > 0) {
+                auto now_ms = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                bool admitted = adaptive_rt->pcie().try_admit(
+                    TransferDirection::D2H, TransferClass::Checkpoint,
+                    (uint64_t)ck_base_bytes, now_ms);
+                if (!admitted && !adaptive_cfg.observe_only) {
+                    fprintf(stderr, "[adaptive] ckpt pos=%d skipped: PCIe D2H quota exceeded\n", at);
+                    return;
+                }
+            }
 
             Ckpt c;
             c.pos = at;
@@ -508,6 +710,41 @@ int main(int argc, char** argv) {
 
             ckpts.push_back(std::move(c));
 
+            // Adaptive runtime: PCIe scheduler stats + checkpoint persistence
+            if (adaptive_enabled && adaptive_rt) {
+                auto now = std::chrono::steady_clock::now();
+                auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+                
+                // Log PCIe stats if adaptive mode is on
+                if (adaptive_cfg.pcie_adaptive) {
+                    auto stats = adaptive_rt->pcie().stats((uint64_t)ms);
+                    fprintf(stderr, "[adaptive] PCIe stats: h2d=%.1f MB, d2h=%.1f MB, rejected_h2d=%llu, rejected_d2h=%llu\n",
+                            stats.h2d_bytes / 1e6, stats.d2h_bytes / 1e6,
+                            (unsigned long long)stats.rejected_h2d, (unsigned long long)stats.rejected_d2h);
+                }
+                
+                // Persist checkpoint to disk if enabled
+                if (!ckpt_persist_path.empty() && adaptive_cfg.persist && adaptive_cfg.checkpoint_host) {
+                    std::vector<uint8_t> payload;
+                    state_blob_serialize(ckpts.back().b, payload);
+                    
+                    CheckpointMetadata meta;
+                    meta.model_id = path;  // Use model path as identifier
+                    meta.hardware_fingerprint = hw_profile.fingerprint;
+                    meta.state_schema = 1;
+                    meta.flags = CheckpointFlagModelState;
+                    meta.token_position = (uint64_t)at;
+                    
+                    std::string err;
+                    if (CheckpointManager::save(ckpt_persist_path, meta, payload.data(), payload.size(), &err)) {
+                        fprintf(stderr, "[adaptive] checkpoint persisted to %s (pos=%d, %.1f MB)\n",
+                                ckpt_persist_path.c_str(), at, payload.size() / 1e6);
+                    } else {
+                        fprintf(stderr, "[adaptive] checkpoint persist failed: %s\n", err.c_str());
+                    }
+                }
+            }
+
             fprintf(stderr,
                     "[ckpt] salvato pos=%d, %.1f MB, totale %.1f / %.1f MB (%zu snapshot)\n",
                     at,
@@ -521,7 +758,24 @@ int main(int argc, char** argv) {
         // con i checkpoint, Q4_BATCH_PREFILL=0 lo spegne.
         const char* bp_env = getenv("Q4_BATCH_PREFILL");
         const bool batch_pf = bp_env ? atoi(bp_env) != 0 : !ck_on;
+        
+        // Adaptive runtime: periodic PCIe stats logging
+        auto last_pcie_log = std::chrono::steady_clock::now();
+        const auto pcie_log_interval = std::chrono::milliseconds(adaptive_cfg.sample_interval_ms);
+        
         while (next_request(req_id, line)) {
+            // Adaptive runtime: periodic PCIe stats logging
+            if (adaptive_enabled && adaptive_rt && adaptive_cfg.pcie_adaptive) {
+                auto now = std::chrono::steady_clock::now();
+                if (now - last_pcie_log >= pcie_log_interval) {
+                    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+                    auto stats = adaptive_rt->pcie().stats((uint64_t)ms);
+                    fprintf(stderr, "[adaptive] PCIe stats: h2d=%.1f MB, d2h=%.1f MB, rejected_h2d=%llu, rejected_d2h=%llu\n",
+                            stats.h2d_bytes / 1e6, stats.d2h_bytes / 1e6,
+                            (unsigned long long)stats.rejected_h2d, (unsigned long long)stats.rejected_d2h);
+                    last_pcie_log = now;
+                }
+            }
             auto cancelled = [&]() { return g_cancel_upto.load() >= req_id; };
             std::string prompt; std::vector<int> ids; int max_tokens; double temperature; bool stream = false;
             Sampling sp;
@@ -770,6 +1024,17 @@ int main(int argc, char** argv) {
                 // Write updated used.q4exp
                 if (!expert_list_save(promote_path, elist))
                     fprintf(stderr, "[promote] WARN: cannot write %s\n", promote_path.c_str());
+                
+                // Adaptive runtime: log PCIe scheduler stats before rebalance
+                if (adaptive_enabled && adaptive_rt && adaptive_cfg.pcie_adaptive) {
+                    auto now = std::chrono::steady_clock::now();
+                    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+                    auto stats = adaptive_rt->pcie().stats((uint64_t)ms);
+                    fprintf(stderr, "[adaptive] PCIe stats before rebalance: h2d=%.1f MB, d2h=%.1f MB, rejected_h2d=%llu, rejected_d2h=%llu\n",
+                            stats.h2d_bytes / 1e6, stats.d2h_bytes / 1e6,
+                            (unsigned long long)stats.rejected_h2d, (unsigned long long)stats.rejected_d2h);
+                }
+                
                 // Rebalance: move most-used to VRAM, least-used to host pinned
                 fw.rebalance_experts(elist, exp_counts);
                 // Decay counts: halve to allow adaptation to new patterns

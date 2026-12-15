@@ -156,7 +156,8 @@ target_compile_options(q4adaptive PRIVATE
     -Wall -Wextra -Wpedantic
 )
 
-# Collega il runtime al server CUDA soltanto quando il target esiste
+# Collega il runtime al server CUDA e CPU
+target_link_libraries(q4_serve q4adaptive)
 if(Q4_CUDA)
     target_link_libraries(q4_serve_cuda q4adaptive)
 endif()

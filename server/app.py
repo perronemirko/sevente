@@ -158,6 +158,13 @@ def _start():
         _env["Q4_PROMOTE_EVERY"] = _PROMOTE_EVERY
         _env["Q4_PROMOTE_PATH"] = _PROMOTE_PATH
         _env["Q4_PREFILL_CHUNK"] = _PREFILL_CHUNK
+        # Adaptive runtime configuration
+        _ADAPTIVE_CONF = os.environ.get("Q4_ADAPTIVE_CONF", "")
+        if _ADAPTIVE_CONF:
+            _env["Q4_ADAPTIVE_CONF"] = _ADAPTIVE_CONF
+        _ADAPTIVE = os.environ.get("Q4_ADAPTIVE", "")
+        if _ADAPTIVE:
+            _env["Q4_ADAPTIVE"] = _ADAPTIVE
         _proc = subprocess.Popen(args, stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=err,
                                  bufsize=1, encoding="utf-8", errors="replace",

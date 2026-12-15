@@ -23,7 +23,7 @@ q4core: gguf / model / dequant / ops / tokenizer   ops_cuda.cu (matvec + cache V
 
 - **`src/engine.h`** — stessa interfaccia (`step`, `prefill`, `mtp_step`, `save_state/restore_state`) per CPU e GPU-full; usato da `run_cpu` e `q4_serve`.
 - **`src/CUDA/`** — forward GPU residente diviso in 4 TU (vedi `plans/forward-cuda-split.md`): `forward_cuda_kernels.cu` (kernel namespace `gk`), `forward_cuda_orchestration.cu` (metodi `Impl`), `forward_cuda_prefill.cu` (prefill batched), `forward_cuda.cu` (thin: ctor/step/MTP).
-- **`src/adaptive_runtime/`** — libreria `q4adaptive` (C++17, indipendente da CUDA): profiler hardware, memory planner, scheduler PCIe, checkpoint manager; configurata da `adaptive_runtime.conf`, linkata in `q4_serve_cuda`.
+- **`src/adaptive_runtime/`** — libreria `q4adaptive` (C++17, indipendente da CUDA): profiler hardware, memory planner, scheduler PCIe, checkpoint manager; configurata da `adaptive_runtime.conf`, linkata in `q4_serve` e `q4_serve_cuda`. Integrata nel daemon: config + hardware profile + memory plan + admission control PCIe sui checkpoint + persistenza checkpoint su disco (vedi sezione "Adaptive runtime").
 - **`server/app.py`** — proxy FastAPI OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`); fa spawn del daemon e fa da ponte HTTP <-> JSON-lines. Tutta la config via env `Q4_*` (vedi tabella sotto).
 - **`tools/q4_serve.cpp`** — daemon del motore: JSON-lines su stdin/stdout, sampling (top_k/top_p/min_p/penalties), cancel, streaming, MTP, expert promotion runtime.
 
@@ -44,9 +44,9 @@ q4core: gguf / model / dequant / ops / tokenizer   ops_cuda.cu (matvec + cache V
 | QSA indexer (stage 1) | kerneli CUDA `k_idx_q`/`k_idx_pool`/`k_idx_score` (`Q4_QSA=1`) + oracolo CPU `qsa_indexer`; test = score CPU==GPU (3.1e-6) | side path: attention e' mai densa, ctx <= 2048 unchanged |
 | `src/engine.h` | adattatore CPU / GPU-full per `run_cpu` e `q4_serve` | |
 | `src/expert_list.h` | lista binaria per-layer degli esperti realmente usati (formato `Q4EXPL`), letta da GpuForward all'avvio | |
-| `src/adaptive_runtime/` | profiler HW + memory planner + PCIe scheduler + checkpoint manager (`q4adaptive`, C++17) | testato (`tests/test_adaptive_runtime.cpp`) |
+| `src/adaptive_runtime/` | profiler HW + memory planner + PCIe scheduler + checkpoint manager (`q4adaptive`, C++17); integrato nel daemon (config, memory plan, PCIe admission, checkpoint su disco) | testato (`tests/test_adaptive_runtime.cpp`) + integrato in `q4_serve` |
 | `tools/run_cpu.cpp` | inferenza su `--prompt` text (via tokenizer) o id (`--ids`); `--detok`, `--trace`, `--gpu`, `--gpu-full`, `--mtp` | coherent sentence sul GGUF reale |
-| `tools/q4_serve.cpp` | daemon JSON-lines: sampling, cancel, streaming, MTP, expert promotion runtime (`Q4_PROMOTE_EVERY`) | |
+| `tools/q4_serve.cpp` | daemon JSON-lines: sampling, cancel, streaming, MTP, expert promotion runtime (`Q4_PROMOTE_EVERY`), adaptive runtime (memory plan, PCIe scheduler, checkpoint persistence) | |
 | `tools/q4_experts.cpp` | calibrazione: produce `used.q4exp` (esperti usati per layer) dai prompt di `calib.txt` | |
 | `tests/gen_mini_model.py` + `tests/test_forward.cpp` | mini-modello GGUF casuale + riferimento numpy indipendente | |
 | `ref/FORMULE.md` | formule del forward lette da `qwen4exp.cpp` di llama.cpp | da confermare numericamente |
@@ -201,6 +201,27 @@ supera il limite per-block CUDA oltre). MTP su GPU-full solo con `Q4_MTP_GPU=1`.
 - `Q4_KV_Q8=1`: KV cache quantizzata Q8 per segment (head_dim): 1 float scale + int8 per elemento, ~3.7x meno memoria, errore trascurabile. Funziona su CPU e GPU.
 - `Q4_MMAP=1` (`--mmap`): tutto il modello in VRAM con UN bulk `cudaMemcpyAsync` dopo `cudaHostRegister` del GGUF mappato: load piu' veloce, bypassa expert-list/budget; implica `--gpu-full`, MTP spento.
 
+## Adaptive runtime (memory plan + PCIe scheduler + checkpoint persistence)
+
+`src/adaptive_runtime/` (lib `q4adaptive`, C++17) è integrata nel daemon `q4_serve`/`q4_serve_cuda`:
+- **Config**: `AdaptiveConfig::load_ini` legge `src/adaptive_runtime/adaptive_runtime.conf` (o `--adaptive-conf FILE` / `Q4_ADAPTIVE_CONF`); override globale con `Q4_ADAPTIVE=0|1`.
+- **Hardware profiler**: `HardwareProfiler::probe()` logga OS/arch/RAM/CPU + fingerprint all'avvio.
+- **Memory planner**: a startup (solo `--gpu-full`) costruisce un `MemorySnapshot` da `gpu_stats()` + `Engine::stats()` e calcola il piano (`MemoryPlanner::make_plan`): budget expert VRAM, KV e checkpoint pinned; il budget checkpoint (`checkpoint_pinned_budget`) limita `Q4_CKPT_MB`.
+- **PCIe scheduler**: admission control D2H sui checkpoint (`PcieScheduler::try_admit`, classe `Checkpoint`); in `observe_only=1` (default) logga le statistiche senza rifiutare. Log periodico ogni `sample_interval_ms`.
+- **Checkpoint persistence**: con `persist=1` + `checkpoint_host=1` l'ultimo checkpoint ricorrente (`StateBlob`) è salvato su disco via `CheckpointManager` (scrittura atomica + CRC32, metadata: model_id + fingerprint hardware + token position). Percorso: `Q4_CKPT_FILE` (default `q4_checkpoint.ckpt`).
+
+```bash
+# config custom
+Q4_ADAPTIVE=1 Q4_ADAPTIVE_CONF=src/adaptive_runtime/adaptive_runtime.conf \
+Q4_CKPT_FILE=/tmp/q4_ckpt.ckpt \
+./build_cuda/q4_serve_cuda models/.../...-00001-of-00002.gguf --gpu-full
+# log atteso su stderr:
+#   [adaptive] loaded config from ... (enabled=1, observe_only=1)
+#   [adaptive] hardware: Linux x86_64, RAM: ... GB, CPUs: ...
+#   [adaptive] memory plan: VRAM free: ...; expert budget: ...; checkpoint budget: ...
+#   [adaptive] PCIe stats: h2d=... MB, d2h=... MB, rejected_h2d=..., rejected_d2h=...
+```
+
 ## QSA indexer (stage 1: raw key + pooled key + score)
 The QSA indexer selects blocks of `compress_ratio`=`kpool`=4 tokens (max `top_k/kpool`=512 blocks + the
 incomplete tail). For context <= 2048 the selection covers everything, so DENSE attention is equivalent
@@ -290,7 +311,10 @@ NOTE: chat template `` role\n...`` e' un fallback; se il GGUF porta `tokenizer.c
 | `Q4_PREFILL_BLOCK` | `4 × Q4_PREFILL_CHUNK` | block of token per prefill launch in the serve loop |
 | `Q4_BATCH_PREFILL` | `!Q4_CKPT_EVERY` | batched prefill in serve; forced on only if checkpoints off |
 | `Q4_CKPT_EVERY` | `2048` | checkpoint del state recurrent (DeltaNet) in host RAM every N token (`0` = off) |
-| `Q4_CKPT_MB` | `2048` | budget RAM (MB) for the checkpoints |
+| `Q4_CKPT_MB` | `2048` | budget RAM (MB) for the checkpoints (capped da `adaptive_runtime.conf` se adaptive attivo) |
+| `Q4_ADAPTIVE` | — | `1`/`0`: override on/off dell'adaptive runtime (config da `Q4_ADAPTIVE_CONF` o default) |
+| `Q4_ADAPTIVE_CONF` | `adaptive_runtime.conf` | path del config INI dell'adaptive runtime |
+| `Q4_CKPT_FILE` | `q4_checkpoint.ckpt` | dove persistere l'ultimo checkpoint su disco (adaptive `persist=1`) |
 | `Q4_NL_THRESH` | `16` | units per riga under which use a partial warp in matvec (`1<<30` = always full warp) |
 | `Q4_MV_MINBLK` | `0` | minimum number of blocks for a matvec; shrink block until grid has >= this |
 | `Q4_NANCHECK` | `0` | after every block check CUDA error, NaN/Inf and all-zero output (slow, debug only) |

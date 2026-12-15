@@ -130,6 +130,28 @@ public:
 #endif
     }
 
+    // Snapshot of the GPU memory layout (expert/KV/dense VRAM split). Zeroed on the CPU path.
+    struct EngineStats {
+        int layers_resident = 0, layers_spilled = 0;
+        int n_layer = 0, n_expert = 0;
+        double expert_vram_gb = 0, expert_pinned_gb = 0, dense_vram_gb = 0, kv_host_gb = 0, kv_q8_gb = 0;
+        bool kv_q8 = false;
+    };
+    EngineStats stats() const {
+        EngineStats s;
+#ifdef Q4_GPU_FULL
+        if (gpu_) {
+            const GpuForward::Stats g = gpu_->stats();
+            s.layers_resident = g.layers_resident; s.layers_spilled = g.layers_spilled;
+            s.n_layer = g.n_layer; s.n_expert = g.n_expert;
+            s.expert_vram_gb = g.expert_vram_gb; s.expert_pinned_gb = g.expert_pinned_gb;
+            s.dense_vram_gb = g.dense_vram_gb; s.kv_host_gb = g.kv_host_gb;
+            s.kv_q8_gb = g.kv_q8_gb; s.kv_q8 = g.kv_q8;
+        }
+#endif
+        return s;
+    }
+
     void print_gpu_stats(FILE* f) const {
 #ifdef Q4_GPU_FULL
         if (gpu_) {
