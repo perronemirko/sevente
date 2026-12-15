@@ -38,7 +38,7 @@ struct GpuForward::Impl {
     int n_res = 0, n_spill = 0;
     bool kv_host = false;   // KV cache (kcache/vcache) in host pinned RAM (zero-copy) statt VRAM
     bool kv_q8 = false;     // KV cache quantizzato Q8 per segment (head_dim): 1 float scale + int8 per element
-    double expert_vram_gb = -1.0;  // stored for runtime rebalance
+    double expert_vram_pct = -1.0;  // % of total VRAM for experts (<0 = auto free-margin); stored for runtime rebalance
     int kv_seg = 0;         // byte di un segment = head_dim + 4
     std::vector<uint8_t*> kq8, vq8;   // per layer full: [max_ctx * n_head_kv * kv_seg]
     // QSA indexer caches (only for full-attention layers):

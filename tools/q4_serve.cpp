@@ -280,7 +280,7 @@ static bool next_request(long& id, std::string& line) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "uso: %s <shard1.gguf> [--ctx 2048] [--gpu | --gpu-full [--expert-vram-gb X] [--expert-list FILE] [--kv-host] [--kv-q8] [--dense-on-ram] | --mmap] [--mtp] [--graph] [--fuse]\n", argv[0]); return 2; }
+    if (argc < 2) { fprintf(stderr, "uso: %s <shard1.gguf> [--ctx 2048] [--gpu | --gpu-full [--expert-vram-pct P] [--expert-list FILE] [--kv-host] [--kv-q8] [--dense-on-ram] | --mmap] [--mtp] [--graph] [--fuse]\n", argv[0]); return 2; }
     std::string path = argv[1];
     int ctx = 2048;
     bool gpu = false;
@@ -305,7 +305,7 @@ int main(int argc, char** argv) {
         else if (a == "--kv-q8") kv_q8 = true;
         else if (a == "--dense-on-ram") setenv("Q4_DENSE_ON_RAM", "1", 1); // lae lae pesi densi in host pinned RAM (zero-copy via PCIe) statt VRAM: free VRAM, pay PCIe per access
         else if (a == "--mmap") mmap = true;
-        else if (a == "--expert-vram-gb" && i + 1 < argc) evram = atof(argv[++i]);
+        else if (a == "--expert-vram-pct" && i + 1 < argc) evram = atof(argv[++i]);
         else if (a == "--expert-list" && i + 1 < argc) expert_list = argv[++i];
     }
     // --mmap: push the WHOLE model in VRAM with ONE bulk transfer (fastest load). Implies --gpu-full.

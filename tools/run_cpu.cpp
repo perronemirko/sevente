@@ -47,7 +47,7 @@ int main(int argc, char** argv) {
         else if (a == "--detok") detok = true;
         else if (a == "--gpu") gpu = true;
         else if (a == "--gpu-full") gpu_full = true;
-        else if (a == "--expert-vram-gb" && i + 1 < argc) evram = atof(argv[++i]);
+        else if (a == "--expert-vram-pct" && i + 1 < argc) evram = atof(argv[++i]);
         else if (a == "--debug") debug = true;
         else { fprintf(stderr, "argomento sconosciuto: %s\n", a.c_str()); return 2; }
     }

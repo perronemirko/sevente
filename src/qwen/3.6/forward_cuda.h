@@ -21,9 +21,9 @@ namespace q4 {
 
 class Q36GpuForward {
 public:
-    // max_ctx: contexto massimo (default 2048). expert_vram_gb/expert_list/kv_host/kv_q8/bulk_vram are
+    // max_ctx: maximum context (default 2048). expert_vram_pct/expert_list/kv_host/kv_q8/bulk_vram are
     // accepted for interface compatibility but ignored: this path uploads the whole model to VRAM.
-    Q36GpuForward(const Model& m, int max_ctx = 2048, double expert_vram_gb = -1.0, const std::string& expert_list = std::string(), bool kv_host = false, bool kv_q8 = false, bool bulk_vram = false);
+    Q36GpuForward(const Model& m, int max_ctx = 2048, double expert_vram_pct = -1.0, const std::string& expert_list = std::string(), bool kv_host = false, bool kv_q8 = false, bool bulk_vram = false);
     ~Q36GpuForward();
     Q36GpuForward(const Q36GpuForward&) = delete;
     Q36GpuForward& operator=(const Q36GpuForward&) = delete;

@@ -21,7 +21,7 @@ EXPERT_LIST="$ROOT/used.q4exp"
 CTX=2048
 MAX_TOKENS=512
 TEMPERATURE=0.5
-EXPERT_VRAM_GB=""
+EXPERT_VRAM_PCT=""
 MMAP=0
 TEMPLATE="chatml"
 HISTORY_TURNS=6
@@ -35,7 +35,7 @@ Uso: $(basename "$0") [opzioni]
   --ctx N                Contesto 1..2048 (default: 2048)
   --tokens N             Token massimi (default: 512)
   --temperature T        Temperatura (default: 0.5)
-  --expert-vram-gb N      Budget VRAM esperti, se supportato
+  --expert-vram-pct P     Budget VRAM experts, percent of total VRAM (se supportato)
   --mmap                 Usa --mmap (non usa expert-list)
   --template chatml|plain Formato prompt (default: chatml)
   -h, --help             Aiuto
@@ -53,7 +53,7 @@ while (($#)); do
     --ctx) CTX="${2:?Manca valore per --ctx}"; shift 2 ;;
     --tokens) MAX_TOKENS="${2:?Manca valore per --tokens}"; shift 2 ;;
     --temperature) TEMPERATURE="${2:?Manca valore per --temperature}"; shift 2 ;;
-    --expert-vram-gb) EXPERT_VRAM_GB="${2:?Manca valore per --expert-vram-gb}"; shift 2 ;;
+    --expert-vram-pct) EXPERT_VRAM_PCT="${2:?Manca valore per --expert-vram-pct}"; shift 2 ;;
     --mmap) MMAP=1; shift ;;
     --template) TEMPLATE="${2:?Manca valore per --template}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -87,7 +87,7 @@ if ((MMAP)); then
   SERVER_ARGS+=(--mmap)
 else
   SERVER_ARGS+=(--gpu-full --expert-list "$EXPERT_LIST")
-  [[ -n "$EXPERT_VRAM_GB" ]] && SERVER_ARGS+=(--expert-vram-gb "$EXPERT_VRAM_GB")
+  [[ -n "$EXPERT_VRAM_PCT" ]] && SERVER_ARGS+=(--expert-vram-pct "$EXPERT_VRAM_PCT")
 fi
 
 if [[ -t 1 ]]; then

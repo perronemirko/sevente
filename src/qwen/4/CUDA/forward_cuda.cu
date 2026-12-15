@@ -22,9 +22,9 @@
 #include "forward_cuda_impl.h"
 namespace q4 {
 // ---------------------------------------------------------------------- costruttore
-GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const std::string& expert_list, bool kv_host, bool kv_q8, bool bulk_vram) : p_(new Impl(m, max_ctx, kv_host, kv_q8, bulk_vram)) {
+GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_pct, const std::string& expert_list, bool kv_host, bool kv_q8, bool bulk_vram) : p_(new Impl(m, max_ctx, kv_host, kv_q8, bulk_vram)) {
     Impl& I = *p_;
-    I.expert_vram_gb = expert_vram_gb;
+    I.expert_vram_pct = expert_vram_pct;
     const Hparams& h = I.h;
     try {
         // --- bulk-upload --mmap: ONE cudaMemcpyAsync of the whole GGUF into a single device buffer,
@@ -272,11 +272,18 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
 
         // --- esperti: i primi layer in VRAM, gli altri in host pinned+mappato (letti via PCIe)
         size_t budget;
-        if (expert_vram_gb >= 0) {
-            budget = (size_t)(expert_vram_gb * 1e9);
-        } else {
-            size_t f = 0, t = 0;
-            dfree_info(&f, &t);
+        size_t f = 0, t = 0;
+        dfree_info(&f, &t);
+        // PCT semantics: expert_vram_pct = percent of TOTAL device VRAM for the experts.
+        // The share is then capped by free VRAM minus margin (same margin as the auto path),
+        // so an over-request is safe and never OOMs.
+        const bool pct_mode = expert_vram_pct >= 0.0;
+        size_t share = 0;
+        if (pct_mode) {
+            double p = expert_vram_pct > 100.0 ? 100.0 : expert_vram_pct;
+            share = (size_t)((double)t * p / 100.0);
+        }
+        {
             // margine lasciato libero DOPO gli esperti (contesto, moduli, display); override: Q4_VRAM_MARGIN_MB
             const char* env = getenv("Q4_VRAM_MARGIN_MB");
             size_t margin = (size_t)(env ? atoi(env) : 256) << 20;
@@ -288,7 +295,8 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_gb, const
                 const size_t gm = (size_t)(genv ? atoi(genv) : 1024) << 20;
                 if (margin < gm) margin = gm;
             }
-            budget = f > margin ? f - margin : 0;
+            size_t avail = f > margin ? f - margin : 0;
+            budget = pct_mode ? (share < avail ? share : avail) : avail;
         }
         // If a calibration list is given, promote in VRAM ONLY the experts actually used; the rest
         // stay in host pinned (zero-copy via PCIe). Without a list, want = all (layer fallback).
@@ -403,11 +411,16 @@ void GpuForward::rebalance_experts(const ExpertList& elist, const std::vector<st
     const int NLm = NL + (I.mtp_on ? 1 : 0);
     // recompute budget
     size_t budget;
-    if (I.expert_vram_gb >= 0) {
-        budget = (size_t)(I.expert_vram_gb * 1e9);
-    } else {
-        size_t f = 0, t = 0;
-        dfree_info(&f, &t);
+    size_t f = 0, t = 0;
+    dfree_info(&f, &t);
+    // PCT semantics: percent of TOTAL device VRAM for the experts, capped by free-minus-margin.
+    const bool pct_mode = I.expert_vram_pct >= 0.0;
+    size_t share = 0;
+    if (pct_mode) {
+        double p = I.expert_vram_pct > 100.0 ? 100.0 : I.expert_vram_pct;
+        share = (size_t)((double)t * p / 100.0);
+    }
+    {
         const char* env = getenv("Q4_VRAM_MARGIN_MB");
         size_t margin = (size_t)(env ? atoi(env) : 256) << 20;
         if (I.graph_on) {
@@ -415,7 +428,8 @@ void GpuForward::rebalance_experts(const ExpertList& elist, const std::vector<st
             const size_t gm = (size_t)(genv ? atoi(genv) : 1024) << 20;
             if (margin < gm) margin = gm;
         }
-        budget = f > margin ? f - margin : 0;
+        size_t avail = f > margin ? f - margin : 0;
+        budget = pct_mode ? (share < avail ? share : avail) : avail;
     }
     // subtract non-expert device usage already accounted (dense weights, states, etc.)
     // The constructor budget was computed BEFORE expert allocation, so we use the same formula.

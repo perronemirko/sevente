@@ -9,7 +9,7 @@
 #   Run:  uvicorn server.app:app --host 0.0.0.0 --port 8000
 #   Env:  Q4_MODEL=/path/to/shard1.gguf  Q4_SERVE_BIN=./build/q4_serve  Q4_GPU=0
 #   Env:  Q4_CTX=2048  Q4_MODEL_ID=q4  Q4_LOG=engine.log  Q4_MTP=1
-#   Env:  Q4_EXPERT_LIST=used.q4exp  Q4_EXPERT_VRAM_GB=10  (only with Q4_GPU=1 / --gpu-full:
+#   Env:  Q4_EXPERT_LIST=used.q4exp  Q4_EXPERT_VRAM_PCT=70  (only with Q4_GPU=1 / --gpu-full:
 #         promote in VRAM only the experts from the calibration list; optional VRAM cap in GB)
 #   Env:  Q4_PROMOTE_EVERY=4096  (runtime expert promotion: after every N tokens served, rebalance
 #         experts between VRAM and host pinned RAM by usage count; writes updated used.q4exp.
@@ -67,7 +67,7 @@ else:
 _KEEP_THINK = os.environ.get("Q4_KEEP_THINK", "1") == "1"
 _RAW = OrderedDict()          # (contenuto, tool_calls) -> turno assistant ESATTO come generato (stessi token del daemon)
 _EXPERT_LIST = os.environ.get("Q4_EXPERT_LIST", "")
-_EXPERT_VRAM_GB = os.environ.get("Q4_EXPERT_VRAM_GB", "")
+_EXPERT_VRAM_PCT = os.environ.get("Q4_EXPERT_VRAM_PCT", "")
 _PROMOTE_EVERY = os.environ.get("Q4_PROMOTE_EVERY", "0")
 _PROMOTE_PATH = os.environ.get("Q4_PROMOTE_PATH", "used.q4exp")
 _KV_HOST = os.environ.get("Q4_KV_HOST", "0") == "1"
@@ -119,8 +119,8 @@ def _start():
             args.append("--gpu-full")
             if _EXPERT_LIST:
                 args += ["--expert-list", _EXPERT_LIST]
-            if _EXPERT_VRAM_GB:
-                args += ["--expert-vram-gb", _EXPERT_VRAM_GB]
+            if _EXPERT_VRAM_PCT:
+                args += ["--expert-vram-pct", _EXPERT_VRAM_PCT]
             if _KV_HOST:
                 args.append("--kv-host")
             if _DENSE_ON_RAM:

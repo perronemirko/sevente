@@ -119,7 +119,7 @@ echo "-- [2/3] CALIBRATE experts list (q4_experts) --"
 ARCH="$(python3 tools/gguf_dump.py "$MODEL" 2>/dev/null | grep -m1 'general.architecture' | awk '{print $NF}')"
 if [ "$ARCH" = "qwen35moe" ]; then
   echo "arch=qwen35moe (Qwen3.6): skip calibrazione esperti (forward all-in-VRAM, niente host-spill)"
-  unset Q4_EXPERT_LIST Q4_EXPERT_VRAM_GB Q4_PROMOTE_EVERY
+  unset Q4_EXPERT_LIST Q4_EXPERT_VRAM_PCT Q4_PROMOTE_EVERY
   # Tool di debug one-shot (niente riuso/ckpt/MTP/streaming) per isolare bug del forward:
   echo "debug tool: ./build_cuda/q4_serve_q36 $MODEL --ctx $CTX --max 64 --temp 0.7 \"prompt\""
 else

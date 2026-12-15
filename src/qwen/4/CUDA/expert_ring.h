@@ -34,6 +34,7 @@ inline cudaError_t cudaFreeHost(void* p) { free(p); return cudaSuccess; }
 inline cudaError_t cudaFree(void* p) { free(p); return cudaSuccess; }
 inline cudaError_t cudaMemcpy(void* d, const void* s, size_t n, int) { memcpy(d, s, n); return cudaSuccess; }
 inline cudaError_t cudaMemcpyAsync(void* d, const void* s, size_t n, int, cudaStream_t) { memcpy(d, s, n); return cudaSuccess; }
+inline cudaError_t cudaMemGetInfo(size_t* f, size_t* t) { *f = *t = (size_t)64 << 30; return cudaSuccess; }
 #else
 #include <cuda_runtime.h>
 #endif
@@ -87,6 +88,30 @@ struct ExpertRing {
         budget_bytes = budget;
         n_experts = n_experts_;
         n_layers = n_layers_;
+
+        // VRAM check: lo ring allocate 'ring_slots' device slot di 'budget' byte.
+        // Querye realmente free VRAM and clamppa lo budget, less headroom for
+        // KV cache, CUDA graph e scratch. Without quest OOM crash cudaMalloc.
+        {
+            const uint64_t headroom_mb = 256ULL;
+            size_t vram_free = 0, vram_total = 0;
+            cudaError_t verr = cudaMemGetInfo(&vram_free, &vram_total);
+            if (verr == cudaSuccess && vram_free > 0) {
+                uint64_t headroom = headroom_mb << 20;
+                uint64_t usable = (vram_free > headroom) ? (uint64_t)(vram_free - headroom) : 0;
+                if (budget > usable) {
+                    budget = usable;
+                    budget_bytes = budget;
+                    fprintf(stderr,
+                        "[ring] VRAM check: free=%llu MB, clamp budget a %llu MB "
+                        "(headroom %llu MB, total %llu MB)\n",
+                        (unsigned long long)(vram_free >> 20),
+                        (unsigned long long)(budget >> 20),
+                        (unsigned long long)headroom_mb,
+                        (unsigned long long)(vram_total >> 20));
+                }
+            }
+        }
         
         // Auto slots da budget se slots == 0
         if (slots <= 0) {

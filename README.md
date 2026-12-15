@@ -179,7 +179,7 @@ Il percorso `--gpu` offloada solo le matvec (H2D + kernel + D2H + sync a ogni ch
 residua HC, DeltaNet (stato 128x128 per head), KV cache, PLE, router MoE (softmax + top-8 + pesi) e proiezione finale.
 Unico sync per token = copia dei logits. Pesi non-esperti (~2.5 GB) in VRAM; esperti: i primi N layer in VRAM, gli altri
 in memoria host **pinned e mappata**, letta dai kernel via PCIe (nessuna copia, nessun sync: gli indici degli esperti
-non tornano mai all'host). N dipende dalla VRAM libera (override: `--expert-vram-gb X`; il margine lasciato libero e' 256 MB, regolabile con `Q4_VRAM_MARGIN_MB`).
+non tornano mai all'host). N dipende dalla VRAM libera (override: `--expert-vram-pct P`; il margine lasciato libero e' 256 MB, regolabile con `Q4_VRAM_MARGIN_MB`).
 ```bash
 cmake -S . -B build_cuda -DQ4_CUDA=ON && cmake --build build_cuda --target test_gpu_forward run_cpu_cuda q4_serve_cuda -j
 # 1) test numerico sulla GPU vera (mini-modello + 8 dtype): atteso OK, errore ~1e-6
@@ -188,13 +188,13 @@ python3 tests/gen_mini_model.py /tmp/mini && python3 tools/gen_dequant_ref.py /t
 # 2) modello reale: stessi id => stessi top-5 del percorso CPU
 ./build_cuda/run_cpu_cuda models/.../Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --prompt "The capital of France is" --n 8 --detok --gpu-full
 # 3) server
-./build_cuda/q4_serve_cuda models/.../...-00001-of-00002.gguf --gpu-full --expert-vram-gb 17
+./build_cuda/q4_serve_cuda models/.../...-00001-of-00002.gguf --gpu-full --expert-vram-pct 70
 ```
 Limiti: contesto <= 2048 (attention densa, come la CPU; il decode dense usa shared-mem `scap=pos+1` che
 supera il limite per-block CUDA oltre). MTP su GPU-full solo con `Q4_MTP_GPU=1`.
 
 ### Placement memoria (RTX 4090 24 GB, modello ~24.7 GB)
-- `--expert-list used.q4exp`: promote in VRAM SOLO gli esperti calibrati (da `tools/q4_experts.cpp` su `calib.txt`); gli altri restano in host pinned zero-copy. Cap opzionale: `--expert-vram-gb X` / `Q4_EXPERT_VRAM_GB`.
+- `--expert-list used.q4exp`: promote in VRAM SOLO gli esperti calibrati (da `tools/q4_experts.cpp` su `calib.txt`); gli altri restano in host pinned zero-copy. Cap opzionale: `--expert-vram-pct P` / `Q4_EXPERT_VRAM_PCT`.
 - `Q4_PROMOTE_EVERY=N`: promotion runtime — ogni N token serviti, ribilancia esperti VRAM <-> host pinned per conteggio d'uso; riscrive `used.q4exp` (`Q4_PROMOTE_PATH`).
 - `Q4_DENSE_ON_RAM=1`: pesi densi del tronco in host pinned RAM (zero-copy PCIe) invece di VRAM; libera VRAM a costo di traffico PCIe. Incompatibile con `--mmap`.
 - `Q4_KV_HOST=1`: KV cache in host pinned RAM invece di VRAM.
@@ -242,7 +242,7 @@ Q4_MODEL=models/.../Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
 Q4_SERVE_BIN=./build_cuda/q4_serve_cuda Q4_GPU=1 Q4_EXPERT_LIST=used.q4exp \
 Q4_MODEL_ID=qwen4-35b \
 uvicorn server.app:app --host 0.0.0.0 --port 8000
-# optional hard VRAM cap for the promoted experts: Q4_EXPERT_VRAM_GB=10 (omit = auto free-minus-margin)
+# optional hard VRAM cap for the promoted experts: Q4_EXPERT_VRAM_PCT=40 (omit = auto free-minus-margin)
 
 # 4) call like OpenAI
 curl localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
@@ -262,7 +262,7 @@ NOTE: chat template `` role\n...`` e' un fallback; se il GGUF porta `tokenizer.c
 | `Q4_MTP` | `1` su CPU, `0` su GPU-full | MTP speculative decoding (`--mtp` imposta `Q4_MTP_GPU=1` su GPU) |
 | `Q4_MMAP` | `0` | bulk-load dell'intero modello in VRAM (implica `--gpu-full`, MTP spento) |
 | `Q4_EXPERT_LIST` | — | lista esperti calibrati da promote in VRAM (`used.q4exp`) |
-| `Q4_EXPERT_VRAM_GB` | auto | cap VRAM per gli esperti promote |
+| `Q4_EXPERT_VRAM_PCT` | auto | cap VRAM per gli esperti promote, percent of total VRAM |
 | `Q4_PROMOTE_EVERY` | `0` (off) | ribilanciamento esperti ogni N token serviti |
 | `Q4_PROMOTE_PATH` | `used.q4exp` | dove riscrivere la lista aggiornata |
 | `Q4_KV_HOST` | `0` | KV cache in host pinned RAM (zero-copy PCIe) |
@@ -279,6 +279,25 @@ NOTE: chat template `` role\n...`` e' un fallback; se il GGUF porta `tokenizer.c
 | `Q4_VRAM_PIN_GB` | auto | cap della cache pesi pinati in VRAM (percorso `--gpu`) |
 | `Q4_VRAM_MARGIN_MB` | `256` | margine VRAM lasciato libero dopo gli esperti |
 | `Q4_GRAPH_MARGIN_MB` | `1024` | headroom VRAM per `cudaGraphInstantiate` con `Q4_GRAPH=1` |
+| `Q4_PF_RING` | `0` (off) | expert streaming ring: num EXPERTI in the ring (unit = expert; 1 slot = 1 expert). Budget e stream_floor autocalibri from that count; cap 1024 |
+| `Q4_PF_RING_BUDGET` | auto | override MB VRAM for the ring; only lowers the auto budget (`slots × expert_bytes`) |
+| `Q4_PF_STREAM_MIN` | auto | override token threshold: ring path only for chunk < this; auto = `slots × K` (zero LRU eviction) |
+| `Q4_PF_HC` | `1` | prefill hyper-connections batched (one launch per chunk); `0` = original per-token path |
+| `Q4_PF_DN` | `1` | prefill deltanet/recurrent batched; `0` = original per-token path |
+| `Q4_PF_ATT` | `1` | prefill attention batched (softmax online); `0` = original per-token path |
+| `Q4_PF_MOE` | `1` | prefill MoE raggruppato per expert (dequant once per tile); `0` = per-token path |
+| `Q4_PF_PROF` | `0` | profile the prefill: sync at every section (slow, measure only) |
+| `Q4_PREFILL_BLOCK` | `4 × Q4_PREFILL_CHUNK` | block of token per prefill launch in the serve loop |
+| `Q4_BATCH_PREFILL` | `!Q4_CKPT_EVERY` | batched prefill in serve; forced on only if checkpoints off |
+| `Q4_CKPT_EVERY` | `2048` | checkpoint del state recurrent (DeltaNet) in host RAM every N token (`0` = off) |
+| `Q4_CKPT_MB` | `2048` | budget RAM (MB) for the checkpoints |
+| `Q4_NL_THRESH` | `16` | units per riga under which use a partial warp in matvec (`1<<30` = always full warp) |
+| `Q4_MV_MINBLK` | `0` | minimum number of blocks for a matvec; shrink block until grid has >= this |
+| `Q4_NANCHECK` | `0` | after every block check CUDA error, NaN/Inf and all-zero output (slow, debug only) |
+| `Q4_DBG_RES` | `0` | log per-layer the norm of the residual (debug collapse to zero / overflow) |
+| `Q4_DEBUG_LAYER32` | `0` | verbose dump of layer 32 (deltanet start + load) (debug) |
+| `Q4_MTP_GPU` | `0` | MTP draft block on device (needs a model with the nextn block) |
+| `Q4_KEEP_THINK` | `1` | UI: keep `<think>...</think>` in the context (prefix reuse survives); `0` = strip it |
 
 ### Server logs
 The engine daemon's stderr is captured so crashes are visible. Set `Q4_LOG=/tmp/q4.log` to write it to a file;
@@ -304,7 +323,7 @@ The page POSTs to `/v1/chat/completions` (same-origin, no CORS needed).
 ./make_89.sh [--conf serve_89.conf] [--host 127.0.0.1] [--port 4332] [--no-build]
 ```
 `serve_89.conf` e' la config di riferimento per RTX 4090: `Q4_GPU=1`, `Q4_DENSE_ON_RAM=1`, `Q4_KV_HOST=1`,
-`Q4_KV_Q8=1`, `Q4_EXPERT_VRAM_GB=21`, `Q4_EXPERT_LIST=used.q4exp`, `Q4_PROMOTE_EVERY=4096`,
+`Q4_KV_Q8=1`, `Q4_EXPERT_VRAM_PCT=87`, `Q4_EXPERT_LIST=used.q4exp`, `Q4_PROMOTE_EVERY=4096`,
 `Q4_GRAPH=1`, `Q4_FUSE=1`, `Q4_PF_GEMM=1`, `Q4_QSA=1`, `Q4_PREFILL_CHUNK=4096`.
 
 ## Prossimo passo

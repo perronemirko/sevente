@@ -28,7 +28,8 @@ namespace q4 {
 // for DeltaNet state / causal attention / PLE. One sync at the end (last token's logits).
 // chunk_size: internal chunk (0 = auto from Q4_PREFILL_CHUNK or 256).
 // Expert streaming ring (port da Strata): expert non resident in VRAM, DMA pinned RAM -> device.
-// Env: Q4_PF_STREAM_MIN (floor, default 1024), Q4_PF_RING (slots, 0=auto), Q4_PF_RING_BUDGET (MB, default 512).
+// Env: Q4_PF_RING (num expert in the ring, 0=disattiva; 1 slot = 1 expert), Q4_PF_RING_BUDGET (MB,
+// override auto), Q4_PF_STREAM_MIN (token floor, override auto).
 const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int chunk_size) {
     Impl& I = *p_;
     const Hparams& h = I.h;
@@ -40,37 +41,53 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
     const int CS = env_chunk > 0 ? env_chunk : (chunk_size > 0 ? chunk_size : 256);
 
     // Expert streaming ring: init lazy al primo prefill.
-    // Env: Q4_PF_RING (slots, 0=auto da budget), Q4_PF_RING_BUDGET (MB, default 512), Q4_PF_STREAM_MIN (floor, default 1024).
-    static const int ring_env = [] { const char* e = getenv("Q4_PF_RING"); return e ? atoi(e) : 0; }();
-    static const int ring_budget_env = [] { const char* e = getenv("Q4_PF_RING_BUDGET"); return e ? atoi(e) : 512; }();
-    static const int64_t stream_floor_env = [] { const char* e = getenv("Q4_PF_STREAM_MIN"); return e ? atoll(e) : 1024; }();
+    // Q4_PF_RING = num expert in the ring (unit: expert; 1 slot = 1 expert). Q4_PF_RING_BUDGET
+    // e Q4_PF_STREAM_MIN automanticamete tarati from that count; setta them only to override.
+    static const int ring_experts_env = [] { const char* e = getenv("Q4_PF_RING"); return e ? atoi(e) : 0; }();
+    static const int ring_budget_ovr = [] { const char* e = getenv("Q4_PF_RING_BUDGET"); return e ? atoi(e) : 0; }();
+    static const int64_t stream_floor_ovr = [] { const char* e = getenv("Q4_PF_STREAM_MIN"); return e ? atoll(e) : 0; }();
     
-    if (!I.exp_ring_on && ring_env > 0) {
+    if (!I.exp_ring_on && !I.ring_init_done && ring_experts_env > 0) {
+        I.ring_init_done = true;  // attempt only one time: no retry each prefill on OOM
         // Ring attivo: calcola expert_bytes dal primo layer
         const Layer& L0 = I.m.layers[0];
         size_t expert_bytes = L0.expert_bytes();
-        I.ring_budget_mb = ring_budget_env;
-        I.stream_floor = stream_floor_env;
+        if (expert_bytes == 0) {
+            fprintf(stderr, "[prefill] expert ring: expert_bytes=0, ring disattiva\n");
+        } else {
+        // Auto-calibration from expert count: budget = expert * expert_bytes (exact fit),
+        // stream_floor = slot * K (max chunk T with T*K activation all in slot, no LRU eviction).
+        // Q4_PF_RING_BUDGET / Q4_PF_STREAM_MIN override only if explicitly set.
+        const int k_act = h.n_expert_used > 0 ? h.n_expert_used : 1;
+        const int slots_req = std::min(ring_experts_env, 1024);  // cap 1024 (Strata max)
+        uint64_t budget_bytes = (uint64_t)slots_req * (uint64_t)expert_bytes;
+        if (ring_budget_ovr > 0 && ((uint64_t)ring_budget_ovr << 20) < budget_bytes) {
+            budget_bytes = (uint64_t)ring_budget_ovr << 20;
+        }
+        I.ring_budget_mb = (int)((budget_bytes + ((1ULL << 20) - 1)) >> 20);
+        int64_t auto_floor = (int64_t)std::min(slots_req, (int)(budget_bytes / expert_bytes)) * (int64_t)k_act;
+        I.stream_floor = (stream_floor_ovr > 0) ? stream_floor_ovr : std::max<int64_t>(auto_floor, 1);
         
         // Calcola quanti slot il budget può sostenere
-        uint64_t budget_bytes = (uint64_t)I.ring_budget_mb << 20;
         int max_slots_by_budget = (int)(budget_bytes / expert_bytes);
         
-        // Limita ring_env al budget disponibile
-        int effective_slots = std::min(ring_env, max_slots_by_budget);
-        if (effective_slots < ring_env) {
+        // Limita expert count al budget disponibile
+        int effective_slots = std::min(slots_req, max_slots_by_budget);
+        if (effective_slots < ring_experts_env) {
             fprintf(stderr, "[prefill] expert ring: Q4_PF_RING=%d limitato a %d slot dal budget %d MB (expert_bytes=%zu)\n",
-                    ring_env, effective_slots, I.ring_budget_mb, expert_bytes);
+                    ring_experts_env, effective_slots, I.ring_budget_mb, expert_bytes);
         }
         
         // Init ring con expert/layer count per mapping expert->slot
         if (I.exp_ring.init(effective_slots, expert_bytes, budget_bytes, h.n_expert, h.n_layer)) {
             I.exp_ring_on = true;
-            fprintf(stderr, "[prefill] expert ring: %d slots, %d MB budget, stream_floor=%lld, experts=%d, layers=%d\n",
-                    I.exp_ring.ring_slots, I.ring_budget_mb, (long long)I.stream_floor, h.n_expert, h.n_layer);
+            fprintf(stderr, "[prefill] expert ring: %d expert (%d slot), %d MB budget, stream_floor=%lld (K=%d), experts=%d, layers=%d\n",
+                    I.exp_ring.ring_slots, I.exp_ring.ring_slots, I.ring_budget_mb,
+                    (long long)I.stream_floor, k_act, h.n_expert, h.n_layer);
         } else {
             fprintf(stderr, "[prefill] expert ring: init fallito (OOM?)\n");
         }
+        }  // end expert_bytes guard
     }
 
     const int E = I.E, HC = I.HC, K = h.n_expert_used, NL = h.n_layer;

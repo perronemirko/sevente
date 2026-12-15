@@ -35,26 +35,26 @@ public:
     std::function<void(int il, const int32_t* ids, const float* w, int k)> on_route;
     std::function<void(int il, const float* res_hc)> on_layer;
 
-    Engine(const Model& m, int ctx, bool gpu_full, double expert_vram_gb = -1.0, const std::string& expert_list = std::string(), bool kv_host = false, bool kv_q8 = false, bool bulk_vram = false) {
+    Engine(const Model& m, int ctx, bool gpu_full, double expert_vram_pct = -1.0, const std::string& expert_list = std::string(), bool kv_host = false, bool kv_q8 = false, bool bulk_vram = false) {
         if (m.hp.arch == Arch::QWEN35MOE) {
             if (gpu_full) {
 #ifdef Q4_GPU_FULL
-                q36gpu_.reset(new Q36GpuForward(m, ctx, expert_vram_gb, expert_list, kv_host, kv_q8, bulk_vram));
+                q36gpu_.reset(new Q36GpuForward(m, ctx, expert_vram_pct, expert_list, kv_host, kv_q8, bulk_vram));
 #else
-                (void)expert_vram_gb; (void)expert_list; (void)kv_host; (void)kv_q8; (void)bulk_vram;
+                (void)expert_vram_pct; (void)expert_list; (void)kv_host; (void)kv_q8; (void)bulk_vram;
                 throw std::runtime_error("--gpu-full for Qwen3.6 requires the CUDA build: cmake -DQ4_CUDA=ON (target *_cuda)");
 #endif
             } else {
-                (void)expert_vram_gb; (void)expert_list; (void)kv_host; (void)bulk_vram;
+                (void)expert_vram_pct; (void)expert_list; (void)kv_host; (void)bulk_vram;
                 q36_.reset(new Q36Forward(m, ctx, kv_q8));
             }
             return;
         }
         if (gpu_full) {
 #ifdef Q4_GPU_FULL
-            gpu_.reset(new GpuForward(m, ctx, expert_vram_gb, expert_list, kv_host, kv_q8, bulk_vram));
+            gpu_.reset(new GpuForward(m, ctx, expert_vram_pct, expert_list, kv_host, kv_q8, bulk_vram));
 #else
-            (void)expert_vram_gb; (void)expert_list; (void)kv_host; (void)kv_q8; (void)bulk_vram;
+            (void)expert_vram_pct; (void)expert_list; (void)kv_host; (void)kv_q8; (void)bulk_vram;
             throw std::runtime_error("--gpu-full/--mmap requires the CUDA build: cmake -DQ4_CUDA=ON (target *_cuda)");
 #endif
         } else {

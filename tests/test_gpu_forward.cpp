@@ -87,7 +87,7 @@ static int test_mtp(const std::string& dir) {
         const double vr = vi == 0 ? -1.0 : 0.0;
         setenv("Q4_FUSE", modes[mi][0] ? "1" : "0", 1);
         setenv("Q4_GRAPH", modes[mi][1] ? "1" : "0", 1);
-        printf("=== MTP: Q4_FUSE=%d Q4_GRAPH=%d expert_vram_gb=%.1f ===\n", modes[mi][0], modes[mi][1], vr);
+        printf("=== MTP: Q4_FUSE=%d Q4_GRAPH=%d expert_vram_pct=%.1f ===\n", modes[mi][0], modes[mi][1], vr);
         CpuForward cf(m, 64);
         GpuForward gf(m, 64, vr);
         if (!cf.mtp_available() || !gf.mtp_available()) { printf("MTP non disponibile (cpu=%d gpu=%d): ERRORE\n", (int)cf.mtp_available(), (int)gf.mtp_available()); ++bad; continue; }
@@ -174,7 +174,7 @@ int main(int argc, char** argv) {
             std::vector<float> all_lg;
             double worst_vs_base = 0;
             const GpuForward::Stats st = fw.stats();
-            printf("[expert_vram_gb=%.1f] esperti: %d layer in VRAM (%.4f GB), %d layer host (%.4f GB); pesi densi %.4f GB\n", vr, st.layers_resident,
+            printf("[expert_vram_pct=%.1f] experts: %d layer in VRAM (%.4f GB), %d layer host (%.4f GB); weights dense %.4f GB\n", vr, st.layers_resident,
                    st.expert_vram_gb, st.layers_spilled, st.expert_pinned_gb, st.dense_vram_gb);
             int cur_t = 0, bad_route = 0;
             fw.on_route = [&](int il, const int32_t* ids, const float*, int k) {
