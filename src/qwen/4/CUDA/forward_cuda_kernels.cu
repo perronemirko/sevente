@@ -1876,6 +1876,14 @@ __global__ void k_res_add(float* res, const float* blk, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) res[i] += blk[i];
 }
+// Batched version of k_res_add: res/blk [T][n], grid = (cdiv(n, blockDim), T). res[t*n+i] += blk[t*n+i].
+// Usata dal prefill batched di qwen3.6 (single-stream: HC=0, residuo e' [T][E]).
+__global__ void k_res_add_b(float* res, const float* blk, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const size_t t = blockIdx.y;
+    res[t * (size_t)n + i] += blk[t * (size_t)n + i];
+}
 
 // ------------------------------------------------------------------ MTP
 // out[s * 2E + i] = (i < E) ? en[i] : hn[s * E + (i - E)]   -> per ogni stream s il vettore [e_norm ; h_norm_s] per eh_proj

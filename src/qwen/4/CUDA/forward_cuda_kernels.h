@@ -133,6 +133,10 @@ __global__ void k_ple_conv(const float* norm, const float* cw, float* ring, floa
 __global__ void k_add2(float* r, const float* a, const float* b, int n);
 __global__ void k_res_add(float* res, const float* blk, int n);   // res += blk (sicura con aliasing)
 __global__ void k_mtp_cat(const float* en, const float* hn, float* out, int E, int hc);
+// batched residual add (qwen3.6 prefill): res/blk [T][n], grid = (cdiv(n, blockDim), T)
+__global__ void k_res_add_b(float* res, const float* blk, int n);
+// batched norm silu (qwen3.5moe: build_norm_gated = ggml_silu): o/fin [T][o_stride], z [T][z_stride], grid = (nv, T)
+__global__ void k_dn_norm_b_silu(const float* o, const float* z, const float* w, float* fin, int S, float eps, int o_stride, int z_stride);
 __global__ void k_rmsnorm_gb(const float* x, const float* w, float* y, int n, int w_stride, float eps);
 __global__ void k_hc_lo_b(const float* li, float* lo, float* inj, int n_lo, int n_inj, float inv_hc);
 __global__ void k_hc_mix_b(const float* xn, const float* gate, float* cur, int E, int hc);
