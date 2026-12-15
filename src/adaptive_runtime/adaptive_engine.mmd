@@ -1,0 +1,52 @@
+%% Adaptive Runtime - architettura
+%% Render: mmdc -i adaptive_engine.mmd -o adaptive_engine.svg  (o plugin Mermaid in VSCode)
+flowchart TB
+    subgraph CFG["Configurazione"]
+        CONF["adaptive_runtime.conf<br/>INI: [pcie] [adaptive] [memory] [runtime]"]
+        GEN["tools/make_adaptive_conf.sh<br/>probe hardware: /proc/meminfo, nproc, nvidia-smi<br/>deriva: pcie.limit_mbps, vram_headroom_mb,<br/>pinned_budget_mb, ckpt_mb, quote PCIe"]
+        ENV["env Q4_*<br/>(override esplicito)"]
+        GEN -->|genera| CONF
+    end
+
+    subgraph DAEMON["q4_serve / q4_serve_cuda (tools/q4_serve.cpp)"]
+        LOAD["AdaptiveConfig::load_ini()<br/>legge conf + applica [runtime] via<br/>setenv(overwrite=0) prima che il motore legga gli env"]
+        RT["AdaptiveRuntime<br/>(adaptive_runtime.cpp)"]
+        HP["HardwareProfiler::probe()<br/>OS/arch/RAM/CPU/GPU/PCIe + fingerprint"]
+        MP["MemoryPlanner::make_plan()<br/>snapshot VRAM/RAM -> MemoryPlan<br/>(expert_vram_budget, kv_vram_budget,<br/>checkpoint_pinned_budget, fits_vram)"]
+        PS["PcieScheduler<br/>admission control D2H/H2D<br/>quote: expert_pct / checkpoint_pct<br/>observe_only=1: logga senza rifiutare"]
+        CM["CheckpointManager<br/>save/load atomico + CRC32<br/>metadata: model_id + hardware fingerprint<br/>+ token_position (format v2)"]
+        ENGINE["Engine (motore C++)<br/>getenv Q4_* -> knob forward CUDA"]
+    end
+
+    subgraph SERVER["server/app.py (FastAPI)"]
+        APP["legge env server-only<br/>(Q4_MODEL, Q4_GPU, Q4_CTX, ...)<br/>-> argv daemon + env propagate<br/>(Q4_ADAPTIVE, Q4_ADAPTIVE_CONF)"]
+    end
+
+    subgraph GPU["RTX 4090"]
+        VRAM["VRAM 24 GB<br/>pesi densi + esperti promote + KV + graph"]
+    end
+    subgraph HOST["Host RAM"]
+        PINNED["RAM pinned<br/>esperti spill + KV host + checkpoint"]
+        DISK["disco<br/>q4_checkpoint.ckpt"]
+    end
+
+    APP -->|"lancia daemon"| LOAD
+    CONF --> LOAD
+    ENV -->|"vince su conf"| ENGINE
+    LOAD --> RT
+    RT --> HP
+    RT --> MP
+    RT --> PS
+    MP -->|"budget"| ENGINE
+    PS -->|"ammette/rifiuta"| ENGINE
+    ENGINE <-->|"pesi esperti via PCIe"| VRAM
+    ENGINE <-->|"spill/pinned"| PINNED
+    ENGINE -->|"stato ricorrente ogni ckpt_every token"| CM
+    CM -->|"scrittura atomica"| DISK
+    CM -.->|"restore a riavvio<br/>(fingerprint hardware match)"| ENGINE
+
+    style CFG fill:#1e3a5f,stroke:#4a90d9,color:#fff
+    style DAEMON fill:#2d1e3f,stroke:#9b59b6,color:#fff
+    style SERVER fill:#1e3f2f,stroke:#27ae60,color:#fff
+    style GPU fill:#3f1e1e,stroke:#e74c3c,color:#fff
+    style HOST fill:#3f3a1e,stroke:#f39c12,color:#fff

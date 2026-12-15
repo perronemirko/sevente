@@ -203,7 +203,9 @@ supera il limite per-block CUDA oltre). MTP su GPU-full solo con `Q4_MTP_GPU=1`.
 
 ## Adaptive runtime (memory plan + PCIe scheduler + checkpoint persistence)
 
-`src/adaptive_runtime/` (lib `q4adaptive`, C++17) è integrata nel daemon `q4_serve`/`q4_serve_cuda`:
+`src/adaptive_runtime/` (lib `q4adaptive`, C++17) è integrata nel daemon `q4_serve`/`q4_serve_cuda`.
+Documentazione completa (architettura + diagramma Mermaid + use case): [`src/adaptive_runtime/README.md`](src/adaptive_runtime/README.md).
+
 - **Config**: `AdaptiveConfig::load_ini` legge `src/adaptive_runtime/adaptive_runtime.conf` (o `--adaptive-conf FILE` / `Q4_ADAPTIVE_CONF`); override globale con `Q4_ADAPTIVE=0|1`.
 - **Hardware profiler**: `HardwareProfiler::probe()` logga OS/arch/RAM/CPU + fingerprint all'avvio.
 - **Memory planner**: a startup (solo `--gpu-full`) costruisce un `MemorySnapshot` da `gpu_stats()` + `Engine::stats()` e calcola il piano (`MemoryPlanner::make_plan`): budget expert VRAM, KV e checkpoint pinned; il budget checkpoint (`checkpoint_pinned_budget`) limita `Q4_CKPT_MB`.
@@ -248,6 +250,101 @@ Q4_CKPT_FILE=/tmp/q4_ckpt.ckpt \
 #   [adaptive] memory plan: VRAM free: ...; expert budget: ...; checkpoint budget: ...
 #   [adaptive] PCIe stats: h2d=... MB, d2h=... MB, rejected_h2d=..., rejected_d2h=...
 ```
+
+### Riferimento completo variabili `Q4_*` (engine) con valori ottimali RTX 4090
+
+Priorita': **CLI flag > env esplicita > conf `[runtime]` > default**. Ogni env ha la sua chiave
+nella sezione `[runtime]` di `src/adaptive_runtime/adaptive_runtime.conf` (il daemon la applica con
+`setenv(..., overwrite=0)`, quindi l'env esplicita vince sempre). "Ottimale" = valori consigliati
+per RTX 4090 24 GB con Qwen4-35B-A3B Q4_K_XL.
+
+| Env | Chiave conf | Default | Ottimale 4090 | A cosa serve |
+|---|---|---|---|---|
+| `Q4_FUSE` | `fuse` | `0` | `1` | Fonde fino a 4 matvec in un lancio kernel (decode piu' veloce) |
+| `Q4_GRAPH` | `graph` | `0` | `1` | CUDA graph per bucket di pos: un solo lancio per token di decode |
+| `Q4_QSA` | `qsa` | `0` | `0` | Indexer QSA stage 1 (side path sperimentale, attention resta densa) |
+| `Q4_MTP_GPU` | `mtp_gpu` | `0` | `1` se il GGUF ha il blocco MTP | MTP draft block su device (speculative decoding) |
+| `Q4_VRAM_MARGIN_MB` | `vram_margin_mb` | `256` | `256` | Headroom VRAM lasciato libero dopo gli esperti (contesto/moduli/display) |
+| `Q4_GRAPH_MARGIN_MB` | `graph_margin_mb` | `1024` | `1024` | Headroom VRAM per `cudaGraphInstantiate` (serve solo con `Q4_GRAPH=1`) |
+| `Q4_VRAM_PIN_GB` | `vram_pin_gb` | `0` | `0` (auto) | Cap della cache pesi pinati in VRAM in GB (`0` = auto) |
+| `Q4_EXPERT_VRAM_PCT` | `expert_vram_pct` | `-1` | `-1` (auto) o `70` | % della VRAM totale per gli esperti promote (`-1` = auto free-minus-margin) |
+| `Q4_EXPERT_VRAM_GB` | `expert_vram_gb` | `-1` | `-1` (auto) | Cap assoluto in GB per gli esperti (vince su `expert_vram_pct`) |
+| `Q4_PROMOTE_EVERY` | `promote_every` | `0` | `4096` | Ribilancia esperti VRAM <-> host pinned ogni N token serviti (`0` = off) |
+| `Q4_PROMOTE_PATH` | `promote_path` | `used.q4exp` | `used.q4exp` | Dove riscrivere la lista esperti aggiornata |
+| `Q4_KV_HOST` | `kv_host` | `0` | `0` (solo se VRAM stretta) | KV cache in host pinned RAM (zero-copy PCIe): libera VRAM, paga PCIe |
+| `Q4_KV_Q8` | `kv_q8` | `0` | `1` | KV cache quantizzata Q8 per segment: ~3.7x meno memoria, errore trascurabile |
+| `Q4_DENSE_ON_RAM` | `dense_on_ram` | `0` | `0` | Pesi densi del tronco in host pinned RAM (incompatibile con `--mmap`) |
+| `Q4_PF_GEMM` | `pf_gemm` | `1` | `1` | GEMM a tile nel prefill batched (`0` = vecchio `k_matvec_batch`) |
+| `Q4_PF_GEMM_DIAG` | `pf_gemm_diag` | `0` | `0` | (knob inerte: impostato ma non letto dal motore) stampa conteggi GEMM vs matvec |
+| `Q4_PF_HC` | `pf_hc` | `1` | `1` | Prefill hyper-connections batched (un lancio per chunk) |
+| `Q4_PF_DN` | `pf_dn` | `1` | `1` | Prefill deltanet/recurrent batched |
+| `Q4_PF_ATT` | `pf_att` | `1` | `1` | Prefill attention batched (softmax online) |
+| `Q4_PF_MOE` | `pf_moe` | `1` | `1` | Prefill MoE raggruppato per esperto (dequant una volta per tile) |
+| `Q4_PF_PROF` | `pf_prof` | `0` | `0` | Profiling prefill: sync a ogni sezione (lento, solo per misurare) |
+| `Q4_PF_RING` | `pf_ring` | `0` | `0` (o `384`) | Expert streaming ring: num esperti nel ring (`0` = off; budget/stream auto da quel numero) |
+| `Q4_PF_RING_BUDGET` | `pf_ring_budget_mb` | `0` (auto) | `512` | Override budget MB VRAM del ring (solo abbassa il budget auto) |
+| `Q4_PF_STREAM_MIN` | `pf_stream_min` | `0` (auto) | `1024` | Override soglia token: ring path solo per chunk < questo |
+| `Q4_PREFILL_CHUNK` | `prefill_chunk` | `0` (=256) | `1024` | Token per lancio batched nel prefill |
+| `Q4_PREFILL_BLOCK` | `prefill_block` | `0` (=4xchunk) | `0` | Token per lancio di prefill nel serve loop |
+| `Q4_BATCH_PREFILL` | `batch_prefill` | `auto` | `auto` | Prefill batched nel serve; `auto` = on solo se i checkpoint sono spenti |
+| `Q4_CKPT_EVERY` | `ckpt_every` | `2048` | `2048` | Checkpoint dello stato ricorrente (DeltaNet) ogni N token (`0` = off) |
+| `Q4_CKPT_MB` | `ckpt_mb` | `2048` | `4096` | Budget RAM (MB) per i checkpoint (capped dal memory planner se adaptive attivo) |
+| `Q4_CKPT_FILE` | `ckpt_file` | — | `q4_checkpoint.ckpt` | Dove persistere l'ultimo checkpoint su disco (adaptive `persist=1`) |
+| `Q4_NANCHECK` | `nancheck` | `0` | `0` | Check CUDA error/NaN/Inf dopo ogni blocco (lento, solo debug) |
+| `Q4_DBG_RES` | `dbg_res` | `0` | `0` | Log per-layer della norma del residuo (debug collasso/overflow) |
+| `Q4_DEBUG_LAYER32` | `debug_layer32` | `0` | `0` | Dump verbose del layer 32 (debug) |
+| `Q4_NL_THRESH` | `nl_thresh` | `16` | `16` | Sotto questa soglia di unit si usa un partial warp nel matvec (`1<<30` = sempre full warp) |
+| `Q4_MV_MINBLK` | `mv_minblk` | `0` | `0` | Numero minimo di blocchi per un matvec (shrink del block finche' la grid >= questo) |
+| `Q4_ADAPTIVE` | — | `1` (server) | `1` | Override on/off dell'adaptive runtime (legge `Q4_ADAPTIVE_CONF`) |
+| `Q4_ADAPTIVE_CONF` | — | `src/adaptive_runtime/adaptive_runtime.conf` | — | Path del config INI; `[runtime]` = default di tutti i knob qui sopra |
+
+Note:
+- `Q4_PF_GEMM_DIAG` e' l'unica env con chiave in conf ma **nessun `getenv` nel motore**: knob morto,
+  impostarlo non ha effetto (vedi `tools/q4_serve.cpp` che lo setta ma `forward_cuda_prefill.cu` non lo legge).
+
+### Env server-only (`server/app.py`) — perche' NON stanno nel conf adaptive
+
+Il sistema ha **due processi**: il server FastAPI (`server/app.py`, Python) e il daemon del motore
+(`q4_serve_cuda`, C++). Le env si dividono in due famiglie:
+
+1. **Env engine** (tabella qui sopra): le legge il daemon C++ con `getenv` (o il daemon le applica dal
+   conf `[runtime]` con `setenv(..., overwrite=0)`). Tuning del forward CUDA/motore.
+2. **Env server-only**: le legge `server/app.py` con `os.environ.get` **prima** di lanciare il daemon.
+   Non passano dal conf `[runtime]` perche' il conf viene letto dal daemon, che e' un processo FIGLIO
+   gia' avviato: il server deve decidere prima (quale binario, quale modello, quale ctx, ...) e le
+   traduce in **CLI flag** del daemon (`--gpu-full`, `--kv-host`, `--expert-vram-pct`, ...) o in env
+   propagate (`Q4_PROMOTE_EVERY`, `Q4_PREFILL_CHUNK`, `Q4_ADAPTIVE`, `Q4_ADAPTIVE_CONF`, ...).
+
+Catena del flusso: `uvicorn` legge le env server -> `app.py` costruisce argv del daemon -> il daemon
+legge `Q4_ADAPTIVE_CONF` e applica il conf con `setenv(overwrite=0)` -> il motore legge le env `Q4_*`.
+Regola: **CLI flag > env esplicita > conf `[runtime]` > default**.
+
+| Env server-only | Default | A cosa serve |
+|---|---|---|
+| `Q4_MODEL` | — | Path del primo shard GGUF (obbligatoria) |
+| `Q4_SERVE_BIN` | `./build_cuda/q4_serve_cuda` | Binario del daemon da lanciare |
+| `Q4_GPU` | `0` | `1` = avvia il daemon con `--gpu-full` (forward residente in VRAM) |
+| `Q4_CTX` | `2048` | Contesto massimo passato al daemon con `--ctx` (tetto motore: 2048) |
+| `Q4_MODEL_ID` | `q4` | Id modello esposto via `/v1/models` |
+| `Q4_LOG` | — | stderr del daemon -> file di log (es. `engine.log`) |
+| `Q4_MTP` | `1` su CPU, `0` su GPU-full | MTP speculative decoding; su GPU-full va `1` esplicito (il daemon setta `Q4_MTP_GPU=1`) |
+| `Q4_MMAP` | `0` | Bulk-load dell'intero modello in VRAM (implica `--gpu-full`, MTP spento) |
+| `Q4_KEEP_THINK` | `1` | UI: tiene il `<think>...` nel contesto (il riuso del prefisso sopravvive ai turni); `0` = lo toglie |
+| `Q4_EXPERT_LIST` | — | Lista esperti calibrati (`used.q4exp`) da promote in VRAM |
+| `Q4_EXPERT_VRAM_PCT` | auto | Cap VRAM per gli esperti promote (% della VRAM totale) -> CLI `--expert-vram-pct` |
+| `Q4_FORWARD_PARAMS` | `1` | Inoltra top_p/top_k/min_p/seed/penalties al daemon nel JSON request |
+| `Q4_CORS` | `*` | Origin consentiti per il browser (lista separata da virgole) |
+| `Q4_ADAPTIVE` | `1` | On/off adaptive runtime: propagata al daemon, che legge `Q4_ADAPTIVE_CONF` |
+| `Q4_ADAPTIVE_CONF` | conf generato | Path del config INI adaptive: propagata al daemon |
+
+Inoltre `app.py` traduce le sue env in **CLI flag** del daemon (che nel daemon fanno `setenv(..., 1)`
+con overwrite, quindi VINCONO sul conf `[runtime]`): `Q4_GRAPH` -> `--graph`, `Q4_FUSE` -> `--fuse`,
+`Q4_PF_GEMM=0` -> `--no-gemm`, `Q4_PF_GEMM_DIAG=1` -> `--gemm-diag`, `Q4_KV_HOST` -> `--kv-host`,
+`Q4_KV_Q8` -> `--kv-q8`, `Q4_DENSE_ON_RAM` -> `--dense-on-ram`, `Q4_MMAP` -> `--mmap`, `Q4_MTP` ->
+`--mtp`, `Q4_EXPERT_VRAM_PCT` -> `--expert-vram-pct`. Invece propaga come env (overwrite esplicito):
+`Q4_PROMOTE_EVERY`, `Q4_PROMOTE_PATH`, `Q4_PREFILL_CHUNK`, `Q4_ADAPTIVE`, `Q4_ADAPTIVE_CONF`.
+Conseguenza: se imposti `Q4_GRAPH`/`Q4_FUSE`/`Q4_KV_HOST`/... sia nell'env del server sia nel conf
+`[runtime]`, vince il server (CLI flag). La tabella completa delle env engine e' qui sopra.
 
 ## QSA indexer (stage 1: raw key + pooled key + score)
 The QSA indexer selects blocks of `compress_ratio`=`kpool`=4 tokens (max `top_k/kpool`=512 blocks + the
