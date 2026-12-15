@@ -511,8 +511,10 @@ async def _complete(prompt, mt, temp, stops, extra, tools=None):
     _log("complete prompt_chars=%d tools=%d max_tokens=%d temp=%.3f" % (len(prompt), len(tools or []), mt, temp))
     async with _alock:
         try:
+            _m_begin(len(prompt))
             res = await run_in_threadpool(_blocking, prompt, mt, temp, extra)
         except Exception as e:
+            _m_clear()
             _log("complete engine error: %s" % str(e))
             return {"text": "ERR: " + str(e), "finish": "error", "tool_calls": [], "usage": _usage(0, 0.0, 0.0)}
     st = _Stop(stops)
@@ -525,6 +527,7 @@ async def _complete(prompt, mt, temp, stops, extra, tools=None):
     if tool_calls:
         finish = "tool_calls"
     pf = res.get("prefill_ms", 0.0)
+    _m_end(len(prompt), res.get("tokens", 0), pf, res.get("decode_ms", 0.0), finish, res)
     _log("complete finish=%s tokens=%d prefill_ms=%.1f decode_ms=%.1f tool_calls=%d"
         % (finish, res.get("tokens", 0), pf, res.get("decode_ms", 0.0), len(tool_calls)))
     return {"text": text, "reasoning": reasoning, "finish": finish, "tool_calls": tool_calls,
@@ -540,6 +543,7 @@ async def _stream(prompt, mt, temp, stops, extra, tools=None):
     try:
         await run_in_threadpool(_start)
         it = _ask_stream(prompt, mt, temp, extra)
+        _m_begin(len(prompt))
         yield _chunk(cid, [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}])
         st = _Stop(stops)
         final = None
@@ -568,6 +572,7 @@ async def _stream(prompt, mt, temp, stops, extra, tools=None):
                 break
             n += 1
             raw += st.feed(obj.get("delta", ""))
+            _m_tok()
             for ch in deltas():
                 yield ch
             if st.hit:
@@ -578,6 +583,7 @@ async def _stream(prompt, mt, temp, stops, extra, tools=None):
         f = final or {}
         fin = "stop" if st.hit else _finish(f.get("finish_reason"))
         reasoning, text, tool_calls = _result(raw, thinking, tools, fin != "length")
+        _m_end(len(prompt), f.get("tokens", n), f.get("prefill_ms", 0.0), f.get("decode_ms", 0.0), fin, f)
         _remember(prompt, raw, text, tool_calls)
         # testo trattenuto per un marker che poi non era una chiamata valida: non perderlo
         shown = _split(raw, thinking, tools, True)[1]
@@ -596,6 +602,7 @@ async def _stream(prompt, mt, temp, stops, extra, tools=None):
                     "error": {"message": str(e), "type": "server_error"}})
         yield "data: [DONE]\n\n"
     finally:
+        _m_clear()
         if it is not None and not finished:
             threading.Thread(target=_drain, args=(it, asyncio.get_running_loop()), daemon=True).start()
         else:
@@ -631,6 +638,169 @@ def static(name: str):
     if not os.path.isfile(path):
         return JSONResponse({"error": "not found"}, status_code=404)
     return FileResponse(path)
+
+
+# ---------------------------------------------------------------------------
+# STATISTICHE HARDWARE: GPU (NVML), banda PCIe, CPU e RAM (psutil)
+#   -> GET /api/stats (JSON) e GET /dashboard (static/dashboard.html)
+#   pip install nvidia-ml-py psutil   (entrambi opzionali: senza, i campi mancanti sono null)
+# ---------------------------------------------------------------------------
+try:
+    import pynvml as _nv
+    _nv.nvmlInit()
+except Exception:
+    _nv = None
+try:
+    import psutil as _ps
+    _ps.cpu_percent(None)                 # il primo giro azzera il contatore
+    _ps.cpu_percent(None, percpu=True)
+except Exception:
+    _ps = None
+_PCIE_LANE_GBS = {1: 0.25, 2: 0.5, 3: 0.985, 4: 1.969, 5: 3.938, 6: 7.563}   # GB/s per corsia e per direzione
+
+
+def _q(fn, *a):
+    try:
+        return fn(*a)
+    except Exception:
+        return None
+
+
+def _gpu_stats():
+    if _nv is None:
+        return []
+    out = []
+    for i in range(_q(_nv.nvmlDeviceGetCount) or 0):
+        h = _nv.nvmlDeviceGetHandleByIndex(i)
+        name = _q(_nv.nvmlDeviceGetName, h)
+        u, m = _q(_nv.nvmlDeviceGetUtilizationRates, h), _q(_nv.nvmlDeviceGetMemoryInfo, h)
+        gen, wid = _q(_nv.nvmlDeviceGetCurrPcieLinkGeneration, h), _q(_nv.nvmlDeviceGetCurrPcieLinkWidth, h)
+        gmax, wmax = _q(_nv.nvmlDeviceGetMaxPcieLinkGeneration, h), _q(_nv.nvmlDeviceGetMaxPcieLinkWidth, h)
+        rx = _q(_nv.nvmlDeviceGetPcieThroughput, h, _nv.NVML_PCIE_UTIL_RX_BYTES)   # KB/s, host -> GPU
+        tx = _q(_nv.nvmlDeviceGetPcieThroughput, h, _nv.NVML_PCIE_UTIL_TX_BYTES)   # KB/s, GPU -> host
+        pw, pl = _q(_nv.nvmlDeviceGetPowerUsage, h), _q(_nv.nvmlDeviceGetEnforcedPowerLimit, h)   # mW
+        out.append({
+            "index": i,
+            "name": name.decode() if isinstance(name, bytes) else name,
+            "util": u.gpu if u else None, "mem_util": u.memory if u else None,
+            "vram_used": m.used if m else None, "vram_total": m.total if m else None,
+            "temp": _q(_nv.nvmlDeviceGetTemperature, h, _nv.NVML_TEMPERATURE_GPU),
+            "fan": _q(_nv.nvmlDeviceGetFanSpeed, h),
+            "power_w": pw / 1000 if pw is not None else None,
+            "power_limit_w": pl / 1000 if pl is not None else None,
+            "clock_sm": _q(_nv.nvmlDeviceGetClockInfo, h, _nv.NVML_CLOCK_SM),
+            "pcie": {"gen": gen, "width": wid, "gen_max": gmax, "width_max": wmax,
+                     "rx_gbs": rx / 1e6 if rx is not None else None,
+                     "tx_gbs": tx / 1e6 if tx is not None else None,
+                     "max_gbs": round(_PCIE_LANE_GBS.get(gen, 0) * wid, 2) if gen and wid else None},
+        })
+    return out
+
+
+def _cpu_stats():
+    if _ps is None:
+        return {}
+    temp = None
+    try:   # sensors_temperatures esiste solo su Linux/FreeBSD
+        sensors = _ps.sensors_temperatures() if hasattr(_ps, "sensors_temperatures") else {}
+        for k in ("coretemp", "k10temp", "zenpower", "cpu_thermal", "acpitz"):
+            if sensors.get(k):
+                temp = max(s.current for s in sensors[k])
+                break
+    except Exception:
+        pass
+    vm, fq = _ps.virtual_memory(), _q(_ps.cpu_freq)
+    rss = None
+    if _proc is not None and _proc.poll() is None:
+        rss = _q(lambda: _ps.Process(_proc.pid).memory_info().rss)
+    return {"util": _ps.cpu_percent(None), "cores": _ps.cpu_percent(None, percpu=True),
+            "temp": temp, "freq": round(fq.current) if fq else None,
+            "ram_used": vm.used, "ram_total": vm.total, "engine_rss": rss}
+
+
+# ---- Metriche di generazione: token/s e prefill (alimentano /api/stats -> "gen") ----
+from collections import deque
+_MET = {"live": None, "reqs": deque(maxlen=120), "tot": {"requests": 0, "tokens": 0, "decode_ms": 0.0, "prefill_ms": 0.0}}
+_MLOCK = threading.Lock()
+_EST_CHARS_PER_TOK = 3.8   # il daemon non comunica i token del prompt: li stimiamo dai caratteri
+
+
+def _m_begin(chars):
+    with _MLOCK:
+        _MET["live"] = {"t0": time.time(), "chars": chars, "tokens": 0, "ts": deque(maxlen=32)}
+
+
+def _m_tok():
+    now = time.time()
+    with _MLOCK:
+        if _MET["live"]:
+            _MET["live"]["tokens"] += 1
+            _MET["live"]["ts"].append(now)
+
+
+def _m_clear():
+    with _MLOCK:
+        _MET["live"] = None
+
+
+def _m_end(chars, tokens, prefill_ms, decode_ms, finish, f=None):
+    f = f or {}
+    pt = f.get("prompt_tokens") or f.get("prefill_tokens") or f.get("n_prompt")   # se un domani il daemon li invia
+    exact = bool(pt)
+    pt = pt or max(1, round(chars / _EST_CHARS_PER_TOK))
+    with _MLOCK:
+        _MET["reqs"].append({
+            "tokens": tokens, "prefill_ms": prefill_ms, "decode_ms": decode_ms,
+            "tps": tokens / (decode_ms / 1000) if decode_ms > 0 and tokens else None,
+            "prompt_chars": chars, "prompt_tokens": pt, "prompt_exact": exact,
+            "pf_tps": pt / (prefill_ms / 1000) if prefill_ms > 0 else None, "finish": finish})
+        t = _MET["tot"]
+        t["requests"] += 1
+        t["tokens"] += tokens
+        t["decode_ms"] += decode_ms
+        t["prefill_ms"] += prefill_ms
+        _MET["live"] = None
+
+
+def _met_snapshot():
+    now = time.time()
+    with _MLOCK:
+        L, R, T = _MET["live"], list(_MET["reqs"]), dict(_MET["tot"])
+        live = None
+        if L:
+            ts = list(L["ts"])
+            rate = (len(ts) - 1) / (ts[-1] - ts[0]) if len(ts) > 1 and ts[-1] > ts[0] else None
+            if ts and now - ts[-1] > 2:
+                rate = 0.0   # nessun token da piu' di 2 s
+            live = {"phase": "decode" if ts else "prefill", "tokens": L["tokens"], "elapsed": now - L["t0"], "tps": rate}
+    rates = [r["tps"] for r in R if r["tps"]]
+    pf = [r["prefill_ms"] for r in R]
+    last = R[-1] if R else {}
+    busy = T["prefill_ms"] + T["decode_ms"]
+    return {
+        "live": live,
+        "total": {"requests": T["requests"], "tokens": T["tokens"]},
+        "tps": {"last": last.get("tps"), "best": max(rates) if rates else None, "worst": min(rates) if rates else None,
+                "avg": T["tokens"] / (T["decode_ms"] / 1000) if T["decode_ms"] > 0 else None},
+        "prefill": {"last": last.get("prefill_ms"), "avg": sum(pf) / len(pf) if pf else None,
+                    "min": min(pf) if pf else None, "max": max(pf) if pf else None,
+                    "share": T["prefill_ms"] / busy if busy > 0 else None,
+                    "prompt_tokens": last.get("prompt_tokens"), "exact": last.get("prompt_exact", False),
+                    "tps": last.get("pf_tps"), "chars": last.get("prompt_chars")},
+        "recent": [{"tps": r["tps"], "prefill_ms": r["prefill_ms"], "tokens": r["tokens"]} for r in R[-30:]],
+    }
+
+
+@app.get("/api/stats")
+async def api_stats():
+    snap = await run_in_threadpool(lambda: {"t": time.time(), "nvml": _nv is not None, "psutil": _ps is not None,
+                                            "gpus": _gpu_stats(), "cpu": _cpu_stats(), "gen": _met_snapshot()})
+    return JSONResponse(snap, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
+def dashboard():
+    return FileResponse(os.path.join(_STATIC, "dashboard.html"), media_type="text/html")
 
 
 @app.get("/health")

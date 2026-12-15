@@ -120,13 +120,50 @@ main{flex:1;overflow-y:auto;overscroll-behavior:contain}
 .hint{margin-top:8px;font-size:12px;color:var(--dim);text-align:center}
 #down{position:absolute;left:50%;top:-46px;translate:-50% 0;display:grid;place-items:center;width:36px;height:36px;border:1px solid var(--line);border-radius:50%;background:var(--panel);box-shadow:0 4px 14px rgba(0,0,0,.25)}
 @media(max-width:560px){.hint{display:none}.msg.assistant{padding-left:0}.msg.assistant::before{display:none}.logo span{display:none}}
+/* rifinitura chat */
+.top{box-shadow:0 10px 30px -22px #000}
+.hw{gap:10px;text-decoration:none;transition:.15s}.hw:hover{border-color:var(--acc);color:var(--ink)}
+.hw b{font-weight:600;color:var(--acc);font-variant-numeric:tabular-nums}.hw.hot b{color:var(--err)}
+#empty h1{font-size:clamp(28px,5.4vw,42px);font-weight:700;letter-spacing:-.035em}
+.sug{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;max-width:660px;margin-inline:auto}
+.sug button{padding:14px 16px;border-radius:14px;text-align:left;line-height:1.4;color:var(--ink)}
+.sug button:hover{background:var(--raise)}
+.msg.assistant::before{box-shadow:0 0 0 4px color-mix(in oklab,var(--acc) 12%,transparent)}
+.msg.user .bd{box-shadow:0 6px 20px -14px #000}
+.box{background:color-mix(in oklab,var(--panel) 86%,transparent);backdrop-filter:blur(16px)}
+.ft .act{border:1px solid transparent}.ft .act:hover{border-color:var(--line)}
+.stat{font-variant-numeric:tabular-nums}
+.hint kbd{padding:1px 6px;border:1px solid var(--line);border-radius:5px;background:var(--panel);font:11px var(--sans)}
+/* barra laterale, uguale a quella della dashboard */
+body{display:grid;grid-template-columns:68px minmax(0,1fr);grid-template-rows:auto minmax(0,1fr) auto}
+.rail{grid-row:1/-1;position:relative;z-index:30;display:flex;flex-direction:column;align-items:center;gap:6px;padding:calc(18px + env(safe-area-inset-top)) 0 calc(18px + env(safe-area-inset-bottom));background:var(--panel);border-right:1px solid var(--line)}
+.rail .mk{width:28px;height:28px;margin-bottom:18px;border-radius:9px;background:linear-gradient(135deg,var(--acc),var(--acc2))}
+.rail a{display:grid;place-items:center;width:44px;height:44px;border-radius:12px;color:var(--dim);text-decoration:none;transition:.15s}
+.rail a:hover{background:var(--raise);color:var(--ink)}
+.rail a.on{background:color-mix(in oklab,var(--acc) 15%,transparent);color:var(--acc)}
+.rail svg{width:21px;height:21px}
+.top,main,.dock{grid-column:2}
+.logo i{display:none}
+@media(max-width:700px){
+  body{grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto minmax(0,1fr) auto}
+  .rail{grid-row:auto;flex-direction:row;padding:calc(8px + env(safe-area-inset-top)) 14px 8px;border-right:0;border-bottom:1px solid var(--line)}
+  .rail .mk{margin:0 8px 0 0}
+  .top,main,.dock{grid-column:1}
+  .top{padding-top:10px}
+}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
 <body>
+<nav class="rail" aria-label="Navigazione">
+  <i class="mk"></i>
+  <a href="/" class="on" title="Chat" aria-label="Chat" aria-current="page"><svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg></a>
+  <a href="/dashboard" id="rh" title="Dashboard hardware" aria-label="Dashboard hardware"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg></a>
+</nav>
 <header class="top">
   <div class="logo"><i></i><span>sevente</span></div>
   <span class="chip"><span id="dot"></span>q4<span id="tps" hidden></span></span>
+  <a class="chip hw" id="hw" href="/dashboard" title="Apri la dashboard hardware">Hardware</a>
   <span class="sp"></span>
   <button class="ib" id="bExp" data-i="dl" title="Esporta in Markdown" aria-label="Esporta in Markdown"></button>
   <button class="ib" id="bNew" data-i="plus" title="Nuova chat" aria-label="Nuova chat"></button>
@@ -154,7 +191,7 @@ main{flex:1;overflow-y:auto;overscroll-behavior:contain}
     <textarea id="in" rows="1" placeholder="Scrivi un messaggio" aria-label="Messaggio" enterkeyhint="send" autocomplete="off"></textarea>
     <button class="send" id="send" aria-label="Invia"></button>
   </div>
-  <div class="hint">Invio per inviare, Maiusc+Invio per andare a capo, Esc per fermare</div>
+  <div class="hint"><kbd>Invio</kbd> invia, <kbd>Maiusc</kbd>+<kbd>Invio</kbd> va a capo, <kbd>Esc</kbd> ferma, <kbd>Ctrl</kbd>+<kbd>K</kbd> nuova chat</div>
 </footer>
 
 <script>
@@ -305,7 +342,9 @@ function paint(m,raw,live){
     m.think.hidden=false;
     m.tc.textContent=th;
     if(!m.seen){m.seen=1;m.think.open=true}
-    m.sum.textContent=e<0?"Sto ragionando…":"Ragionamento";
+    if(live&&e<0&&!m.ts)m.ts=performance.now();
+    if(live&&e>=0&&m.ts&&!m.dur)m.dur=Math.max(1,Math.round((performance.now()-m.ts)/1000));
+    m.sum.textContent=e<0?"Sto ragionando…":"Ragionamento"+(m.dur?" ("+m.dur+" s)":"");
     if(e>=0&&!m.fold){m.fold=1;m.think.open=false}
   }else if(live)ans=ans.replace(partialTag,"");
   m.rp.innerHTML=md(ans.trim());
@@ -607,6 +646,22 @@ panel.addEventListener("focusin",async e=>{
     $("models").replaceChildren(...(j.data||[]).map(x=>Object.assign(document.createElement("option"),{value:x.id})));
   }catch{}
 });
+
+/* HARDWARE: pillola in alto, apre /dashboard */
+const hw=$("hw");
+async function hwTick(){
+  if(document.hidden)return;
+  const b=String(cfg.url||"").trim().replace(/\/v1(\/.*)?$/,"").replace(/\/+$/,"");
+  hw.href=$("rh").href=b+"/dashboard";
+  try{
+    const g=(await(await fetch(b+"/api/stats",{cache:"no-store"})).json()).gpus?.[0];
+    if(!g)throw 0;
+    hw.innerHTML=`<span>GPU <b>${g.util??"–"}%</b></span><b>${g.temp??"–"}°C</b>`;
+    hw.classList.toggle("hot",g.temp>=85);
+  }catch{hw.textContent="Hardware"}
+}
+hwTick();setInterval(hwTick,2000);
+document.addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"){e.preventDefault();$("bNew").click()}});
 
 /* AVVIO */
 msgs.forEach(x=>x.role==="user"?addUser(x.content):addAssistant(x.content));

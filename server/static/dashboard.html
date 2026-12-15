@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>Sevente, hardware</title>
+<style>
+:root{color-scheme:dark light;--bg:#0a0c10;--panel:#141922;--raise:#1a202b;--ink:#eceff4;--dim:#8f9bad;--line:#232b38;--a:#5ee0c8;--b:#7aa6ff;--w:#ffb454;--h:#ff6b6b;--sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",Arial,sans-serif}
+@media(prefers-color-scheme:light){:root{--bg:#f3f5f8;--panel:#fff;--raise:#eef1f5;--ink:#151a21;--dim:#637083;--line:#e1e6ed;--a:#0b9a82;--b:#3566d8;--w:#c26d00;--h:#d52f3c}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100dvh;display:flex;background:var(--bg);color:var(--ink);font:14px/1.5 var(--sans);-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}
+a{color:inherit;text-decoration:none}
+svg{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+:focus-visible{outline:2px solid var(--a);outline-offset:2px}
+nav{position:sticky;top:0;align-self:flex-start;height:100dvh;width:68px;flex:none;display:flex;flex-direction:column;align-items:center;gap:6px;padding:18px 0;background:var(--panel);border-right:1px solid var(--line)}
+nav .mk{width:28px;height:28px;margin-bottom:18px;border-radius:9px;background:linear-gradient(135deg,var(--a),var(--b))}
+nav a{display:grid;place-items:center;width:44px;height:44px;border-radius:12px;color:var(--dim)}
+nav a:hover{background:var(--raise);color:var(--ink)}
+nav a.on{background:color-mix(in oklab,var(--a) 15%,transparent);color:var(--a)}
+nav svg{width:21px;height:21px}
+main{flex:1;min-width:0;max-width:1280px;margin:0 auto;padding:max(22px,env(safe-area-inset-top)) max(24px,env(safe-area-inset-right)) 40px 24px}
+header{display:flex;align-items:center;flex-wrap:wrap;gap:6px 14px;margin-bottom:20px}
+h1{margin:0;font-size:26px;font-weight:700;letter-spacing:-.03em}
+.sub{color:var(--dim)}.sp{flex:1}
+.pill{display:inline-flex;align-items:center;gap:8px;padding:5px 12px;border:1px solid var(--line);border-radius:99px;background:var(--panel);color:var(--dim);font-size:13px}
+.pill i{width:8px;height:8px;border-radius:50%;background:var(--h)}
+.pill.on i{background:var(--a);box-shadow:0 0 10px var(--a)}
+select{max-width:260px;padding:5px 10px;border:1px solid var(--line);border-radius:10px;background:var(--panel);color:var(--ink);font:inherit}
+.warn{margin:0 0 14px;padding:10px 14px;border:1px solid var(--w);border-radius:12px;color:var(--w)}
+.grid{display:grid;grid-template-columns:repeat(12,1fr);gap:14px}
+.c{grid-column:span 3;min-width:0;padding:18px 20px;background:var(--panel);border:1px solid var(--line);border-radius:18px}
+.s4{grid-column:span 4}.s6{grid-column:span 6}.s8{grid-column:span 8}
+.c h2{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 14px;font-size:14px;font-weight:600;color:var(--dim)}
+.c h2 .pill{padding:2px 10px;font-size:12px;color:var(--ink)}
+.c h2 small{font-weight:400;font-size:12px}
+.trk{stroke:var(--raise)}.val{stroke:var(--a);transition:stroke-dasharray .6s cubic-bezier(.2,.8,.2,1),stroke .3s}
+.gw{position:relative;max-width:230px;margin:0 auto}
+.gw svg{display:block;width:100%;stroke-width:10}
+.gw b{position:absolute;left:0;right:0;bottom:0;text-align:center;font-size:30px;font-weight:650;letter-spacing:-.02em;line-height:1}
+.rw{position:relative;width:132px;margin:0 auto}
+.rw svg{display:block;width:100%;stroke-width:9}
+.rw div{position:absolute;inset:0;display:grid;place-content:center;text-align:center}
+.rw b{font-size:24px;font-weight:650;line-height:1.1}.rw span{font-size:12px;color:var(--dim)}
+.note{min-height:21px;margin:12px 0 0;text-align:center;color:var(--dim);font-size:13px}
+.bar{margin:16px 0}
+.bar>div:first-child{display:flex;justify-content:space-between;margin-bottom:6px}
+.tr{position:relative;height:10px;border-radius:6px;background:var(--raise);overflow:hidden}
+.tr i{position:absolute;inset:0 auto 0 0;width:0;min-width:3px;border-radius:6px;transition:width .5s cubic-bezier(.2,.8,.2,1)}
+.tr .pk{position:absolute;top:0;bottom:0;width:2px;background:var(--ink);opacity:.55}
+#rxb{background:var(--a)}#txb{background:var(--b)}
+.ch{height:170px}
+.ch svg{display:block;width:100%;height:100%;overflow:visible;stroke-width:1}
+.ch line{stroke:var(--line);vector-effect:non-scaling-stroke}
+.ch polyline{fill:none;stroke-width:2;vector-effect:non-scaling-stroke;stroke-linejoin:round}
+.ch polygon{stroke:none;opacity:.1}
+.lg{display:flex;flex-wrap:wrap;gap:6px 20px;margin-top:14px;color:var(--dim)}
+.lg span{display:inline-flex;align-items:center;gap:7px}
+.lg i{width:10px;height:10px;border-radius:3px}
+.lg b{color:var(--ink);font-weight:600}
+.cores{display:flex;align-items:flex-end;gap:3px;height:170px}
+.cores i{flex:1;min-width:3px;min-height:3px;border-radius:3px 3px 1px 1px;transition:height .5s,background .3s}
+.kv{margin:0;display:grid;gap:10px}
+.kv div{display:flex;justify-content:space-between;gap:12px;padding-bottom:10px;border-bottom:1px solid var(--line)}
+.kv div:last-child{padding:0;border:0}
+.kv dt{color:var(--dim)}.kv dd{margin:0;font-weight:600;text-align:right}
+.kv.two{grid-template-columns:1fr 1fr;gap:10px 32px}
+.kv.two div:nth-last-child(2){padding:0;border:0}
+@media(max-width:700px){.kv.two{grid-template-columns:1fr}.kv.two div:nth-last-child(2){padding-bottom:10px;border-bottom:1px solid var(--line)}}
+@media(max-width:1060px){.c{grid-column:span 6!important}}
+@media(max-width:700px){
+  body{flex-direction:column}
+  nav{position:static;align-self:stretch;flex-direction:row;width:auto;height:auto;padding:10px 16px;border-right:0;border-bottom:1px solid var(--line)}
+  nav .mk{margin:0 8px 0 0}
+  main{padding:18px 16px 32px}
+  .c{grid-column:1/-1!important}
+}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<nav aria-label="Navigazione">
+  <i class="mk"></i>
+  <a href="/" title="Chat" aria-label="Chat"><svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg></a>
+  <a href="/dashboard" class="on" title="Hardware" aria-label="Hardware" aria-current="page"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg></a>
+</nav>
+<main>
+  <header>
+    <h1>Dashboard</h1>
+    <span class="sub" id="gname"></span>
+    <span class="sp"></span>
+    <select id="gsel" hidden aria-label="Scheda video"></select>
+    <span class="pill" id="st" role="status"><i></i><span>In attesa dei dati</span></span>
+  </header>
+  <p class="warn" id="warn" hidden></p>
+  <div class="grid" id="grid">
+    <section class="c s6" id="pc">
+      <h2>Banda PCIe <span class="pill" id="lk">–</span></h2>
+      <div class="bar"><div><span>Verso la GPU</span><b id="rxv">–</b></div><div class="tr"><i id="rxb"></i><span class="pk" id="rxp"></span></div></div>
+      <div class="bar"><div><span>Dalla GPU</span><b id="txv">–</b></div><div class="tr"><i id="txb"></i><span class="pk" id="txp"></span></div></div>
+      <p class="note" id="pn" style="text-align:left"></p>
+    </section>
+    <section class="c s8">
+      <h2>Andamento, ultimi 90 secondi <small>scala da 0 a 100, in % e °C</small></h2>
+      <div class="ch"><svg id="cs" viewBox="0 0 300 100" preserveAspectRatio="none" role="img" aria-label="Storico di carico e temperatura">
+        <line x1="0" x2="300" y1="0" y2="0"/><line x1="0" x2="300" y1="25" y2="25"/><line x1="0" x2="300" y1="50" y2="50"/><line x1="0" x2="300" y1="75" y2="75"/><line x1="0" x2="300" y1="100" y2="100"/>
+        <g id="ser"></g></svg></div>
+      <div class="lg">
+        <span><i style="background:var(--a)"></i>Carico GPU <b id="lg0">–</b></span>
+        <span><i style="background:var(--b)"></i>Carico CPU <b id="lg1">–</b></span>
+        <span><i style="background:var(--w)"></i>Temperatura GPU <b id="lg2">–</b></span>
+      </div>
+    </section>
+    <section class="c s4">
+      <h2>Thread della CPU <small id="cn"></small></h2>
+      <div class="cores" id="co"></div>
+    </section>
+  </div>
+</main>
+<script>
+"use strict";
+const $=i=>document.getElementById(i),N=90,H={g:[],c:[],t:[],s:[],m:[]},pk={rx:0,tx:0};
+const D="M10 62A50 50 0 0 1 110 62";
+const nz=v=>v!=null&&isFinite(v);
+const col=(p,w=60,h=85)=>p<w?"var(--a)":p<h?"var(--w)":"var(--h)";
+const bw=v=>!nz(v)?"–":v>=1?v.toFixed(2)+" GB/s":Math.round(v*1e3)+" MB/s";
+const gb=b=>nz(b)?(b/2**30).toFixed(1):"–";
+const pc=v=>nz(v)?Math.round(v)+"%":null;
+let sel=0,busy=0;
+
+// Gauge ad arco (carico, temperatura, potenza) e anelli (memoria), generati qui per non ripetere il markup.
+$("grid").insertAdjacentHTML("afterbegin",[["gl","Carico GPU"],["gt","Temperatura GPU"],["gp","Potenza assorbita"],["cu","Carico CPU"]].map(([k,t])=>
+  `<section class="c"><h2>${t}</h2><div class="gw"><svg viewBox="0 0 120 68" aria-hidden="true"><path class="trk" d="${D}"/><path class="val" id="${k}" pathLength="100" d="${D}"/></svg><b id="${k}v">–</b></div><p class="note" id="${k}n"></p></section>`).join(""));
+$("pc").insertAdjacentHTML("afterend",[["vr","Memoria video"],["rm","Memoria di sistema"]].map(([k,t])=>
+  `<section class="c"><h2>${t}</h2><div class="rw"><svg viewBox="0 0 100 100" aria-hidden="true"><circle class="trk" cx="50" cy="50" r="44"/><circle class="val" id="${k}" cx="50" cy="50" r="44" pathLength="100" transform="rotate(-90 50 50)"/></svg><div><b id="${k}v">–</b><span id="${k}u"></span></div></div><p class="note" id="${k}n"></p></section>`).join(""));
+
+const KV=(p,rows,cl="")=>`<dl class="kv ${cl}">${rows.map((l,i)=>`<div><dt>${l}</dt><dd id="${p}${i}">–</dd></div>`).join("")}</dl>`;
+const GL=[0,25,50,75,100].map(y=>`<line x1="0" x2="300" y1="${y}" y2="${y}"/>`).join("");
+$("grid").insertAdjacentHTML("afterbegin",
+  `<section class="c"><h2>Token al secondo</h2><div class="gw"><svg viewBox="0 0 120 68" aria-hidden="true"><path class="trk" d="${D}"/><path class="val" id="tp" pathLength="100" d="${D}"/></svg><b id="tpv">–</b></div><p class="note" id="tpn"></p></section>
+  <section class="c"><h2>Generazione</h2>${KV("k",["Ultima risposta","Media","Migliore","Peggiore","Richieste","Token generati"])}</section>
+  <section class="c s6"><h2>Prefill <span class="pill" id="pfs">–</span></h2>${KV("p",["Ultimo prefill","Prefill medio","Più veloce","Più lento","Quota del tempo totale","Token del prompt","Velocità effettiva","Caratteri del prompt"],"two")}<p class="note" id="pfn" style="text-align:left"></p></section>
+  <section class="c s8"><h2>Token al secondo, ultimi 90 secondi <small id="tsc"></small></h2><div class="ch"><svg viewBox="0 0 300 100" preserveAspectRatio="none" role="img" aria-label="Storico dei token al secondo">${GL}<g id="tser"></g></svg></div><div class="lg"><span><i style="background:var(--a)"></i>Adesso <b id="tl0">–</b></span><span><i style="background:var(--w)"></i>Media <b id="tl1">–</b></span></div></section>
+  <section class="c s4"><h2>Prefill per richiesta <small id="pbn"></small></h2><div class="cores" id="pb"></div></section>`);
+
+function set(k,p,c,v,n,u){
+  const e=$(k);
+  e.style.strokeDasharray=(nz(p)?Math.min(100,Math.max(.01,p)):0)+" 100";
+  e.style.stroke=c;
+  $(k+"v").textContent=v??"–";
+  $(k+"n").textContent=n||"";
+  if(u!=null)$(k+"u").textContent=u;
+}
+
+function draw(s){
+  drawGen(s);
+  const gs=s.gpus||[],G=gs[sel]||{},C=s.cpu||{},P=G.pcie||{},gsel=$("gsel");
+  if(gs.length>1&&gsel.options.length!==gs.length){gsel.replaceChildren(...gs.map((g,i)=>new Option("GPU "+i+": "+g.name,i)));gsel.hidden=false}
+  $("gname").textContent=G.name||"Nessuna GPU NVIDIA rilevata";
+  $("warn").hidden=s.nvml&&s.psutil;
+  $("warn").textContent=!s.nvml?"Dati GPU non disponibili: installa il modulo con pip install nvidia-ml-py e riavvia il server.":"Dati CPU e RAM non disponibili: installa il modulo con pip install psutil e riavvia il server.";
+
+  set("gl",G.util,col(G.util),pc(G.util),nz(G.clock_sm)?G.clock_sm+" MHz sui core":"");
+  set("gt",G.temp,col(G.temp,65,80),nz(G.temp)?Math.round(G.temp)+"°C":null,nz(G.fan)?"Ventola al "+G.fan+"%":"");
+  const pp=G.power_w/G.power_limit_w*100;
+  set("gp",pp,col(pp,75,95),nz(G.power_w)?Math.round(G.power_w)+" W":null,nz(G.power_limit_w)?"Limite "+Math.round(G.power_limit_w)+" W":"");
+  set("cu",C.util,col(C.util),pc(C.util),[nz(C.temp)?Math.round(C.temp)+"°C":"",nz(C.freq)?(C.freq/1000).toFixed(1)+" GHz":""].filter(Boolean).join(", "));
+
+  const vp=G.vram_used/G.vram_total*100,rp=C.ram_used/C.ram_total*100;
+  set("vr",vp,col(vp,75,92),gb(G.vram_used),nz(vp)?"Occupata al "+Math.round(vp)+"%":"",nz(vp)?"di "+gb(G.vram_total)+" GB":"");
+  set("rm",rp,col(rp,75,92),gb(C.ram_used),nz(C.engine_rss)?"Il motore usa "+gb(C.engine_rss)+" GB":(nz(rp)?"Occupata al "+Math.round(rp)+"%":""),nz(rp)?"di "+gb(C.ram_total)+" GB":"");
+
+  const mx=P.max_gbs||0;
+  for(const d of["rx","tx"]){
+    const v=P[d+"_gbs"];pk[d]=Math.max(pk[d],v||0);
+    $(d+"v").textContent=bw(v);
+    $(d+"b").style.width=(mx&&nz(v)?Math.min(100,v/mx*100):0)+"%";
+    $(d+"p").style.left=(mx?Math.min(99,pk[d]/mx*100):0)+"%";
+  }
+  $("lk").textContent=P.gen?"Gen "+P.gen+" ×"+P.width:"–";
+  $("pn").textContent=mx?"Banda teorica di "+mx.toFixed(1)+" GB/s per direzione. La linea chiara segna il picco da quando hai aperto la pagina."+(P.gen<P.gen_max||P.width<P.width_max?" A riposo il link può scendere sotto il massimo (Gen "+P.gen_max+" ×"+P.width_max+").":""):"Dati PCIe non disponibili.";
+
+  for(const[k,v]of[["g",G.util],["c",C.util],["t",G.temp]]){const a=H[k];a.push(nz(v)?v:0);if(a.length>N)a.shift()}
+  $("ser").innerHTML=[["g","--a"],["c","--b"],["t","--w"]].map(([k,c])=>{
+    const a=H[k],x0=(N-a.length)*300/(N-1),p=a.map((v,i)=>(x0+i*300/(N-1)).toFixed(1)+","+(100-Math.min(100,v))).join(" ");
+    return `<polygon points="${p} 300,100 ${x0.toFixed(1)},100" style="fill:var(${c})"/><polyline points="${p}" style="stroke:var(${c})"/>`}).join("");
+  $("lg0").textContent=pc(G.util)||"–";$("lg1").textContent=pc(C.util)||"–";$("lg2").textContent=nz(G.temp)?Math.round(G.temp)+"°C":"–";
+
+  const co=$("co"),cs=C.cores||[];
+  if(co.children.length!==cs.length)co.innerHTML=cs.map(()=>"<i></i>").join("");
+  cs.forEach((v,i)=>{const e=co.children[i];e.style.height=Math.max(v,2)+"%";e.style.background=v<70?"var(--b)":v<90?"var(--w)":"var(--h)"});
+  $("cn").textContent=cs.length?cs.length+" thread":"";
+}
+
+const fms=v=>!nz(v)?"–":v>=1000?(v/1000).toFixed(2)+" s":Math.round(v)+" ms";
+const fts=v=>nz(v)?v.toFixed(1)+" tok/s":"–";
+const fn=v=>nz(v)?Math.round(v).toLocaleString("it-IT"):"–";
+const nm=v=>[10,25,50,100,150,200,300,500,1000].find(x=>v<=x)||Math.ceil(v/500)*500;
+function line(a,c,mx,dash){
+  const x0=(N-a.length)*300/(N-1),p=a.map((v,i)=>(x0+i*300/(N-1)).toFixed(1)+","+(100-Math.min(100,v/mx*100)).toFixed(1)).join(" ");
+  return (dash?"":`<polygon points="${p} 300,100 ${x0.toFixed(1)},100" style="fill:var(${c})"/>`)+`<polyline points="${p}" style="stroke:var(${c})${dash?";stroke-dasharray:"+dash:""}"/>`;
+}
+function drawGen(s){
+  const g=s.gen||{},L=g.live,T=g.tps||{},F=g.prefill||{},tot=g.total||{};
+  const cur=L&&L.phase==="decode"&&nz(L.tps)?L.tps:null,val=cur??T.last,mx=nm(Math.max(T.best||0,cur||0,1));
+  set("tp",val/mx*100,"var(--a)",nz(val)?val.toFixed(1):null,
+    L?(L.phase==="prefill"?"Prefill in corso da "+L.elapsed.toFixed(1)+" s":"In generazione, "+L.tokens+" token"):nz(T.last)?"Ultima risposta":"Nessuna richiesta finora");
+  const w=(p,a)=>a.forEach((v,i)=>{$(p+i).textContent=v}),ex=F.exact?"":"~";
+  w("k",[fts(T.last),fts(T.avg),fts(T.best),fts(T.worst),fn(tot.requests),fn(tot.tokens)]);
+  w("p",[fms(F.last),fms(F.avg),fms(F.min),fms(F.max),nz(F.share)?(F.share*100).toFixed(1)+"%":"–",nz(F.prompt_tokens)?ex+fn(F.prompt_tokens):"–",nz(F.tps)?ex+fn(F.tps)+" tok/s":"–",fn(F.chars)]);
+  $("pfs").textContent=L?(L.phase==="prefill"?"In corso":"Completato"):"A riposo";
+  $("pfn").textContent=!tot.requests?"Il prefill è il tempo che il motore impiega a leggere il prompt prima del primo token."
+    :F.exact?"La velocità effettiva include la parte di prompt già in cache."
+    :"Il motore non comunica i token del prompt: il numero è stimato dai caratteri (~). La velocità effettiva include la parte di prompt già in cache, quindi sale quando il prefill viene riusato.";
+  H.s.push(cur??0);H.m.push(T.avg||0);
+  if(H.s.length>N){H.s.shift();H.m.shift()}
+  const top=nm(Math.max(...H.s,...H.m,1));
+  $("tsc").textContent="scala da 0 a "+top+" tok/s";
+  $("tser").innerHTML=line(H.s,"--a",top)+line(H.m,"--w",top,"4 3");
+  $("tl0").textContent=fts(cur??0);$("tl1").textContent=fts(T.avg);
+  const R=(g.recent||[]).map(r=>r.prefill_ms),pb=$("pb"),key=R.join();
+  if(pb.dataset.k!==key){
+    pb.dataset.k=key;
+    const m=Math.max(...R,1);
+    pb.innerHTML=R.map(v=>`<i title="${fms(v)}" style="height:${Math.max(v/m*100,2)}%;background:var(--b)"></i>`).join("");
+    $("pbn").textContent=R.length?"ultime "+R.length+", la più lunga è "+fms(m):"";
+  }
+}
+
+function live(on){$("st").className="pill"+(on?" on":"");$("st").lastChild.textContent=on?"In diretta":"Server non raggiungibile"}
+async function tick(){
+  if(document.hidden||busy)return;
+  busy=1;
+  try{
+    const r=await fetch("/api/stats",{cache:"no-store"});
+    if(!r.ok)throw new Error(r.status);
+    const s=await r.json();
+    live(true);draw(s);
+  }catch(e){live(false)}
+  busy=0;
+}
+$("gsel").onchange=e=>{sel=+e.target.value;H.g.length=H.c.length=H.t.length=0;pk.rx=pk.tx=0};
+document.addEventListener("visibilitychange",tick);
+tick();setInterval(tick,1000);
+</script>
+</body>
+</html>
