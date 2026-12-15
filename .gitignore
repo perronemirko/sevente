@@ -29,3 +29,6 @@ build.log
 used.q4exp
 used_q36.q4exp
 q4_checkpoint.ckpt
+# local config / planning notes (machine-local, not source)
+src/adaptive_runtime/adaptive_runtime.conf
+plans/
