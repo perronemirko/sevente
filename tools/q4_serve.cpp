@@ -32,6 +32,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "../src/engine.h"
@@ -279,6 +280,53 @@ static bool next_request(long& id, std::string& line) {
     return true;
 }
 
+extern char** environ;
+
+// Log verbose di avvio: stampa TUTTE le env Q4_* effettivamente impostate (dopo il parsing degli
+// argv, cosi' anche quelle settate dai flag --graph/--fuse/... appaiono), ordinate per nome.
+// Poi elenca i default delle note Q4_* non impostate, per riferimento rapido.
+static void dump_q4_env() {
+    std::vector<std::pair<std::string, std::string>> vars;
+    for (char** e = environ; *e; ++e) {
+        std::string s(*e);
+        if (s.size() > 3 && s.compare(0, 3, "Q4_") == 0) {
+            size_t eq = s.find('=');
+            if (eq != std::string::npos) vars.emplace_back(s.substr(0, eq), s.substr(eq + 1));
+        }
+    }
+    std::sort(vars.begin(), vars.end());
+    fprintf(stderr, "[env] variabili Q4_* impostate (%zu):\n", vars.size());
+    for (size_t i = 0; i < vars.size(); ++i)
+        fprintf(stderr, "[env]   %s=%s\n", vars[i].first.c_str(), vars[i].second.c_str());
+    // Default delle variabili note non impostate (valori effective nel codice).
+    static const char* known[] = {
+        "Q4_FUSE=0", "Q4_GRAPH=0", "Q4_QSA=0", "Q4_DENSE_ON_RAM=0", "Q4_MTP_GPU=0",
+        "Q4_VRAM_MARGIN_MB=256", "Q4_GRAPH_MARGIN_MB=1024", "Q4_VRAM_PIN_GB=(illimitato)",
+        "Q4_NANCHECK=0", "Q4_DBG_RES=0", "Q4_DEBUG_LAYER32=0",
+        "Q4_NL_THRESH=16", "Q4_MV_MINBLK=0",
+        "Q4_PREFILL_CHUNK=256", "Q4_PREFILL_BLOCK=4*Q4_PREFILL_CHUNK",
+        "Q4_PF_RING=0", "Q4_PF_RING_BUDGET=auto", "Q4_PF_STREAM_MIN=auto",
+        "Q4_PF_HC=1", "Q4_PF_DN=1", "Q4_PF_ATT=1", "Q4_PF_GEMM=1", "Q4_PF_GEMM_DIAG=0",
+        "Q4_PF_PROF=0", "Q4_PF_MOE=1",
+        "Q4_PROMOTE_EVERY=0", "Q4_PROMOTE_PATH=used.q4exp",
+        "Q4_CKPT_EVERY=2048", "Q4_CKPT_MB=2048", "Q4_BATCH_PREFILL=auto(!ckpt)",
+        "Q4_LOG=(routing log app.py)",
+    };
+    bool any_unset = false;
+    for (size_t i = 0; !any_unset && i < sizeof(known) / sizeof(known[0]); ++i) {
+        std::string kv(known[i]);
+        size_t eq = kv.find('=');
+        std::string name = kv.substr(0, eq);
+        bool set = false;
+        for (size_t j = 0; j < vars.size(); ++j) if (vars[j].first == name) { set = true; break; }
+        if (!set) {
+            if (!any_unset) { fprintf(stderr, "[env] default (non impostate):\n"); any_unset = true; }
+            fprintf(stderr, "[env]   %s\n", known[i]);
+        }
+    }
+    fflush(stderr);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "uso: %s <shard1.gguf> [--ctx 2048] [--gpu | --gpu-full [--expert-vram-pct P] [--expert-list FILE] [--kv-host] [--kv-q8] [--dense-on-ram] | --mmap] [--mtp] [--graph] [--fuse]\n", argv[0]); return 2; }
     std::string path = argv[1];
@@ -312,6 +360,9 @@ int main(int argc, char** argv) {
     if (mmap) gpu_full = true;
     // --mtp sul percorso GPU richiede Q4_MTP_GPU=1 (letta nel costruttore di GpuForward): lo imposta il flag stesso.
     if (mtp && gpu_full) setenv("Q4_MTP_GPU", "1", 0);
+
+    // Log completo della configurazione env (dopo i setenv dei flag CLI): una riga per variabile.
+    dump_q4_env();
 
     GGUFFile* g = nullptr;
     try {
