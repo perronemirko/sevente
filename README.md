@@ -209,7 +209,22 @@ supera il limite per-block CUDA oltre). MTP su GPU-full solo con `Q4_MTP_GPU=1`.
 - **Memory planner**: a startup (solo `--gpu-full`) costruisce un `MemorySnapshot` da `gpu_stats()` + `Engine::stats()` e calcola il piano (`MemoryPlanner::make_plan`): budget expert VRAM, KV e checkpoint pinned; il budget checkpoint (`checkpoint_pinned_budget`) limita `Q4_CKPT_MB`.
 - **PCIe scheduler**: admission control D2H sui checkpoint (`PcieScheduler::try_admit`, classe `Checkpoint`); in `observe_only=1` (default) logga le statistiche senza rifiutare. Log periodico ogni `sample_interval_ms`.
 - **Checkpoint persistence**: con `persist=1` + `checkpoint_host=1` l'ultimo checkpoint ricorrente (`StateBlob`) è salvato su disco via `CheckpointManager` (scrittura atomica + CRC32, metadata: model_id + fingerprint hardware + token position). Percorso: `Q4_CKPT_FILE` (default `q4_checkpoint.ckpt`).
-- **Config unificata `[runtime]`**: la sezione `[runtime]` del conf fornisce i default di TUTTI i knob `Q4_*` del motore (env/CLI vince sempre: il daemon li applica con `setenv(..., overwrite=0)` prima che il motore li legga). Mappatura: `expert_vram_pct`→`Q4_EXPERT_VRAM_PCT`, `vram_margin_mb`→`Q4_VRAM_MARGIN_MB`, `graph_margin_mb`→`Q4_GRAPH_MARGIN_MB`, `vram_pin_gb`→`Q4_VRAM_PIN_GB`, `promote_every`/`promote_path`→`Q4_PROMOTE_*`, `kv_host`/`kv_q8`/`dense_on_ram`→`Q4_KV_HOST`/`Q4_KV_Q8`/`Q4_DENSE_ON_RAM`, `fuse`/`graph`/`qsa`/`mtp_gpu`→`Q4_FUSE`/`Q4_GRAPH`/`Q4_QSA`/`Q4_MTP_GPU`, `pf_*`→`Q4_PF_*`, `prefill_chunk`/`prefill_block`/`batch_prefill`→`Q4_PREFILL_*`/`Q4_BATCH_PREFILL`, `ckpt_every`/`ckpt_mb`/`ckpt_file`→`Q4_CKPT_*`, `nancheck`/`dbg_res`/`debug_layer32`/`nl_thresh`/`mv_minblk`→`Q4_NANCHECK`/`Q4_DBG_RES`/`Q4_DEBUG_LAYER32`/`Q4_NL_THRESH`/`Q4_MV_MINBLK`.
+- **Config unificata `[runtime]`**: la sezione `[runtime]` del conf fornisce i default di TUTTI i knob `Q4_*` del motore. Priorita': **CLI flag > env esplicita > conf `[runtime]` > default** (il daemon applica il conf con `setenv(..., overwrite=0)` prima che il motore legga gli env).
+
+  | Chiave `[runtime]` | Env equivalente | Default | Note |
+  |---|---|---|---|
+  | `expert_vram_pct` | `Q4_EXPERT_VRAM_PCT` | `-1` | % VRAM totale per esperti (`-1` = auto) |
+  | `vram_margin_mb` | `Q4_VRAM_MARGIN_MB` | `256` | headroom VRAM dopo gli esperti |
+  | `graph_margin_mb` | `Q4_GRAPH_MARGIN_MB` | `1024` | headroom VRAM per CUDA graph |
+  | `vram_pin_gb` | `Q4_VRAM_PIN_GB` | `0` | cap cache pesi pinati in GB (`0` = auto) |
+  | `promote_every` / `promote_path` | `Q4_PROMOTE_EVERY` / `Q4_PROMOTE_PATH` | `0` / `used.q4exp` | rebalance esperti ogni N token |
+  | `kv_host` / `kv_q8` / `dense_on_ram` | `Q4_KV_HOST` / `Q4_KV_Q8` / `Q4_DENSE_ON_RAM` | `0` | placement KV/dense in host RAM |
+  | `fuse` / `graph` / `qsa` / `mtp_gpu` | `Q4_FUSE` / `Q4_GRAPH` / `Q4_QSA` / `Q4_MTP_GPU` | `0` | kernel/forward tuning |
+  | `pf_gemm` / `pf_gemm_diag` / `pf_hc` / `pf_dn` / `pf_att` / `pf_moe` / `pf_prof` | `Q4_PF_*` | `1`/`0`/`1`/`1`/`1`/`1`/`0` | prefill batched tuning |
+  | `pf_ring` / `pf_ring_budget_mb` / `pf_stream_min` | `Q4_PF_RING` / `Q4_PF_RING_BUDGET` / `Q4_PF_STREAM_MIN` | `0` | expert streaming ring |
+  | `prefill_chunk` / `prefill_block` / `batch_prefill` | `Q4_PREFILL_CHUNK` / `Q4_PREFILL_BLOCK` / `Q4_BATCH_PREFILL` | `0`/`0`/`auto` | prefill batching |
+  | `ckpt_every` / `ckpt_mb` / `ckpt_file` | `Q4_CKPT_EVERY` / `Q4_CKPT_MB` / `Q4_CKPT_FILE` | `2048`/`2048`/- | checkpoint ricorrenti |
+  | `nancheck` / `dbg_res` / `debug_layer32` / `nl_thresh` / `mv_minblk` | `Q4_NANCHECK` / `Q4_DBG_RES` / `Q4_DEBUG_LAYER32` / `Q4_NL_THRESH` / `Q4_MV_MINBLK` | `0`/`0`/`0`/`16`/`0` | debug/kernel tuning |
 
 ```bash
 # config custom
