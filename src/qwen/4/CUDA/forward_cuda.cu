@@ -558,6 +558,8 @@ GpuForward::Stats GpuForward::stats() const {
     Stats st;
     st.layers_resident = p_->n_res;
     st.layers_spilled = p_->n_spill;
+    st.n_layer = p_->h.n_layer;
+    st.n_expert = p_->h.n_expert;
     st.expert_vram_gb = p_->exp_dev_bytes / 1e9;
     st.expert_pinned_gb = p_->exp_host_bytes / 1e9;
     st.dense_vram_gb = p_->dense_bytes / 1e9;

@@ -134,8 +134,10 @@ public:
 #ifdef Q4_GPU_FULL
         if (gpu_) {
             const GpuForward::Stats s = gpu_->stats();
-            fprintf(f, "[gpu-full] pesi densi %.2f GB in VRAM | experts: %d layer in VRAM (%.2f GB), %d layer in host pinned (%.2f GB, via PCIe) | KV in host RAM: %.2f GB (via PCIe)\n",
-                    s.dense_vram_gb, s.layers_resident, s.expert_vram_gb, s.layers_spilled, s.expert_pinned_gb, s.kv_host_gb);
+            // n_layer/n_expert: un layer MoE puo' avere esperti sia in VRAM sia in host pinned
+            // (split per-expert), quindi resident+spilled puo' superare n_layer.
+            fprintf(f, "[gpu-full] pesi densi %.2f GB in VRAM | experts: %d/%d layer in VRAM (%.2f GB), %d/%d layer in host pinned (%.2f GB, via PCIe) | KV in host RAM: %.2f GB (via PCIe)\n",
+                    s.dense_vram_gb, s.layers_resident, s.n_layer, s.expert_vram_gb, s.layers_spilled, s.n_layer, s.expert_pinned_gb, s.kv_host_gb);
             if (s.kv_q8)
                 fprintf(f, "[gpu-full] KV quantizzato Q8 per segment in %s: %.2f GB (head_dim+4 byte/seg)\n",
                         s.kv_host_gb > 0 ? "host RAM pinned (via PCIe)" : "VRAM", s.kv_q8_gb);

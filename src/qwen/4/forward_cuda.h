@@ -83,7 +83,7 @@ struct StateBlob {
     // Debug: se impostato, ogni layer fa un sync e copia la residua (lento).
     std::function<void(int il, const float* res_hc)> on_layer;
 
-    struct Stats { int layers_resident = 0, layers_spilled = 0; double expert_vram_gb = 0, expert_pinned_gb = 0, dense_vram_gb = 0, kv_host_gb = 0, kv_q8_gb = 0; bool kv_q8 = false; };
+    struct Stats { int layers_resident = 0, layers_spilled = 0; int n_layer = 0, n_expert = 0; double expert_vram_gb = 0, expert_pinned_gb = 0, dense_vram_gb = 0, kv_host_gb = 0, kv_q8_gb = 0; bool kv_q8 = false; };
     Stats stats() const;
 
     // Runtime expert promotion: given a new ExpertList (most-used experts) and usage priority
