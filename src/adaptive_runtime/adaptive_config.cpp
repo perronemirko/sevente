@@ -211,6 +211,9 @@ AdaptiveConfig AdaptiveConfig::load_ini(
             if (key == "expert_vram_pct") {
                 config.expert_vram_pct = parse_double(value, config.expert_vram_pct);
             }
+            else if (key == "expert_vram_gb") {
+                config.expert_vram_gb = parse_double(value, config.expert_vram_gb);
+            }
             else if (key == "vram_margin_mb") {
                 config.vram_margin_mb = parse_number(value, config.vram_margin_mb);
             }

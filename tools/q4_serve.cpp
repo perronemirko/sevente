@@ -408,7 +408,7 @@ static void dump_q4_env() {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "uso: %s <shard1.gguf> [--ctx 2048] [--gpu | --gpu-full [--expert-vram-pct P] [--expert-list FILE] [--kv-host] [--kv-q8] [--dense-on-ram] | --mmap] [--mtp] [--graph] [--fuse] [--adaptive-conf FILE]\n", argv[0]); return 2; }
+    if (argc < 2) { fprintf(stderr, "uso: %s <shard1.gguf> [--ctx 2048] [--gpu | --gpu-full [--expert-vram-pct P | --expert-vram-gb G] [--expert-list FILE] [--kv-host] [--kv-q8] [--dense-on-ram] | --mmap] [--mtp] [--graph] [--fuse] [--adaptive-conf FILE]\n", argv[0]); return 2; }
     std::string path = argv[1];
     int ctx = 2048;
     bool gpu = false;
@@ -435,6 +435,7 @@ int main(int argc, char** argv) {
         else if (a == "--dense-on-ram") setenv("Q4_DENSE_ON_RAM", "1", 1); // lae lae pesi densi in host pinned RAM (zero-copy via PCIe) statt VRAM: free VRAM, pay PCIe per access
         else if (a == "--mmap") mmap = true;
         else if (a == "--expert-vram-pct" && i + 1 < argc) evram = atof(argv[++i]);
+        else if (a == "--expert-vram-gb" && i + 1 < argc) evram = atof(argv[++i]);
         else if (a == "--expert-list" && i + 1 < argc) expert_list = argv[++i];
         else if (a == "--adaptive-conf" && i + 1 < argc) adaptive_conf_path = argv[++i];
     }
@@ -490,6 +491,7 @@ int main(int argc, char** argv) {
         Q4_SETENV_LL("Q4_VRAM_MARGIN_MB", adaptive_cfg.vram_margin_mb);
         Q4_SETENV_LL("Q4_GRAPH_MARGIN_MB", adaptive_cfg.graph_margin_mb);
         if (adaptive_cfg.vram_pin_gb > 0.0) { snprintf(buf, sizeof(buf), "%.3f", adaptive_cfg.vram_pin_gb); setenv_if_unset("Q4_VRAM_PIN_GB", buf); }
+        if (adaptive_cfg.expert_vram_gb >= 0.0) { snprintf(buf, sizeof(buf), "%.3f", adaptive_cfg.expert_vram_gb); setenv_if_unset("Q4_EXPERT_VRAM_GB", buf); }
         Q4_SETENV_INT("Q4_PROMOTE_EVERY", adaptive_cfg.promote_every);
         if (!adaptive_cfg.promote_path.empty()) setenv_if_unset("Q4_PROMOTE_PATH", adaptive_cfg.promote_path);
         Q4_SETENV_BOOL("Q4_KV_HOST", adaptive_cfg.kv_host);
@@ -529,6 +531,7 @@ int main(int argc, char** argv) {
         if (const char* e = getenv("Q4_KV_HOST")) adaptive_cfg.auto_kv_placement = (atoi(e) == 0);
         // CLI flags win over the conf file for the engine args parsed above.
         if (evram < 0.0 && adaptive_cfg.expert_vram_pct >= 0.0) evram = adaptive_cfg.expert_vram_pct;
+        if (evram < 0.0 && adaptive_cfg.expert_vram_gb >= 0.0) evram = adaptive_cfg.expert_vram_gb;
         if (adaptive_cfg.kv_host) kv_host = true;
         if (adaptive_cfg.kv_q8) kv_q8 = true;
         if (adaptive_cfg.mtp_gpu) mtp = true;

@@ -9,8 +9,8 @@
 #   Run:  uvicorn server.app:app --host 0.0.0.0 --port 8000
 #   Env:  Q4_MODEL=/path/to/shard1.gguf  Q4_SERVE_BIN=./build/q4_serve  Q4_GPU=0
 #   Env:  Q4_CTX=2048  Q4_MODEL_ID=q4  Q4_LOG=engine.log  Q4_MTP=1
-#   Env:  Q4_EXPERT_LIST=used.q4exp  Q4_EXPERT_VRAM_PCT=70  (only with Q4_GPU=1 / --gpu-full:
-#         promote in VRAM only the experts from the calibration list; optional VRAM cap in GB)
+#   Env:  Q4_EXPERT_LIST=used.q4exp  Q4_EXPERT_VRAM_PCT=70  Q4_EXPERT_VRAM_GB=20  (only with Q4_GPU=1 / --gpu-full:
+#         promote in VRAM only the experts from the calibration list; optional VRAM cap in % or GB)
 #   Env:  Q4_PROMOTE_EVERY=4096  (runtime expert promotion: after every N tokens served, rebalance
 #         experts between VRAM and host pinned RAM by usage count; writes updated used.q4exp.
 #         0 = disabled (default). Only with --gpu-full.)
@@ -32,6 +32,10 @@
 #   Env:  Q4_FORWARD_PARAMS=1  (also forward top_p/top_k/min_p/seed/frequency_penalty/
 #         presence_penalty/repeat_penalty to the daemon in the JSON request. Default 0: the daemon
 #         must read these keys, otherwise they are ignored anyway.)
+#   Env:  Q4_ADAPTIVE=1  (enable adaptive runtime: auto-generates adaptive_runtime.conf from
+#         hardware probe, daemon reads [runtime] section and applies as env defaults. Default 1.)
+#   Env:  Q4_ADAPTIVE_CONF=/path/to/conf  (explicit path to adaptive_runtime.conf; if not set,
+#         auto-generates at src/adaptive_runtime/adaptive_runtime.conf via tools/make_adaptive_conf.sh)
 import os
 import re
 import sys
@@ -68,6 +72,7 @@ _KEEP_THINK = os.environ.get("Q4_KEEP_THINK", "1") == "1"
 _RAW = OrderedDict()          # (contenuto, tool_calls) -> turno assistant ESATTO come generato (stessi token del daemon)
 _EXPERT_LIST = os.environ.get("Q4_EXPERT_LIST", "")
 _EXPERT_VRAM_PCT = os.environ.get("Q4_EXPERT_VRAM_PCT", "")
+_EXPERT_VRAM_GB = os.environ.get("Q4_EXPERT_VRAM_GB", "")
 _PROMOTE_EVERY = os.environ.get("Q4_PROMOTE_EVERY", "0")
 _PROMOTE_PATH = os.environ.get("Q4_PROMOTE_PATH", "used.q4exp")
 _KV_HOST = os.environ.get("Q4_KV_HOST", "0") == "1"
@@ -121,6 +126,8 @@ def _start():
                 args += ["--expert-list", _EXPERT_LIST]
             if _EXPERT_VRAM_PCT:
                 args += ["--expert-vram-pct", _EXPERT_VRAM_PCT]
+            if _EXPERT_VRAM_GB:
+                args += ["--expert-vram-gb", _EXPERT_VRAM_GB]
             if _KV_HOST:
                 args.append("--kv-host")
             if _DENSE_ON_RAM:
@@ -158,13 +165,39 @@ def _start():
         _env["Q4_PROMOTE_EVERY"] = _PROMOTE_EVERY
         _env["Q4_PROMOTE_PATH"] = _PROMOTE_PATH
         _env["Q4_PREFILL_CHUNK"] = _PREFILL_CHUNK
-        # Adaptive runtime configuration
+        # Adaptive runtime configuration: auto-generate conf if missing, then pass to daemon.
+        # The daemon reads [runtime] section and applies as env defaults (overwrite=0),
+        # so explicit Q4_* env vars always win over the conf file.
         _ADAPTIVE_CONF = os.environ.get("Q4_ADAPTIVE_CONF", "")
+        _ADAPTIVE = os.environ.get("Q4_ADAPTIVE", "1")  # default: enabled
+        
+        # Auto-generate adaptive_runtime.conf if not specified and doesn't exist
+        if not _ADAPTIVE_CONF:
+            _default_conf = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                         "src", "adaptive_runtime", "adaptive_runtime.conf")
+            _gen_script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                       "tools", "make_adaptive_conf.sh")
+            if not os.path.isfile(_default_conf) and os.path.isfile(_gen_script):
+                try:
+                    _log("adaptive: generating %s via %s" % (_default_conf, _gen_script))
+                    subprocess.run(["bash", _gen_script, _default_conf],
+                                   check=True, capture_output=True, timeout=10)
+                    _log("adaptive: config generated successfully")
+                except subprocess.CalledProcessError as e:
+                    _log("adaptive: generation failed: %s" % e.stderr.decode() if e.stderr else str(e))
+                except subprocess.TimeoutExpired:
+                    _log("adaptive: generation timed out")
+                except Exception as e:
+                    _log("adaptive: generation error: %s" % str(e))
+            if os.path.isfile(_default_conf):
+                _ADAPTIVE_CONF = _default_conf
+        
         if _ADAPTIVE_CONF:
             _env["Q4_ADAPTIVE_CONF"] = _ADAPTIVE_CONF
-        _ADAPTIVE = os.environ.get("Q4_ADAPTIVE", "")
+            _log("adaptive: using config %s" % _ADAPTIVE_CONF)
         if _ADAPTIVE:
             _env["Q4_ADAPTIVE"] = _ADAPTIVE
+            _log("adaptive: enabled=%s" % _ADAPTIVE)
         _proc = subprocess.Popen(args, stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=err,
                                  bufsize=1, encoding="utf-8", errors="replace",

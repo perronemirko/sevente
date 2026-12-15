@@ -34,6 +34,7 @@ struct AdaptiveConfig {
     // that the conf file is opt-in; the Q4_* env vars override the conf file values
     // (the daemon applies them with setenv(..., overwrite=0) before the engine reads them).
     double expert_vram_pct = -1.0;              // Q4_EXPERT_VRAM_PCT: % of total VRAM for experts (-1 = auto)
+    double expert_vram_gb = -1.0;               // Q4_EXPERT_VRAM_GB: absolute GB cap for experts (-1 = auto, overrides pct if set)
     std::uint64_t vram_margin_mb = 256;         // Q4_VRAM_MARGIN_MB: VRAM headroom left after experts
     std::uint64_t graph_margin_mb = 1024;       // Q4_GRAPH_MARGIN_MB: VRAM headroom for CUDA graphs
     double vram_pin_gb = 0.0;                   // Q4_VRAM_PIN_GB: weight-pin cache cap in GB (0 = auto)

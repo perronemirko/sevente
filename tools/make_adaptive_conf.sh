@@ -13,6 +13,10 @@
 #   --print         print to stdout instead of writing the file
 #   --enforce       observe_only=0 (the PCIe scheduler actually rejects transfers)
 #   --no-gpu        skip the GPU probe (CPU-only profile)
+#   --serve         generate the conf, then launch the server (uvicorn server.app:app)
+#                   with Q4_ADAPTIVE_CONF=<out.conf> and Q4_ADAPTIVE=1 exported.
+#                   Optional: --host H --port P (default 127.0.0.1:4332, or HOST/PORT
+#                   from serve_89.conf if present). Implies writing the conf file.
 #   -h, --help      this help
 #
 # Probes:
@@ -33,6 +37,9 @@ OUT="src/adaptive_runtime/adaptive_runtime.conf"
 PRINT=0
 ENFORCE=0
 NO_GPU=0
+SERVE=0
+HOST=""
+PORT=""
 
 args=("$@")
 i=0
@@ -41,7 +48,10 @@ while [ $i -lt ${#args[@]} ]; do
     --print)   PRINT=1; i=$((i+1)) ;;
     --enforce) ENFORCE=1; i=$((i+1)) ;;
     --no-gpu)  NO_GPU=1; i=$((i+1)) ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    --serve)   SERVE=1; i=$((i+1)) ;;
+    --host)    HOST="${args[$((i+1))]}"; i=$((i+2)) ;;
+    --port)    PORT="${args[$((i+1))]}"; i=$((i+2)) ;;
+    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
     -*)        echo "unknown option: ${args[$i]}" >&2; exit 2 ;;
     *)         OUT="${args[$i]}"; i=$((i+1)) ;;
   esac
@@ -146,6 +156,7 @@ pinned_budget_mb=${pinned_budget_mb}
 [runtime]
 # VRAM / memory placement
 expert_vram_pct=-1
+expert_vram_gb=-1
 vram_margin_mb=256
 graph_margin_mb=1024
 vram_pin_gb=0
@@ -192,9 +203,31 @@ EOF
 
 if [ "$PRINT" = "1" ]; then
   printf '%s\n' "$CONF"
+  [ "$SERVE" = "1" ] && { echo "--serve ignored with --print" >&2; }
   exit 0
 fi
 
 mkdir -p "$(dirname "$OUT")"
 printf '%s\n' "$CONF" > "$OUT"
 echo "wrote $OUT (RAM ${ram_total_mb}MB, GPU ${gpu_name} ${vram_total_mb}MB, PCIe gen${pcie_gen}x${pcie_width} ~${pcie_mbps}MB/s)" >&2
+
+# ---- optional: launch the server with this conf ----
+if [ "$SERVE" = "1" ]; then
+  cd "$(dirname "$0")/.."   # repo root
+  # HOST/PORT: CLI > serve_89.conf > default
+  if [ -z "$HOST" ] && [ -z "$PORT" ] && [ -f serve_89.conf ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%%#*}"
+      case "$line" in
+        HOST=*) HOST="${line#HOST=}";;
+        PORT=*) PORT="${line#PORT=}";;
+      esac
+    done < serve_89.conf
+  fi
+  HOST="${HOST:-127.0.0.1}"
+  PORT="${PORT:-4332}"
+  export Q4_ADAPTIVE_CONF="$OUT"
+  export Q4_ADAPTIVE=1
+  echo "launching server: Q4_ADAPTIVE_CONF=$Q4_ADAPTIVE_CONF uvicorn server.app:app --host $HOST --port $PORT" >&2
+  exec uvicorn server.app:app --host "$HOST" --port "$PORT"
+fi
