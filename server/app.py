@@ -124,9 +124,9 @@ def _start():
             args.append("--gpu-full")
             if _EXPERT_LIST:
                 args += ["--expert-list", _EXPERT_LIST]
-            if _EXPERT_VRAM_PCT:
+            if _EXPERT_VRAM_PCT  and not _EXPERT_VRAM_GB:
                 args += ["--expert-vram-pct", _EXPERT_VRAM_PCT]
-            if _EXPERT_VRAM_GB:
+            if _EXPERT_VRAM_GB and not _EXPERT_VRAM_PCT:
                 args += ["--expert-vram-gb", _EXPERT_VRAM_GB]
             if _KV_HOST:
                 args.append("--kv-host")
