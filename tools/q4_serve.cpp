@@ -480,6 +480,27 @@ int main(int argc, char** argv) {
         adaptive_enabled = (atoi(adaptive_env) != 0);
         fprintf(stderr, "[adaptive] Q4_ADAPTIVE=%s override: enabled=%d\n", adaptive_env, adaptive_enabled ? 1 : 0);
     }
+    // Env override on adaptive config (env wins over conf file). Only the fields whose
+    // semantics match an existing Q4_* env var; Q4_EXPERT_VRAM_PCT is NOT mapped here
+    // (it is a VRAM residency percent, not the PCIe expert quota of the adaptive config).
+    if (adaptive_enabled) {
+        if (const char* e = getenv("Q4_VRAM_MARGIN_MB")) {
+            adaptive_cfg.vram_headroom_mb = (uint64_t)atoll(e);
+            fprintf(stderr, "[adaptive] Q4_VRAM_MARGIN_MB override: vram_headroom_mb=%llu\n",
+                    (unsigned long long)adaptive_cfg.vram_headroom_mb);
+        }
+        if (const char* e = getenv("Q4_CKPT_MB")) {
+            adaptive_cfg.pinned_budget_mb = (uint64_t)atof(e);
+            fprintf(stderr, "[adaptive] Q4_CKPT_MB override: pinned_budget_mb=%llu\n",
+                    (unsigned long long)adaptive_cfg.pinned_budget_mb);
+        }
+        if (const char* e = getenv("Q4_KV_HOST")) {
+            // explicit KV placement wins over the adaptive auto-placement decision
+            adaptive_cfg.auto_kv_placement = (atoi(e) == 0);
+            fprintf(stderr, "[adaptive] Q4_KV_HOST=%s override: auto_kv_placement=%d\n", e,
+                    adaptive_cfg.auto_kv_placement ? 1 : 0);
+        }
+    }
     
     // Hardware profiling
     HardwareProfile hw_profile;
