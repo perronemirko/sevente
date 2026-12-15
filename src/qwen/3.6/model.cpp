@@ -102,10 +102,25 @@ void load_qwen36(const GGUFFile& f, Model& m, std::vector<std::string>* warn) {
         if (il >= h.n_layer) { h.is_recr[il] = false; continue; }  // MTP draft = full attention
         h.is_recr[il] = ((il + 1) % h.full_attention_interval) != 0;
     }
-    // No QSA indexer, no PLE, no hyper-connections.
+    // QSA indexer (optional, from qwen4exp)
+    h.idx_n_head = (int)f.get_u_or(P + "attention.indexer.head_count", 0);
+    h.idx_head_size = (int)f.get_u_or(P + "attention.indexer.key_length", 0);
+    h.idx_top_k = (int)f.get_u_or(P + "attention.indexer.top_k", 0);
+    if (h.idx_n_head > 0 && h.idx_head_size > 0 && h.idx_top_k > 0) {
+        // compress_ratios: per-layer compression ratio for QSA indexer
+        const KV& cr = f.kv(P + "attention.compress_ratios");
+        if (cr.ai.size() == (size_t)h.n_layer_all) {
+            h.compress_ratio.assign(cr.ai.begin(), cr.ai.end());
+            for (int r : h.compress_ratio) {
+                if (r == 0) continue;
+                if (h.idx_kpool != 0 && r != h.idx_kpool) throw std::runtime_error("compress ratio non uniformi");
+                h.idx_kpool = r;
+            }
+        }
+    }
+    // No PLE, no hyper-connections for qwen35moe.
     h.hc = 0; h.hc_low_rank = 0;
     h.ple_layer = -1;
-    h.idx_n_head = 0; h.idx_head_size = 0; h.idx_top_k = 0; h.idx_kpool = 0;
 
     h.eos_id = (int)f.get_u_or("tokenizer.ggml.eos_token_id", (uint64_t)-1);
     h.pad_id = (int)f.get_u_or("tokenizer.ggml.padding_token_id", (uint64_t)-1);
@@ -149,6 +164,13 @@ void load_qwen36(const GGUFFile& f, Model& m, std::vector<std::string>* warn) {
             y.attn_output = L.blk(il, "attn_output.weight", {qh, E});
             y.attn_q_norm = L.blk(il, "attn_q_norm.weight", {h.head_dim}, true);
             y.attn_k_norm = L.blk(il, "attn_k_norm.weight", {h.head_dim}, true);
+            // QSA indexer tensors (optional, from qwen4exp)
+            if (h.idx_n_head > 0 && h.idx_head_size > 0) {
+                y.idx_q_proj = L.blk(il, "indexer.q_proj.weight", {E, (int64_t)h.idx_n_head * h.idx_head_size});
+                y.idx_k_proj = L.blk(il, "indexer.k_proj.weight", {E, h.idx_head_size});
+                y.idx_q_norm = L.blk(il, "indexer.q_norm.weight", {h.idx_head_size}, true);
+                y.idx_k_norm = L.blk(il, "indexer.k_norm.weight", {h.idx_head_size}, true);
+            }
         }
 
         // MoE (shared). Router weights: F32 in the trunk, but the MTP block ships them BF16 -> accept any dtype
