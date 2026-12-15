@@ -52,8 +52,19 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
         I.ring_budget_mb = ring_budget_env;
         I.stream_floor = stream_floor_env;
         
+        // Calcola quanti slot il budget può sostenere
+        uint64_t budget_bytes = (uint64_t)I.ring_budget_mb << 20;
+        int max_slots_by_budget = (int)(budget_bytes / expert_bytes);
+        
+        // Limita ring_env al budget disponibile
+        int effective_slots = std::min(ring_env, max_slots_by_budget);
+        if (effective_slots < ring_env) {
+            fprintf(stderr, "[prefill] expert ring: Q4_PF_RING=%d limitato a %d slot dal budget %d MB (expert_bytes=%zu)\n",
+                    ring_env, effective_slots, I.ring_budget_mb, expert_bytes);
+        }
+        
         // Init ring con expert/layer count per mapping expert->slot
-        if (I.exp_ring.init(ring_env, expert_bytes, (uint64_t)I.ring_budget_mb << 20, h.n_expert, h.n_layer)) {
+        if (I.exp_ring.init(effective_slots, expert_bytes, budget_bytes, h.n_expert, h.n_layer)) {
             I.exp_ring_on = true;
             fprintf(stderr, "[prefill] expert ring: %d slots, %d MB budget, stream_floor=%lld, experts=%d, layers=%d\n",
                     I.exp_ring.ring_slots, I.ring_budget_mb, (long long)I.stream_floor, h.n_expert, h.n_layer);

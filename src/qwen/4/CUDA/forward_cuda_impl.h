@@ -153,8 +153,9 @@ struct GpuForward::Impl {
     // Expert streaming ring (port da Strata): expert non resident in VRAM, DMA pinned RAM -> device.
     // Env: Q4_PF_STREAM_MIN (floor, default 1024), Q4_PF_RING (slots, 0=auto), Q4_PF_RING_BUDGET (MB, default 512).
     ExpertRing exp_ring;
-    bool exp_ring_on = false;       // ring attivo (Q4_PF_RING > 0 o auto)
-    int64_t stream_floor = 1024;    // chunk sotto questo threshold: streaming attivo
+    bool exp_ring_on = false;       // ring aktif (Q4_PF_RING > 0 o auto)
+    bool ring_init_done = false;    // init attempted (prevent retry on every prefill)
+    int64_t stream_floor = 1024;    // chunk sotto questo threshold: streaming aktif
     int ring_budget_mb = 512;       // budget VRAM per ring in MB
 
     // MTP (Q4_MTP_GPU=1): il blocco di draft e' il layer di indice n_layer (ld/kcache/vcache/kq8/vq8/d_ids hanno n_layer+1 voci).

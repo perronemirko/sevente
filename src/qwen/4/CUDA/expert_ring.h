@@ -82,17 +82,24 @@ struct ExpertRing {
     // budget: budget VRAM in bytes (default 512MB)
     // n_experts: numero esperti per layer (per mapping expert->slot)
     // n_layers: numero layer (per mapping expert->slot)
-    bool init(int slots, size_t bytes, uint64_t budget = 512ULL << 20, int n_experts = 0, int n_layers = 0) {
+    bool init(int slots, size_t bytes, uint64_t budget = 512ULL << 20, int n_experts_ = 0, int n_layers_ = 0) {
         slot_bytes = bytes;
         budget_bytes = budget;
-        n_experts = n_experts;
-        n_layers = n_layers;
+        n_experts = n_experts_;
+        n_layers = n_layers_;
         
         // Auto slots da budget se slots == 0
         if (slots <= 0) {
             slots = (int)(budget / bytes);
             slots = std::min(slots, 1024);  // cap a 1024 (Strata max)
             slots = std::max(slots, 16);    // floor a 16
+        } else {
+            // Se slots è specificato esplicitamente, respecta comunque il budget
+            // per evitare OOM: limita slots al budget disponibile
+            int max_slots_by_budget = (int)(budget / bytes);
+            if (slots > max_slots_by_budget) {
+                slots = max_slots_by_budget;
+            }
         }
         ring_slots = slots;
         
@@ -108,28 +115,55 @@ struct ExpertRing {
             expert_slot_map.assign(n_experts * n_layers, -1);
         }
         
-        // Alloca host pinned RAM + device VRAM + events
+        // Alloca host pinned RAM + device VRAM + events (graceful degradation:
+        // if allocation fails at slot i, keep the i slots that succeeded).
+        int allocated = 0;
         for (int i = 0; i < ring_slots; ++i) {
             // Host pinned RAM (cudaHostAlloc con cudaHostAllocDefault)
             cudaError_t err = cudaHostAlloc(&host_slots[i], bytes, cudaHostAllocDefault);
             if (err != cudaSuccess) {
-                cleanup();
-                return false;
+                host_slots[i] = nullptr;
+                break;
             }
             
             // Device VRAM
             err = cudaMalloc(&dev_slots[i], bytes);
             if (err != cudaSuccess) {
-                cleanup();
-                return false;
+                cudaFreeHost(host_slots[i]);
+                host_slots[i] = nullptr;
+                break;
             }
             
             // Event per sincronizzazione (blocking sync)
             err = cudaEventCreateWithFlags(&events[i], cudaEventBlockingSync);
             if (err != cudaSuccess) {
-                cleanup();
-                return false;
+                cudaFree(dev_slots[i]);
+                dev_slots[i] = nullptr;
+                cudaFreeHost(host_slots[i]);
+                host_slots[i] = nullptr;
+                break;
             }
+            
+            allocated = i + 1;
+        }
+        
+        if (allocated < 16) {
+            // Too few slots: cleanup and fail
+            cleanup();
+            return false;
+        }
+        
+        if (allocated < ring_slots) {
+            // Trim to allocated count
+            ring_slots = allocated;
+            host_slots.resize(ring_slots);
+            dev_slots.resize(ring_slots);
+            events.resize(ring_slots);
+            expert_id.resize(ring_slots, -1);
+            layer_id.resize(ring_slots, -1);
+            access_count.resize(ring_slots, 0);
+            fprintf(stderr, "[ring] degraded: only %d slot allocated (requested %d)\n",
+                    ring_slots, (int)(budget_bytes / bytes));
         }
         
         return true;
