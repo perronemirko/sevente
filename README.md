@@ -226,6 +226,17 @@ supera il limite per-block CUDA oltre). MTP su GPU-full solo con `Q4_MTP_GPU=1`.
   | `ckpt_every` / `ckpt_mb` / `ckpt_file` | `Q4_CKPT_EVERY` / `Q4_CKPT_MB` / `Q4_CKPT_FILE` | `2048`/`2048`/- | checkpoint ricorrenti |
   | `nancheck` / `dbg_res` / `debug_layer32` / `nl_thresh` / `mv_minblk` | `Q4_NANCHECK` / `Q4_DBG_RES` / `Q4_DEBUG_LAYER32` / `Q4_NL_THRESH` / `Q4_MV_MINBLK` | `0`/`0`/`0`/`16`/`0` | debug/kernel tuning |
 
+Genera il profilo per la MACCHINA CORRENTE (probe RAM/CPU/GPU/PCIe via `nvidia-smi` + `/proc/meminfo`):
+```bash
+./tools/make_adaptive_conf.sh              # scrive src/adaptive_runtime/adaptive_runtime.conf
+./tools/make_adaptive_conf.sh --print      # stampa su stdout
+./tools/make_adaptive_conf.sh --enforce    # observe_only=0 (il PCIe scheduler rifiuta davvero)
+./tools/make_adaptive_conf.sh --no-gpu     # profilo solo-CPU
+```
+Deriva: `pcie.limit_mbps` da gen×width del link PCIe, `vram_headroom_mb` = 8% della VRAM (floor 256),
+`pinned_budget_mb` = 50% della RAM disponibile (clamp 1024..8192), `ckpt_mb` = pinned/2, quote PCIe
+esperti/checkpoint 50/50 se VRAM < 16 GB altrimenti 35/65.
+
 ```bash
 # config custom
 Q4_ADAPTIVE=1 Q4_ADAPTIVE_CONF=src/adaptive_runtime/adaptive_runtime.conf \
