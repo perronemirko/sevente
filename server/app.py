@@ -99,6 +99,7 @@ _SAMPLING = ("top_p", "top_k", "min_p", "seed",
 _proc = None
 _CAN_CANCEL = False           # the daemon announces "cancel=1" in its READY line
 _lock = threading.Lock()      # guards daemon start-up
+_wlock = threading.Lock()     # serializes writes to the daemon stdin (requests AND cancels)
 _alock = asyncio.Lock()       # the daemon speaks a strict request/response protocol: ONE generation at a time
 
 
@@ -112,7 +113,7 @@ def _log(msg):
 
 
 def _start():
-    global _proc, _LOGF       # _LOGF was assigned here without 'global' -> UnboundLocalError
+    global _proc, _LOGF, _CAN_CANCEL       # _LOGF was assigned here without 'global' -> UnboundLocalError
     with _lock:
         if _proc is not None and _proc.poll() is None:
             return
@@ -206,6 +207,8 @@ def _start():
         if not line or not line.startswith("READY"):
             rc = _proc.poll()
             raise RuntimeError("engine daemon not ready (rc=%s) | log tail: %s" % (rc, _tail()))
+        # Il daemon moderno annuncia il supporto al cancel nella riga READY ("... cancel=1").
+        _CAN_CANCEL = "cancel=1" in line
 
 
 def _tail(n=2000):
@@ -232,10 +235,28 @@ def _send(prompt, max_tokens, temperature, extra=None, stream=False):
     if extra:
         req.update(extra)
     try:
-        _proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
-        _proc.stdin.flush()
+        with _wlock:
+            _proc.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+            _proc.stdin.flush()
     except (BrokenPipeError, OSError):
         raise RuntimeError("engine daemon closed the pipe | log tail: %s" % _tail())
+
+
+def _cancel():
+    # Interrompe la generazione in corso (e le richieste gia' accodate) nel daemon:
+    # il reader thread di q4_serve riconosce {"cancel":true} e imposta g_cancel_upto.
+    # Il daemon chiude comunque con la riga finale (finish_reason "cancelled"), quindi
+    # il protocollo richiesta/risposta resta allineato. Ritorna True se il cancel e' partito.
+    if _proc is None or _proc.poll() is not None or not _CAN_CANCEL:
+        return False
+    try:
+        with _wlock:
+            _proc.stdin.write('{"cancel":true}\n')
+            _proc.stdin.flush()
+        _log("cancel: sent {\"cancel\":true} to daemon")
+        return True
+    except (BrokenPipeError, OSError):
+        return False
 
 
 def _read():
@@ -275,10 +296,10 @@ def _blocking(prompt, max_tokens, temperature, extra):
 
 
 def _drain(it, loop):
-    # The client left (Stop button, closed tab) or a stop sequence was hit, but the daemon keeps
-    # generating and would pollute the NEXT request with leftover lines. Read and discard
-    # everything up to {"done":true}, then free the lock.
-    # NOTE: the daemon has no cancel command, so this lasts until it finishes by itself.
+    # The client left (Stop button, closed tab) or a stop sequence was hit. Il cancel e' gia'
+    # stato inviato da _stream()/_cancel(): il daemon termina con {"done":true,
+    # "finish_reason":"cancelled"}. Qui leggiamo e scartiamo fino a quella riga per non
+    # inquinare la PROSSIMA richiesta, poi liberiamo il lock.
     try:
         for _ in it:
             pass
@@ -546,6 +567,13 @@ async def _complete(prompt, mt, temp, stops, extra, tools=None):
         try:
             _m_begin(len(prompt))
             res = await run_in_threadpool(_blocking, prompt, mt, temp, extra)
+        except asyncio.CancelledError:
+            # Client disconnesso (stop): ferma il daemon, poi il thread in threadpool
+            # legge la riga "done" (finish_reason cancelled) e il protocollo resta allineato.
+            _m_clear()
+            _log("complete: client disconnect -> cancel")
+            _cancel()
+            raise
         except Exception as e:
             _m_clear()
             _log("complete engine error: %s" % str(e))
@@ -573,6 +601,7 @@ async def _stream(prompt, mt, temp, stops, extra, tools=None):
     await _alock.acquire()
     it = None
     finished = False
+    cancelled = False
     try:
         await run_in_threadpool(_start)
         it = _ask_stream(prompt, mt, temp, extra)
@@ -637,6 +666,9 @@ async def _stream(prompt, mt, temp, stops, extra, tools=None):
     finally:
         _m_clear()
         if it is not None and not finished:
+            # Il client si e' disconnesso (pulsante Stop, tab chiusa): invia il cancel al daemon
+            # e in thread fa il drain fino a {"done":true} per liberare il lock.
+            cancelled = _cancel()
             threading.Thread(target=_drain, args=(it, asyncio.get_running_loop()), daemon=True).start()
         else:
             _alock.release()
@@ -864,6 +896,15 @@ async def completions(request: Request):
             "created": int(time.time()), "model": _MODEL_ID,
             "choices": [{"index": 0, "finish_reason": r["finish"], "text": r["text"]}],
             "usage": r["usage"]}
+
+
+@app.post("/v1/cancel")
+async def cancel():
+    # Endpoint esplicito di stop: invia {"cancel":true} al daemon (q4_serve lo riconosce dal
+    # reader thread di stdin). Utile per zoocode/client che vogliono fermare la generazione
+    # senza disconnettere la richiesta HTTP in streaming.
+    ok = await run_in_threadpool(_cancel)
+    return {"ok": ok, "cancelled": ok}
 
 
 @app.post("/v1/chat/completions")
