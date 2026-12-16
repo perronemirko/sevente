@@ -111,12 +111,21 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
     const bool pf_dn = pf_dn_env && S % 32 == 0 && S <= 256 && I.kc >= 2 && I.kc - 1 <= 7;
     const int pf_G = h.n_head_kv > 0 ? h.n_head / h.n_head_kv : 0;
     // attention a tile (flash, esatta FP32): Q4_PF_FLASH=0 torna ai kernel k_attn_pf*. Serve G | 64, head_dim 128 o 256.
-    static const bool pf_flash_env = [] { const char* e = getenv("Q4_PF_FLASH"); return !e || atoi(e) != 0; }();
+    // Q4_PF_FLASH=2: stesso flash con tensor core (mma fp16, accumulo FP32).
+    static const int pf_flash_mode = [] { const char* e = getenv("Q4_PF_FLASH"); return e ? atoi(e) : 1; }();
+    const bool pf_flash_env = pf_flash_mode != 0;
     const bool pf_flash = pf_flash_env && pf_G >= 1 && pf_G <= gk::kMaxG && (gk::kFlBR % pf_G) == 0 &&
                           (h.head_dim == 256 || h.head_dim == 128) && (!I.kv_q8 || I.kv_seg % 4 == 0);
+#ifdef Q4_CUDA_EMU
+    const bool pf_tc = false;
+#define Q4_TC_LAUNCH(...) ((void)0)
+#else
+    const bool pf_tc = pf_flash && pf_flash_mode == 2;
+#define Q4_TC_LAUNCH(...) Q4_LAUNCH(__VA_ARGS__)
+#endif
     {
         static bool fl_once = false;
-        if (!fl_once) { fl_once = true; fprintf(stderr, "[attn] prefill flash=%d (G=%d head_dim=%d kv_q8=%d)\n", (int)pf_flash, pf_G, h.head_dim, (int)I.kv_q8); }
+        if (!fl_once) { fl_once = true; fprintf(stderr, "[attn] prefill flash=%d tensor-core=%d (G=%d head_dim=%d kv_q8=%d)\n", (int)pf_flash, (int)pf_tc, pf_G, h.head_dim, (int)I.kv_q8); }
     }
     const bool pf_att = pf_att_env && pf_G >= 1 && pf_G <= gk::kMaxG && h.n_head % h.n_head_kv == 0 && h.head_dim % 4 == 0 &&
                         (!I.kv_q8 || I.kv_seg % 4 == 0) &&
@@ -468,13 +477,17 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                         if (pf_flash) {
                             const dim3 fg(h.n_head_kv, cdiv(T, gk::kFlBR / pf_G));
                             if (h.head_dim == 256)
-                                Q4_LAUNCH(gk::k_attn_flash_q8_256, fg, gk::kGemmThreads, gk::kFlSmem,
+                                { if (pf_tc) Q4_TC_LAUNCH(gk::k_attn_flash_tc_q8_256, fg, gk::kGemmThreads, gk::tc_smem(256),
                                           I.pb_q, I.kq8[il], I.vq8[il], (const float*)nullptr, (const float*)nullptr, I.pb_gattn, I.pb_att,
-                                          h.n_head, h.n_head_kv, T, kvd, I.pos, att_scale, I.kv_seg);
+                                          h.n_head, h.n_head_kv, T, kvd, I.pos, att_scale, I.kv_seg); else Q4_LAUNCH(gk::k_attn_flash_q8_256, fg, gk::kGemmThreads, gk::kFlSmem,
+                                          I.pb_q, I.kq8[il], I.vq8[il], (const float*)nullptr, (const float*)nullptr, I.pb_gattn, I.pb_att,
+                                          h.n_head, h.n_head_kv, T, kvd, I.pos, att_scale, I.kv_seg); }
                             else
-                                Q4_LAUNCH(gk::k_attn_flash_q8_128, fg, gk::kGemmThreads, gk::kFlSmem,
+                                { if (pf_tc) Q4_TC_LAUNCH(gk::k_attn_flash_tc_q8_128, fg, gk::kGemmThreads, gk::tc_smem(128),
                                           I.pb_q, I.kq8[il], I.vq8[il], (const float*)nullptr, (const float*)nullptr, I.pb_gattn, I.pb_att,
-                                          h.n_head, h.n_head_kv, T, kvd, I.pos, att_scale, I.kv_seg);
+                                          h.n_head, h.n_head_kv, T, kvd, I.pos, att_scale, I.kv_seg); else Q4_LAUNCH(gk::k_attn_flash_q8_128, fg, gk::kGemmThreads, gk::kFlSmem,
+                                          I.pb_q, I.kq8[il], I.vq8[il], (const float*)nullptr, (const float*)nullptr, I.pb_gattn, I.pb_att,
+                                          h.n_head, h.n_head_kv, T, kvd, I.pos, att_scale, I.kv_seg); }
                         } else
                         Q4_LAUNCH(gk::k_attn_pf_q8, dim3(h.n_head_kv, T), kSmBlock, pf_smem,
                                   I.pb_q, I.kq8[il], I.vq8[il], I.pb_gattn, I.pb_att,
@@ -489,13 +502,17 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                         if (pf_flash) {
                             const dim3 fg(h.n_head_kv, cdiv(T, gk::kFlBR / pf_G));
                             if (h.head_dim == 256)
-                                Q4_LAUNCH(gk::k_attn_flash_f32_256, fg, gk::kGemmThreads, gk::kFlSmem,
+                                { if (pf_tc) Q4_TC_LAUNCH(gk::k_attn_flash_tc_f32_256, fg, gk::kGemmThreads, gk::tc_smem(256),
                                           I.pb_q, (const uint8_t*)nullptr, (const uint8_t*)nullptr, I.kcache[il], I.vcache[il], I.pb_gattn, I.pb_att,
-                                          h.n_head, h.n_head_kv, T, kvd, I.pos, att_scale, 0);
+                                          h.n_head, h.n_head_kv, T, kvd, I.pos, att_scale, 0); else Q4_LAUNCH(gk::k_attn_flash_f32_256, fg, gk::kGemmThreads, gk::kFlSmem,
+                                          I.pb_q, (const uint8_t*)nullptr, (const uint8_t*)nullptr, I.kcache[il], I.vcache[il], I.pb_gattn, I.pb_att,
+                                          h.n_head, h.n_head_kv, T, kvd, I.pos, att_scale, 0); }
                             else
-                                Q4_LAUNCH(gk::k_attn_flash_f32_128, fg, gk::kGemmThreads, gk::kFlSmem,
+                                { if (pf_tc) Q4_TC_LAUNCH(gk::k_attn_flash_tc_f32_128, fg, gk::kGemmThreads, gk::tc_smem(128),
                                           I.pb_q, (const uint8_t*)nullptr, (const uint8_t*)nullptr, I.kcache[il], I.vcache[il], I.pb_gattn, I.pb_att,
-                                          h.n_head, h.n_head_kv, T, kvd, I.pos, att_scale, 0);
+                                          h.n_head, h.n_head_kv, T, kvd, I.pos, att_scale, 0); else Q4_LAUNCH(gk::k_attn_flash_f32_128, fg, gk::kGemmThreads, gk::kFlSmem,
+                                          I.pb_q, (const uint8_t*)nullptr, (const uint8_t*)nullptr, I.kcache[il], I.vcache[il], I.pb_gattn, I.pb_att,
+                                          h.n_head, h.n_head_kv, T, kvd, I.pos, att_scale, 0); }
                         } else
                         Q4_LAUNCH(gk::k_attn_pf, dim3(h.n_head_kv, T), kSmBlock, pf_smem,
                                   I.pb_q, I.kcache[il], I.vcache[il], I.pb_gattn, I.pb_att,

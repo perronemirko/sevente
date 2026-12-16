@@ -144,8 +144,6 @@ __global__ void k_l2norm_gb(const float* x, float* y, int n, float eps, int stri
 __global__ void k_dn_recur_seq(float* S_state, const float* conv, const float* g, const float* beta, float* o, int nk, int S,
                                int key_dim, int T, int conv_stride, int nv, int o_stride);
 __global__ void k_dn_norm_b(const float* o, const float* z, const float* w, float* fin, int S, float eps, int o_stride, int z_stride);
-__global__ void k_dn_norm_b_silu(const float* o, const float* z, const float* w, float* fin, int S, float eps, int o_stride, int z_stride);
-__global__ void k_res_add_b(float* res, const float* blk, int n);  // res[t][n] += blk[t][n], grid=(cdiv(n,blk),T)
 __global__ void k_attn_prep_b(const float* qf, const float* kraw, const float* vraw, const float* qnw, const float* knw,
                               float* q_out, float* gate_out, float* kcache, float* vcache, int nh, int Dh, int kvd, int rd,
                               int pos0, float base, float eps);
@@ -169,5 +167,19 @@ Q4_FLASH_DECL(k_attn_flash_q8_128)
 Q4_FLASH_DECL(k_attn_flash_f32_256)
 Q4_FLASH_DECL(k_attn_flash_f32_128)
 #undef Q4_FLASH_DECL
+
+#ifndef Q4_CUDA_EMU
+// attention di prefill con tensor core (mma.sync m16n8k16 fp16, accumulo FP32; Q4_PF_FLASH=2). block = 256 thread, stessa griglia del flash FP32.
+constexpr size_t tc_smem(int dh) { return (size_t)32 * (dh + 8) * 2 + 64 * 36 * 4 + 64 * 40 * 2 + 2 * 64 * 4; }
+#define Q4_FLASH_TC_DECL(NAME)                                                                                         \
+    __global__ void NAME(const float* q, const uint8_t* kq, const uint8_t* vq, const float* kf, const float* vf,      \
+                         const float* gate, float* out, int nh, int nkv, int T, int kvd, int pos0, float scale,       \
+                         int seg);
+Q4_FLASH_TC_DECL(k_attn_flash_tc_q8_256)
+Q4_FLASH_TC_DECL(k_attn_flash_tc_q8_128)
+Q4_FLASH_TC_DECL(k_attn_flash_tc_f32_256)
+Q4_FLASH_TC_DECL(k_attn_flash_tc_f32_128)
+#undef Q4_FLASH_TC_DECL
+#endif
 }  // namespace gk
 }  // namespace q4

@@ -5,6 +5,9 @@
 //
 // forward_cuda_kernels.cu - TU dei kernel GPU (namespace gk). Compiled by nvcc (CUDA) or g++ (-DQ4_CUDA_EMU).
 #include "cuda_rt.h"
+#ifndef Q4_CUDA_EMU
+#include <cuda_fp16.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -1947,13 +1950,6 @@ __global__ void k_bcast_b(const float* emb, float* res, int E, int hc) {
     const size_t t = blockIdx.y;
     res[t * (size_t)E * hc + i] = emb[t * (size_t)E + (i % E)];
 }
-// grid = (cdiv(n, blockDim), T). res[t][n] += blk[t][n]: batched k_res_add, layout token-major.
-__global__ void k_res_add_b(float* res, const float* blk, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const size_t t = blockIdx.y;
-    res[t * (size_t)n + i] += blk[t * (size_t)n + i];
-}
 
 // ---- Stadio 2: DeltaNet su un chunk di T token
 // grid = T. Come k_dn_gates per token: ba [T][2nv] -> beta,g [T][nv]
@@ -2640,5 +2636,217 @@ Q4_FLASH_WRAP(k_attn_flash_q8_128, 128, true)
 Q4_FLASH_WRAP(k_attn_flash_f32_256, 256, false)
 Q4_FLASH_WRAP(k_attn_flash_f32_128, 128, false)
 #undef Q4_FLASH_WRAP
+
+#ifndef Q4_CUDA_EMU
+// ------------------------------------------------------------------ attention di prefill con tensor core (Q4_PF_FLASH=2)
+// Stessa suddivisione del flash FP32 (blocco = kv-head x 64/G token => 64 righe query, tile di chiavi), ma QK^T e PV con
+// mma.sync m16n8k16 (fp16 in, FP32 accumulo). 8 warp: warp w -> righe 16*(w&3).., meta' ch=w>>2: ch sceglie 16 delle 32 chiavi
+// del tile per S e la meta' di colonne d (DH/2) di O. Q resta in registri (frammenti A), softmax online in base 2 in FP32.
+__device__ __forceinline__ uint32_t tc_pack2(float a, float b) {
+    __half2 h = __floats2half2_rn(a, b);
+    uint32_t r;
+    memcpy(&r, &h, 4);
+    return r;
+}
+__device__ __forceinline__ void tc_mma(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void tc_ldsm_x4_t(uint32_t* r, const void* p) {
+    const uint32_t a = (uint32_t)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+// tile di 32 chiavi [k_base, k_base+32) x DH, convertito in half nello smem dst [32][DH+8]; chiavi > kmax = 0
+template <int DH, bool Q8>
+__device__ __forceinline__ void tc_load_tile(uint16_t* dst_base, const uint8_t* q8p, const float* f32p, int k_base, int kmax,
+                                             int nkv, int kh, int kvd, int seg, int tid) {
+    constexpr int LD = DH + 8;
+    const int key = tid >> 3, part = tid & 7;
+    const int kk = k_base + key;
+    uint32_t* dst = (uint32_t*)(dst_base + key * LD + part * (DH / 8));
+    if (kk <= kmax) {
+        if (Q8) {
+            const uint8_t* s8 = q8p + ((size_t)kk * nkv + kh) * seg;
+            const float sc = *(const float*)s8;
+            const int* w4 = (const int*)(s8 + 4) + part * (DH / 32);
+#pragma unroll
+            for (int u = 0; u < DH / 32; ++u) {
+                const int w = w4[u];
+                dst[u * 2]     = tc_pack2((float)(int8_t)(w) * sc, (float)(int8_t)(w >> 8) * sc);
+                dst[u * 2 + 1] = tc_pack2((float)(int8_t)(w >> 16) * sc, (float)(int8_t)(w >> 24) * sc);
+            }
+        } else {
+            const float4* p4 = (const float4*)(f32p + (size_t)kk * kvd + (size_t)kh * DH + part * (DH / 8));
+#pragma unroll
+            for (int u = 0; u < DH / 32; ++u) {
+                const float4 a = p4[u];
+                dst[u * 2]     = tc_pack2(a.x, a.y);
+                dst[u * 2 + 1] = tc_pack2(a.z, a.w);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int u = 0; u < DH / 16; ++u) dst[u] = 0u;
+    }
+}
+template <int DH, bool Q8>
+__device__ __forceinline__ void attn_flash_tc_body(unsigned char* smb, const float* q, const uint8_t* kq, const uint8_t* vq,
+                                                   const float* kf, const float* vf, const float* gate, float* out,
+                                                   int nh, int nkv, int T, int kvd, int pos0, float scale, int seg) {
+    constexpr int LD = DH + 8, NT = DH / 16, PLD = 40, SLD = 36;
+    const int G = nh / nkv, TQ = 64 / G;
+    const int kh = blockIdx.x, t0 = blockIdx.y * TQ;
+    uint16_t* Ks = (uint16_t*)smb;                                        // [32][LD] half: K, poi V
+    float* Ss = (float*)(smb + 32 * LD * 2);                              // [64][SLD] punteggi
+    uint16_t* Ps = (uint16_t*)(smb + 32 * LD * 2 + 64 * SLD * 4);         // [64][PLD] probabilita' (half)
+    float* cs = (float*)(smb + 32 * LD * 2 + 64 * SLD * 4 + 64 * PLD * 2);   // [64] rescale per riga
+    float* ls = cs + 64;                                                  // [64] somma finale per riga
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int rg = warp & 3, ch = warp >> 2, g = lane >> 2, tig = lane & 3;
+    const int tmax = (t0 + TQ < T) ? (t0 + TQ) : T;
+    const int kmax = pos0 + tmax - 1;
+    const int ntile = kmax / 32 + 1;
+    const float scl2 = scale * 1.4426950408889634f;
+    // frammenti A di Q (righe rg*16+g e +8), tutto DH
+    uint32_t qa[NT][4];
+    {
+        const int r0 = rg * 16 + g, r1 = r0 + 8;
+        const int tl0 = r0 / G, g0 = r0 - tl0 * G, tl1 = r1 / G, g1 = r1 - tl1 * G;
+        const bool v0 = t0 + tl0 < T, v1 = t0 + tl1 < T;
+        const float* q0 = q + (size_t)(t0 + tl0) * nh * DH + (size_t)(kh * G + g0) * DH;
+        const float* q1 = q + (size_t)(t0 + tl1) * nh * DH + (size_t)(kh * G + g1) * DH;
+#pragma unroll
+        for (int ks = 0; ks < NT; ++ks) {
+            const int c = ks * 16 + 2 * tig;
+            float2 a = make_float2(0.f, 0.f), b = a, cc = a, d = a;
+            if (v0) { a = *(const float2*)(q0 + c); cc = *(const float2*)(q0 + c + 8); }
+            if (v1) { b = *(const float2*)(q1 + c); d = *(const float2*)(q1 + c + 8); }
+            qa[ks][0] = tc_pack2(a.x, a.y);
+            qa[ks][1] = tc_pack2(b.x, b.y);
+            qa[ks][2] = tc_pack2(cc.x, cc.y);
+            qa[ks][3] = tc_pack2(d.x, d.y);
+        }
+    }
+    float acc[NT][4];
+#pragma unroll
+    for (int i = 0; i < NT; ++i) { acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f; }
+    float m_run = -1e30f, l_run = 0.f;
+    const int srow = tid >> 2, sq = tid & 3;
+    for (int kt = 0; kt < ntile; ++kt) {
+        const int k_base = kt * 32;
+        tc_load_tile<DH, Q8>(Ks, kq, kf, k_base, kmax, nkv, kh, kvd, seg, tid);
+        __syncthreads();
+        // ---- S = Q K^T (16 righe x 16 chiavi per warp)
+        float sacc[2][4];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) { sacc[i][0] = sacc[i][1] = sacc[i][2] = sacc[i][3] = 0.f; }
+#pragma unroll
+        for (int ks = 0; ks < NT; ++ks) {
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const uint16_t* bp = Ks + (ch * 16 + nt * 8 + g) * LD + ks * 16 + 2 * tig;
+                tc_mma(sacc[nt], qa[ks], *(const uint32_t*)bp, *(const uint32_t*)(bp + 8));
+            }
+        }
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+                const int r = rg * 16 + g + 8 * hh;
+                const int t = t0 + r / G;
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const int key = ch * 16 + nt * 8 + 2 * tig + e;
+                    const bool ok = (t < T) && (k_base + key <= pos0 + t);
+                    Ss[r * SLD + key] = ok ? sacc[nt][hh * 2 + e] * scl2 : -1e30f;
+                }
+            }
+        }
+        __syncthreads();   // S completo; K non serve piu': Ks diventa V
+        tc_load_tile<DH, Q8>(Ks, vq, vf, k_base, kmax, nkv, kh, kvd, seg, tid);
+        // ---- softmax online (4 thread per riga, 8 chiavi ciascuno), base 2
+        {
+            float s[8];
+            float mx = -1e30f;
+#pragma unroll
+            for (int u = 0; u < 8; ++u) { s[u] = Ss[srow * SLD + sq * 8 + u]; mx = fmaxf(mx, s[u]); }
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+            const float m_new = fmaxf(m_run, mx);
+            const float corr = exp2f(m_run - m_new);
+            float sum = 0.f;
+            float p[8];
+#pragma unroll
+            for (int u = 0; u < 8; ++u) { p[u] = (s[u] > -1e29f) ? exp2f(s[u] - m_new) : 0.f; sum += p[u]; }
+            sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+            l_run = l_run * corr + sum;
+            m_run = m_new;
+            uint32_t* pd = (uint32_t*)(Ps + srow * PLD + sq * 8);
+#pragma unroll
+            for (int u = 0; u < 4; ++u) pd[u] = tc_pack2(p[2 * u], p[2 * u + 1]);
+            if (sq == 0) cs[srow] = corr;
+        }
+        __syncthreads();
+        {
+            const float c0 = cs[rg * 16 + g], c1 = cs[rg * 16 + g + 8];
+#pragma unroll
+            for (int i = 0; i < NT; ++i) { acc[i][0] *= c0; acc[i][1] *= c0; acc[i][2] *= c1; acc[i][3] *= c1; }
+        }
+        // ---- O += P V (16 righe x DH/2 colonne per warp)
+#pragma unroll
+        for (int kst = 0; kst < 2; ++kst) {
+            uint32_t a[4];
+            const uint16_t* pa = Ps + (rg * 16 + g) * PLD + kst * 16 + 2 * tig;
+            a[0] = *(const uint32_t*)pa;
+            a[1] = *(const uint32_t*)(pa + 8 * PLD);
+            a[2] = *(const uint32_t*)(pa + 8);
+            a[3] = *(const uint32_t*)(pa + 8 * PLD + 8);
+            const int mat = lane >> 3, rr = lane & 7;
+            const int vkey = kst * 16 + (mat & 1) * 8 + rr;
+#pragma unroll
+            for (int jp = 0; jp < NT / 2; ++jp) {
+                uint32_t b[4];
+                tc_ldsm_x4_t(b, Ks + vkey * LD + ch * (DH / 2) + jp * 16 + (mat >> 1) * 8);
+                tc_mma(acc[2 * jp], a, b[0], b[1]);
+                tc_mma(acc[2 * jp + 1], a, b[2], b[3]);
+            }
+        }
+        __syncthreads();
+    }
+    if (sq == 0) ls[srow] = l_run;
+    __syncthreads();
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+        const int r = rg * 16 + g + 8 * hh;
+        const int tl = r / G, gg = r - tl * G;
+        const int t = t0 + tl;
+        if (t < T) {
+            const float il = 1.0f / ls[r];
+            const size_t o = (size_t)t * nh * DH + (size_t)(kh * G + gg) * DH + (size_t)ch * (DH / 2) + 2 * tig;
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                const size_t oo = o + nt * 8;
+                out[oo]     = acc[nt][hh * 2]     * il * sigm(gate[oo]);
+                out[oo + 1] = acc[nt][hh * 2 + 1] * il * sigm(gate[oo + 1]);
+            }
+        }
+    }
+}
+#define Q4_FLASH_TC_WRAP(NAME, DH, Q8)                                                                                 \
+    __global__ void __launch_bounds__(256) NAME(const float* q, const uint8_t* kq, const uint8_t* vq, const float* kf, \
+                         const float* vf, const float* gate, float* out, int nh, int nkv, int T, int kvd, int pos0,    \
+                         float scale, int seg) {                                                                       \
+        extern __shared__ __align__(16) unsigned char tc_smem_raw[];                                                   \
+        attn_flash_tc_body<DH, Q8>(tc_smem_raw, q, kq, vq, kf, vf, gate, out, nh, nkv, T, kvd, pos0, scale, seg);      \
+    }
+Q4_FLASH_TC_WRAP(k_attn_flash_tc_q8_256, 256, true)
+Q4_FLASH_TC_WRAP(k_attn_flash_tc_q8_128, 128, true)
+Q4_FLASH_TC_WRAP(k_attn_flash_tc_f32_256, 256, false)
+Q4_FLASH_TC_WRAP(k_attn_flash_tc_f32_128, 128, false)
+#undef Q4_FLASH_TC_WRAP
+#endif  // !Q4_CUDA_EMU
 }  // namespace gk
 }  // namespace q4
