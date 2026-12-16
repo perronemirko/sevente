@@ -18,6 +18,10 @@ void matvec_gpu(const TensorInfo& w, int64_t row0, int64_t nrows, const float* x
 
 // Dequant element i of a row (the kernel's on-the-fly dequantizer). Exposed so the CPU-emulator
 // test (tests/test_dequant_cuda.cpp) can cross-check it against dequant_row (dequant.cpp).
+#ifdef __CUDACC__
+__host__ __device__ float deq_elem(int type, const uint8_t* row, int64_t i);
+#else
 float deq_elem(int type, const uint8_t* row, int64_t i);
+#endif
 
 }  // namespace q4

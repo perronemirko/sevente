@@ -60,7 +60,7 @@ __host__ __device__ static inline void scale_min_k4(int j, const uint8_t* q, uns
 // Dequant element i of a row of the given type. row = pointer to start of the row bytes.
 // __forceinline__ dropped: nvcc inlines it within this TU (the kernel is in the same file), and the
 // non-inline symbol is also linkable from the CPU-emulator test (tests/test_dequant_cuda.cpp).
-__device__ float deq_elem(int type, const uint8_t* row, int64_t i) {
+__host__ __device__ float deq_elem(int type, const uint8_t* row, int64_t i) {
     switch (type) {
         case 0: return ((const float*)row)[i];                       // F32
         case 1: return fp16d(((const unsigned short*)row)[i]);       // F16
