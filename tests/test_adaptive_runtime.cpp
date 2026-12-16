@@ -112,30 +112,29 @@ static void test_checkpoint_manager() {
 
     std::string error;
 
-    assert(CheckpointManager::save_atomic(
+    assert(CheckpointManager::save(
         path,
         metadata,
-        original,
+        original.data(),
+        original.size(),
         &error
     ));
 
-    CheckpointMetadata restored_metadata;
-    std::vector<std::uint8_t> restored;
+    CheckpointData restored;
 
     assert(CheckpointManager::load(
         path,
-        restored_metadata,
         restored,
         &error
     ));
 
-    assert(restored_metadata.model_id == metadata.model_id);
-    assert(restored_metadata.hardware_fingerprint ==
+    assert(restored.metadata.model_id == metadata.model_id);
+    assert(restored.metadata.hardware_fingerprint ==
            metadata.hardware_fingerprint);
-    assert(restored_metadata.token_position ==
+    assert(restored.metadata.token_position ==
            metadata.token_position);
 
-    assert(restored == original);
+    assert(restored.payload == original);
 
     std::remove(path.c_str());
 

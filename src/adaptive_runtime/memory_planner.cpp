@@ -3,7 +3,8 @@
 #include <algorithm>
 #include <sstream>
 
-namespace q4::adaptive {
+namespace q4 {
+namespace adaptive {
 
 MemoryPlan MemoryPlanner::make_plan(
     const MemorySnapshot& snapshot,
@@ -81,4 +82,4 @@ MemoryPlan MemoryPlanner::make_plan(
     return plan;
 }
 
-}
+}}

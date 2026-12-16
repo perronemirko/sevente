@@ -5,7 +5,8 @@
 #include <fstream>
 #include <string>
 
-namespace q4::adaptive {
+namespace q4 {
+namespace adaptive {
 
 namespace {
 
@@ -326,4 +327,4 @@ AdaptiveConfig AdaptiveConfig::load_ini(
     return config;
 }
 
-}
+}}

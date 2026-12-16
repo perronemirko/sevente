@@ -5,7 +5,8 @@
 #include <deque>
 #include <mutex>
 
-namespace q4::adaptive {
+namespace q4 {
+namespace adaptive {
 
 enum class TransferDirection {
     H2D,
@@ -109,4 +110,5 @@ private:
     unsigned checkpoint_pct_;
 };
 
+}
 }

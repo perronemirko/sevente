@@ -6,7 +6,8 @@
 #include <string>
 #include <vector>
 
-namespace q4::adaptive {
+namespace q4 {
+namespace adaptive {
 
 // Bitmask dei componenti effettivamente inclusi nel payload.
 enum CheckpointFlags : std::uint32_t {
@@ -80,4 +81,5 @@ public:
     );
 };
 
+}
 }

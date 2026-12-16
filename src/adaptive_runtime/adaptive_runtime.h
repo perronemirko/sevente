@@ -5,7 +5,8 @@
 #include "adaptive_runtime/memory_planner.h"
 #include "adaptive_runtime/pcie_scheduler.h"
 
-namespace q4::adaptive {
+namespace q4 {
+namespace adaptive {
 
 class AdaptiveRuntime {
 
@@ -39,4 +40,4 @@ private:
     PcieScheduler pcie_;
 };
 
-}
+}}

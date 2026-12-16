@@ -1,7 +1,8 @@
 
 #include "adaptive_runtime/adaptive_runtime.h"
 
-namespace q4::adaptive {
+namespace q4 {
+namespace adaptive {
 
 namespace {
 
@@ -55,4 +56,5 @@ MemoryPlan AdaptiveRuntime::plan(
     );
 }
 
+}
 }

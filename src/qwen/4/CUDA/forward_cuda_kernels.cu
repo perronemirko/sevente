@@ -563,11 +563,15 @@ __device__ __forceinline__ void dq8(int type, const uint8_t* row, int k0, int pa
             const uint8_t* sc = p + 106;
             const int sidx = half >> 1;
             const float scale = d * (float)(1 + 2.0f * ((half & 1) ? (sc[sidx] >> 4) : (sc[sidx] & 0x0F)));
-            const int l = part >> 1, j = part & 1;
-            const uint32_t g = iq3s_grid_c[qs[2 * l + j] | ((qh[0] << (8 - 2 * l - j)) & 256)];
+            // layout di 32 element di una half (cf. deq_iq3_s / row_dot): element l*8+j (j<4) -> g1 byte j,
+            // element l*8+4+j -> g2 byte j. A slab da 8 = l = part, j = i & 3, g = (i < 4) ? g1 : g2.
+            const int l = part;
+            const uint32_t g1 = iq3s_grid_c[qs[2 * l] | ((qh[0] << (8 - 2 * l)) & 256)];
+            const uint32_t g2 = iq3s_grid_c[qs[2 * l + 1] | ((qh[0] << (7 - 2 * l)) & 256)];
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const float v = (float)((g >> (8 * (i & 3))) & 0xFF) * ((sgn[l] & kIq2xs[(j == 0 ? i : i + 4) & 7]) ? -1.0f : 1.0f);
+                const uint32_t g = (i < 4) ? g1 : g2;
+                const float v = (float)((g >> (8 * (i & 3))) & 0xFF) * ((sgn[l] & kIq2xs[i]) ? -1.0f : 1.0f);
                 o[i] = scale * v;
             }
             break;

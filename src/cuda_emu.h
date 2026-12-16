@@ -6,7 +6,7 @@
 // cuda_emu.h - emulatore CPU del solo sottoinsieme di CUDA usato da forward_cuda.cu, per provare i kernel senza GPU.
 // Un blocco alla volta; i thread del blocco sono veri thread (pool) con barriere per __syncthreads e per le
 // shuffle di warp. NON e' veloce ne' fedele alla memoria/occupancy: verifica solo la logica (indici, riduzioni,
-// barriere). Compilare con -DQ4_CUDA_EMU -std=c++17 -pthread.
+// barriere). Compilare con -DQ4_CUDA_EMU -std=c++14 -pthread.
 #pragma once
 #include <pthread.h>
 
@@ -38,8 +38,12 @@ struct dim3 {
 };
 #endif
 
-inline thread_local dim3 threadIdx;
-inline dim3 blockIdx, blockDim, gridDim;
+// C++14: "inline" variables are a C++17 feature. The emulator is linked from MULTIPLE
+// translation units (tests/emu_build.sh compiles the 4 forward_cuda_*.cu separately), and
+// the kernel body in one TU must see the threadIdx set by the Pool in another TU, so these
+// must keep EXTERNAL linkage: declared here, defined once in tests/emu_globals.cpp.
+extern dim3 threadIdx;
+extern dim3 blockIdx, blockDim, gridDim;
 
 namespace q4emu {
 

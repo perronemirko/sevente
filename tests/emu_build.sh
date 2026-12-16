@@ -11,10 +11,13 @@ mkdir -p /tmp/q4emu
 CU=""
 for f in forward_cuda_kernels forward_cuda_orchestration forward_cuda_prefill forward_cuda; do
   o="/tmp/q4emu/${f}.o"
-  g++ -std=c++17 -O2 -pthread -DQ4_CUDA_EMU -x c++ -I"$R/src" -I"$R/src/qwen/4/CUDA" -c "src/qwen/4/CUDA/${f}.cu" -o "$o"
+  g++ -std=c++14 -O2 -pthread -DQ4_CUDA_EMU -x c++ -I"$R/src" -I"$R/src/qwen/4/CUDA" -c "src/qwen/4/CUDA/${f}.cu" -o "$o"
   CU="$CU $o"
 done
-g++ -std=c++17 -O2 -pthread -DQ4_CUDA_EMU -I"$R/src" -o /tmp/q4emu/test_gpu_forward_emu \
-    "$R/tests/test_gpu_forward.cpp" $CU \
+# C++14: the emulator globals (threadIdx/blockIdx/...) are extern in cuda_emu.h and defined
+# once in tests/emu_globals.cpp; link that TU.
+g++ -std=c++14 -O2 -pthread -DQ4_CUDA_EMU -I"$R/src" -c "$R/tests/emu_globals.cpp" -o /tmp/q4emu/emu_globals.o
+g++ -std=c++14 -O2 -pthread -DQ4_CUDA_EMU -I"$R/src" -o /tmp/q4emu/test_gpu_forward_emu \
+    "$R/tests/test_gpu_forward.cpp" /tmp/q4emu/emu_globals.o $CU \
     "$R/src/ops.cpp" "$R/src/dequant.cpp" "$R/src/model.cpp" "$R/src/gguf.cpp" "$R/src/qwen/4/model.cpp" "$R/src/qwen/4/forward_cpu.cpp"
 /tmp/q4emu/test_gpu_forward_emu "$@"

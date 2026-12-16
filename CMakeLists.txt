@@ -62,8 +62,8 @@ target_link_libraries(q4_experts q4core)
 
 # Test dei kernel di forward_cuda.cu SENZA GPU: lo stesso sorgente compilato come C++ con l'emulatore src/cuda_emu.h
 find_package(Threads REQUIRED)
-add_executable(test_gpu_forward_emu tests/test_gpu_forward.cpp tests/emu_forward_cuda.cpp)
-set_target_properties(test_gpu_forward_emu PROPERTIES CXX_STANDARD 17)
+add_executable(test_gpu_forward_emu tests/test_gpu_forward.cpp tests/emu_forward_cuda.cpp tests/emu_globals.cpp)
+set_target_properties(test_gpu_forward_emu PROPERTIES CXX_STANDARD 14)
 target_compile_definitions(test_gpu_forward_emu PRIVATE Q4_CUDA_EMU=1)
 target_include_directories(test_gpu_forward_emu PRIVATE src/qwen/4/CUDA)
 target_link_libraries(test_gpu_forward_emu q4core Threads::Threads)
@@ -150,7 +150,7 @@ add_library(q4adaptive STATIC
 )
 
 set_target_properties(q4adaptive PROPERTIES
-    CXX_STANDARD 17
+    CXX_STANDARD 14
     CXX_STANDARD_REQUIRED ON
 )
 
@@ -175,7 +175,7 @@ add_executable(test_adaptive_runtime
 )
 
 set_target_properties(test_adaptive_runtime PROPERTIES
-    CXX_STANDARD 17
+    CXX_STANDARD 14
     CXX_STANDARD_REQUIRED ON
 )
 

@@ -3,7 +3,8 @@
 #include <cstdint>
 #include <string>
 
-namespace q4::adaptive {
+namespace q4 {
+namespace adaptive {
 
 struct HardwareProfile {
     std::string os;
@@ -32,4 +33,4 @@ public:
     );
 };
 
-}
+}}

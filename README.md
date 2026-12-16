@@ -90,7 +90,7 @@ python3 tools/safetensors_to_gguf.py models/Qwen4-35B-A3B models/Qwen4-35B-A3B-q
 
 ## Build (senza CUDA)
 ```bash
-g++ -std=c++17 -O2 -Wall -Wextra -o gguf_check tools/gguf_check.cpp src/gguf.cpp src/model.cpp
+g++ -std=c++14 -O2 -Wall -Wextra -o gguf_check tools/gguf_check.cpp src/gguf.cpp src/model.cpp
 ./gguf_check /percorso/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf 17
 ```
 Oppure `cmake -S . -B build && cmake --build build -j`.

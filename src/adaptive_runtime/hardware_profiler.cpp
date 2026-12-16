@@ -7,7 +7,8 @@
 #include <sys/utsname.h>
 #include <sys/sysinfo.h>
 
-namespace q4::adaptive {
+namespace q4 {
+namespace adaptive {
 
 namespace {
 
@@ -81,4 +82,5 @@ std::string HardwareProfiler::make_fingerprint(
     return output.str();
 }
 
+}
 }

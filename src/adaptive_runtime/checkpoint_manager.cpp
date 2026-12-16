@@ -16,7 +16,8 @@
 #include <unistd.h>
 #include <cstdlib>
 #include <utility>
-namespace q4::adaptive {
+namespace q4 {
+namespace adaptive {
 
 namespace {
 
@@ -598,4 +599,5 @@ bool CheckpointManager::load(
     );
 }
 
+}
 }
