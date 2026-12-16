@@ -49,7 +49,26 @@ __host__ __device__ static inline float bf16d(unsigned short h) {
     return f;
 }
 
+// Host-visible copy of the IQ4_NL / IQ4_XS nibble table. The __constant__ copy below is
+// device-only (nvcc warning #20091-D if read from host code); deq_elem is __host__ __device__
+// because tests/test_dequant_cuda.cpp calls it from the CPU, so host reads must use this copy.
+// Guarded with __CUDA_ARCH__ so the device pass does not see (and warn about) the unused copy.
+#ifndef __CUDA_ARCH__
+static const int8_t kq4_host[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+#endif
 __constant__ int8_t kq4[16] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+
+// deq_elem is __host__ __device__: device passes read the __constant__ tables, host passes read
+// the host copies (avoids nvcc warning #20091-D "constant variable cannot be read in a host function").
+#ifdef __CUDA_ARCH__
+#define KQ4_AT(i)  kq4[i]
+#define IQ3S_AT(i) iq3s_grid_c[i]
+#define IQ2XS_AT(i) kmask_iq2xs_c[i]
+#else
+#define KQ4_AT(i)  kq4_host[i]
+#define IQ3S_AT(i) iq3s_grid_h[i]
+#define IQ2XS_AT(i) kmask_iq2xs_h[i]
+#endif
 
 // scale/min for Q4_K/Q5_K (get_scale_min_k4)
 __host__ __device__ static inline void scale_min_k4(int j, const uint8_t* q, unsigned char* d, unsigned char* m) {
@@ -75,7 +94,7 @@ __host__ __device__ float deq_elem(int type, const uint8_t* row, int64_t i) {
             const uint8_t* x = row + b * 18;
             const uint8_t* qs = x + 2;
             int idx = (j < 16) ? (qs[j] & 0xF) : (qs[j - 16] >> 4);
-            return fp16d(*(const unsigned short*)x) * (float)kq4[idx];
+            return fp16d(*(const unsigned short*)x) * (float)KQ4_AT(idx);
         }
         case 12: {                                                   // Q4_K
             int64_t b = i / 256; int j = (int)(i % 256);
@@ -160,10 +179,10 @@ __host__ __device__ float deq_elem(int type, const uint8_t* row, int64_t i) {
             int qbyte, shift;
             if (jj < 4) { qbyte = qsel[2 * l]; shift = 8 - 2 * l; }
             else { qbyte = qsel[2 * l + 1]; shift = 7 - 2 * l; }
-            uint32_t grid = iq3s_grid_c[qbyte | (((uint32_t)qh[qhi] << shift) & 256)];
+            uint32_t grid = IQ3S_AT(qbyte | (((uint32_t)qh[qhi] << shift) & 256));
             int byte = (jj < 4) ? jj : (jj - 4);
             float v = (float)((grid >> (8 * byte)) & 0xFF);
-            if (sgn[l] & kmask_iq2xs_c[jj]) v = -v;
+            if (sgn[l] & IQ2XS_AT(jj)) v = -v;
             return scale * v;
         }
         case 23: {                                                   // IQ4_XS
@@ -178,7 +197,7 @@ __host__ __device__ float deq_elem(int type, const uint8_t* row, int64_t i) {
             float dl = d * (float)(lo | (hi << 4)) - d * 32.0f;
             int n2 = (j % 32) / 16, l = j % 16;
             int nib = (q[g * 16 + l] >> (n2 * 4)) & 0xF;
-            return dl * (float)kq4[nib];
+            return dl * (float)KQ4_AT(nib);
         }
         default: return 0.0f;
     }
