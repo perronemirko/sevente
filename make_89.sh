@@ -31,6 +31,8 @@ set -u
 
 cd "$(dirname "$0")"
 
+
+rm build/ build_cuda/ -r
 # ---- parse args ----
 CONF="serve_89.conf"
 HOST=""
