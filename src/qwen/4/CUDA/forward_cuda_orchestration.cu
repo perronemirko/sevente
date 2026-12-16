@@ -592,4 +592,113 @@ void GpuForward::Impl::ple_gather_to(int token, long long pv1, long long pv2, fl
             }
         }
     }
+
+// ---------------------------------------------------------------------- staging DMA degli expert host (prefill)
+void GpuForward::Impl::stg_init_(size_t cap) {
+    if (bulk_vram || cap == 0) return;
+    cap = (cap + 255) / 256 * 256;
+    for (int b = 0; b < 2; ++b) {
+        stg_buf[b] = (uint8_t*)dmalloc(cap);
+        dev_allocs.push_back(stg_buf[b]);
+    }
+#ifndef Q4_CUDA_EMU
+    ck(cudaStreamCreateWithFlags(&stg_stream, cudaStreamNonBlocking), "stg stream");
+    for (int b = 0; b < 2; ++b) {
+        ck(cudaEventCreateWithFlags(&stg_done[b], cudaEventDisableTiming), "stg event done");
+        ck(cudaEventCreateWithFlags(&stg_freed[b], cudaEventDisableTiming), "stg event freed");
+    }
+#endif
+    stg_cap = cap;
+    stg_on = true;
+    stg_build_();
+}
+
+void GpuForward::Impl::stg_build_() {
+    if (!stg_on) return;
+    const int NE = h.n_expert, NL = h.n_layer;
+    std::vector<const uint8_t*> tab((size_t)NE);
+    int n_ok = 0, n_big = 0;
+    size_t max_b = 0, tot_b = 0;
+    for (int il = 0; il < NL; ++il) {
+        LayerDev& D = ld[il];
+        D.stg_ok = false;
+        size_t off = 0;
+        for (int k = 0; k < 3; ++k) {
+            D.stg_off[k] = off;
+            D.stg_nb[k] = 0;
+            if (D.exp_slot[k].size() != (size_t)NE || D.exp_per[k] == 0) continue;
+            size_t c = 0;
+            for (int e = 0; e < NE; ++e) c += (D.exp_slot[k][e] == 0) ? 1 : 0;
+            D.stg_nb[k] = c * (size_t)D.exp_per[k];
+            off += (D.stg_nb[k] + 255) / 256 * 256;
+        }
+        if (off == 0) continue;                       // tutti gli expert del layer sono in VRAM
+        tot_b += D.stg_nb[0] + D.stg_nb[1] + D.stg_nb[2];
+        max_b = std::max(max_b, off);
+        if (off > stg_cap) { ++n_big; continue; }     // non entra: resta zero-copy
+        const uint8_t** orig[3] = {D.gtab, D.utab, D.dtab};
+        const uint8_t** alt[3] = {D.gtab_s, D.utab_s, D.dtab_s};
+        for (int k = 0; k < 3; ++k) {
+            if (D.exp_slot[k].size() != (size_t)NE || D.exp_per[k] == 0 || !orig[k]) continue;
+            if (!alt[k]) {
+                alt[k] = (const uint8_t**)dmalloc((size_t)NE * sizeof(void*));
+                dev_allocs.push_back((void*)alt[k]);
+            }
+            d2h(tab.data(), (const void*)orig[k], (size_t)NE * sizeof(void*));
+            size_t hi = 0;
+            for (int e = 0; e < NE; ++e) {
+                if (D.exp_slot[k][e] == 0) {
+                    tab[e] = stg_buf[il & 1] + D.stg_off[k] + hi * (size_t)D.exp_per[k];
+                    ++hi;
+                }
+            }
+            h2d((void*)alt[k], tab.data(), (size_t)NE * sizeof(void*));
+        }
+        D.gtab_s = alt[0]; D.utab_s = alt[1]; D.dtab_s = alt[2];
+        D.stg_ok = true;
+        ++n_ok;
+    }
+    fprintf(stderr, "[stage] staging DMA: %d layer in staging, %d oltre il tetto (zero-copy), buffer 2 x %.1f MB, "
+                    "layer piu' grande %.1f MB, expert host nei layer del tronco %.2f GB\n",
+            n_ok, n_big, stg_cap / 1048576.0, max_b / 1048576.0, tot_b / 1e9);
+}
+
+void GpuForward::Impl::stg_issue_(int il) {
+    if (!stg_on || il < 0 || il >= h.n_layer) return;
+    const LayerDev& D = ld[il];
+    if (!D.stg_ok) return;
+    const int b = il & 1;
+#ifndef Q4_CUDA_EMU
+    ck(cudaStreamWaitEvent(stg_stream, stg_freed[b], 0), "stg wait freed");   // il MoE che usava questo buffer e' finito
+#endif
+    for (int k = 0; k < 3; ++k) {
+        if (D.stg_nb[k] == 0 || !D.exp_host[k]) continue;
+#ifndef Q4_CUDA_EMU
+        ck(cudaMemcpyAsync(stg_buf[b] + D.stg_off[k], D.exp_host[k], D.stg_nb[k], cudaMemcpyHostToDevice, stg_stream), "stg copy");
+#else
+        memcpy(stg_buf[b] + D.stg_off[k], D.exp_host[k], D.stg_nb[k]);
+#endif
+    }
+#ifndef Q4_CUDA_EMU
+    ck(cudaEventRecord(stg_done[b], stg_stream), "stg record done");
+#endif
+}
+
+void GpuForward::Impl::stg_wait_(int il) {
+    if (!stg_on || il < 0 || il >= h.n_layer || !ld[il].stg_ok) return;
+#ifndef Q4_CUDA_EMU
+    ck(cudaStreamWaitEvent(cur_stream(), stg_done[il & 1], 0), "stg wait done");
+#endif
+}
+
+void GpuForward::Impl::stg_release_(int il) {
+    if (!stg_on || il < 0 || il >= h.n_layer || !ld[il].stg_ok) return;
+#ifndef Q4_CUDA_EMU
+    ck(cudaEventRecord(stg_freed[il & 1], cur_stream()), "stg record freed");
+#endif
+}
+
+void GpuForward::Impl::stg_sync_() {
+    if (stg_on) dsync();   // cudaDeviceSynchronize: ferma anche lo stream di copia
+}
 }  // namespace q4

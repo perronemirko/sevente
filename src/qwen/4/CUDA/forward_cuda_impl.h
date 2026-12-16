@@ -94,6 +94,14 @@ struct GpuForward::Impl {
         uint8_t* exp_dev[3];             // current device block (nullptr if none)
         uint8_t* exp_host[3];            // current host pinned block (nullptr if none)
         std::vector<uint8_t> exp_slot[3]; // 1=device, 0=host per expert
+        // staging DMA del prefill: tabelle alternative in cui gli expert in host puntano al buffer di staging in VRAM
+        // (i residenti restano uguali). Il prefill le usa al posto di gtab/utab/dtab; il decode no.
+        const uint8_t** gtab_s = nullptr;
+        const uint8_t** utab_s = nullptr;
+        const uint8_t** dtab_s = nullptr;
+        size_t stg_off[3] = {0, 0, 0};   // offset di ogni tensore dentro il buffer di staging
+        size_t stg_nb[3] = {0, 0, 0};    // byte host da copiare per tensore
+        bool stg_ok = false;             // layer con expert in host che entrano nel buffer
         // MTP (solo blocco n_layer)
         Dev eh_proj, hh_down, hh_up;
         float *enorm = nullptr, *hnorm = nullptr, *hh_norm = nullptr;
@@ -157,6 +165,24 @@ struct GpuForward::Impl {
     bool ring_init_done = false;    // init attempted (prevent retry on every prefill)
     int64_t stream_floor = 1024;    // chunk sotto questo threshold: streaming aktif
     int ring_budget_mb = 512;       // budget VRAM per ring in MB
+
+    // Staging DMA degli expert host nel prefill (Q4_STAGE=0 lo spegne; Q4_STAGE_MAX_MB = tetto per buffer, default 640).
+    // I pesi in host pinned vengono copiati a blocchi con cudaMemcpyAsync su uno stream separato in 2 buffer VRAM
+    // (layer pari/dispari) e il prefetch del layer successivo si sovrappone al calcolo del corrente.
+    bool stg_on = false;
+    size_t stg_cap = 0;                       // byte di ciascun buffer
+    uint8_t* stg_buf[2] = {nullptr, nullptr};
+#ifndef Q4_CUDA_EMU
+    cudaStream_t stg_stream = nullptr;
+    cudaEvent_t stg_done[2] = {nullptr, nullptr};    // copia del layer finita (attesa dallo stream di calcolo)
+    cudaEvent_t stg_freed[2] = {nullptr, nullptr};   // MoE del layer finito (attesa dallo stream di copia)
+#endif
+    void stg_init_(size_t cap);     // alloca i 2 buffer, lo stream e gli eventi, poi stg_build_()
+    void stg_build_();              // ricalcola offset e tabelle alternative dall'attuale piazzamento degli expert
+    void stg_issue_(int il);        // accoda la copia host->VRAM del layer il (no-op se non in staging)
+    void stg_wait_(int il);         // lo stream di calcolo aspetta la copia del layer il
+    void stg_release_(int il);      // segna il buffer del layer il come riutilizzabile
+    void stg_sync_();               // aspetta che tutto sia fermo (prima di un rebalance)
 
     // MTP (Q4_MTP_GPU=1): il blocco di draft e' il layer di indice n_layer (ld/kcache/vcache/kq8/vq8/d_ids hanno n_layer+1 voci).
     // Usa gli stessi scratch del tronco (d_res ecc.): il residuo del tronco va copiato in d_tres a fine step().
@@ -277,6 +303,11 @@ struct GpuForward::Impl {
 #ifndef Q4_CUDA_EMU
         for (cudaGraphExec_t e : gexec) if (e) cudaGraphExecDestroy(e);
         if (gstream) cudaStreamDestroy(gstream);
+        for (int b = 0; b < 2; ++b) {
+            if (stg_done[b]) cudaEventDestroy(stg_done[b]);
+            if (stg_freed[b]) cudaEventDestroy(stg_freed[b]);
+        }
+        if (stg_stream) cudaStreamDestroy(stg_stream);
 #endif
         for (void* p : dev_allocs) dfree(p);
         for (void* p : host_allocs) hostfree(p);

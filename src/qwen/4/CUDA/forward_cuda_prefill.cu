@@ -324,8 +324,10 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
         // done inside the layer loop below (at ple_layer)
 
         // 4. per-layer forward
+        if (I.stg_on) I.stg_issue_(0);   // staging: la copia del layer 0 parte subito, quella del layer il+1 a inizio di il
         for (int il = 0; il < NL; ++il) {
             const Impl::LayerDev& L = I.ld[il];
+            if (I.stg_on && il + 1 < NL) I.stg_issue_(il + 1);
 
             // PLE block: key/value dipendono solo dai token => proiezioni batched su tutto il chunk (un h2d + 2 GEMM);
             // resta per token solo la parte che legge il residuo e l'anello di conv (sequenziale). Niente d2d, niente sync.
@@ -588,6 +590,17 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                     ring_utab = ring_utab_buf.data();
                     ring_dtab = ring_dtab_buf.data();
                 }
+                const bool staged = !use_ring && I.stg_on && L.stg_ok;
+                if (staged) {
+                    // staging DMA: gli expert host sono gia' (o stanno arrivando) in VRAM nel buffer del layer
+                    prof_begin();
+                    I.stg_wait_(il);
+                    prof_end("stage_attesa");   // con Q4_PF_PROF i dsync serializzano: l'overlap vero si vede dai tok/s del prefill
+                    prof_begin();
+                    ring_gtab = L.gtab_s;
+                    ring_utab = L.utab_s;
+                    ring_dtab = L.dtab_s;
+                }
                 
                 auto moe_ty_ok = [](int ty, int Kd) {
                     switch (ty) {
@@ -656,6 +669,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                         I.pb_blk, nld);
                 }
                 prof_end("moe_down+shared_down");
+                if (staged) I.stg_release_(il);   // il buffer di questo layer puo' essere riscritto dal prefetch di il+2
             }
 
             // --- HC ffn combine ---
@@ -667,22 +681,14 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
             const double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_c0).count();
             double tot = 0.0;
             for (const auto& kv : prof_acc) tot += kv.second;
-            if (off == 0) {   // un profilo per chiamata a prefill(), non solo i primi 6 chunk del processo
+            static int prof_n = 0;
+            if (prof_n++ < 6) {
                 fprintf(stderr, "[prof] chunk off=%d T=%d wall=%.1fms (%.0f tok/s) non misurato=%.1fms\n", off, T, wall,
                         1000.0 * T / wall, wall - tot);
                 for (const auto& kv : prof_acc)
                     fprintf(stderr, "[prof]   %-26s %9.1fms (%4.1f%%)\n", kv.first.c_str(), kv.second, 100.0 * kv.second / wall);
             }
             prof_acc.clear();
-        }
-
-        // Statistiche per il promote: anche i token del prompt passano da on_route, come nel decode.
-        if (on_route) {
-            std::vector<int> ids((size_t)T * NL * K);
-            d2h(ids.data(), I.pb_ids, ids.size() * sizeof(int));
-            for (int t = 0; t < T; ++t)
-                for (int il = 0; il < NL; ++il)
-                    on_route(il, ids.data() + ((size_t)t * NL + il) * K, nullptr, K);
         }
 
         // 5. advance position and PLE history for all tokens in chunk

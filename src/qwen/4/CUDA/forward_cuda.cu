@@ -308,6 +308,42 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_pct, cons
             if (elist.n_layer != NL || elist.n_expert != NE)
                 throw std::runtime_error("expert list dims mismatch (layer/expert)");
         }
+        // Staging DMA del prefill: riserva 2 buffer (pari/dispari) tolti dal budget degli expert. Il buffer deve contenere
+        // gli expert host del layer piu' "pesante": si simula il piazzamento (solo conteggi) e si itera, perche' riservare
+        // VRAM sposta altri expert in host. Q4_STAGE=0 spegne, Q4_STAGE_MAX_MB = tetto per buffer (default 640).
+        size_t stg_S = 0;
+        {
+            const char* es = getenv("Q4_STAGE");
+            if (!I.bulk_vram && !(es && atoi(es) == 0)) {
+                const char* cm = getenv("Q4_STAGE_MAX_MB");
+                const size_t cap = (size_t)(cm ? atoi(cm) : 640) << 20;
+                auto sim = [&](size_t b) -> size_t {
+                    size_t used_s = 0, mx = 0;
+                    for (int il = 0; il < NL; ++il) {
+                        const Layer& Ls = m.layers[il];
+                        const TensorInfo* ts[3] = {Ls.ffn_gate_exps, Ls.ffn_up_exps, Ls.ffn_down_exps};
+                        size_t nwant = 0;
+                        for (int e = 0; e < NE; ++e) nwant += has_list ? (elist.used[il][e] ? 1 : 0) : 1;
+                        size_t hb = 0;
+                        for (int k = 0; k < 3; ++k) {
+                            const size_t per = (size_t)(ts[k]->nbytes / ts[k]->ne[2]);
+                            const size_t room = b > used_s ? (b - used_s) / per : 0;
+                            const size_t fit = std::min(nwant, room);
+                            used_s += fit * per;
+                            hb += ((size_t)NE - fit) * per;
+                        }
+                        mx = std::max(mx, hb);
+                    }
+                    return mx;
+                };
+                for (int it = 0; it < 3; ++it) {
+                    const size_t b = budget > 2 * stg_S ? budget - 2 * stg_S : 0;
+                    stg_S = std::min(sim(b), cap);
+                    if (stg_S) stg_S += 768;   // margine per l'allineamento a 256 byte dei 3 tensori
+                }
+                budget = budget > 2 * stg_S ? budget - 2 * stg_S : 0;
+            }
+        }
         size_t used = 0;
         for (int il = 0; il < NLm; ++il) {
             const Layer& L = m.layers[il];
@@ -386,6 +422,7 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_pct, cons
             if (n_dev_layer) ++I.n_res;
             if (n_host_layer) ++I.n_spill;
         }
+        if (stg_S) I.stg_init_(stg_S);
         I.reset_states_();
     } catch (...) {
         delete p_;
@@ -406,6 +443,7 @@ int GpuForward::pos() const { return p_->pos; }
 void GpuForward::rebalance_experts(const ExpertList& elist, const std::vector<std::vector<int>>& priority) {
     Impl& I = *p_;
     if (I.bulk_vram) return;  // all in VRAM, nothing to rebalance
+    I.stg_sync_();            // lo staging legge i blocchi host che stiamo per liberare
     // Diagnostica: GB di expert in VRAM/host e tipo dei puntatori nelle tabelle gtab/utab/dtab.
     auto rebalance_report_ = [&](const char* when) {
         const int NE_ = I.h.n_expert;
@@ -577,6 +615,7 @@ void GpuForward::rebalance_experts(const ExpertList& elist, const std::vector<st
         if (n_dev_layer) ++I.n_res;
         if (n_host_layer) ++I.n_spill;
     }
+    I.stg_build_();           // nuovi offset e tabelle alternative (i buffer di staging restano quelli del costruttore)
     fprintf(stderr, "[promote] budget=%.2f GB (free+residenti=%.2f GB, margin incl.)\n", budget / 1e9, f / 1e9);
     rebalance_report_("dopo");
 }
