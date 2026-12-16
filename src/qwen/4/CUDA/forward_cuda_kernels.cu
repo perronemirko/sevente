@@ -362,6 +362,34 @@ __device__ float row_dot(int type, const uint8_t* row, int K, const float* xs, i
             }
             break;
         }
+        case 23: {   // IQ4_XS: unita' = (blocco, grupo da 32)
+            const int nu = (K / 256) * 8;
+            for (int u = lane; u < nu; u += nl) {
+                const int b = u >> 3, g = u & 7;
+                const uint8_t* p = row + (size_t)b * 136;
+                const float d = h2f(ld16(p));
+                const uint16_t sh = ld16(p + 2);
+                const uint8_t* sl = p + 4;
+                const int lo = (sl[g / 2] >> ((g % 2) * 4)) & 0xF;
+                const int hi = (sh >> (2 * g)) & 3;
+                const float dl = d * (float)(lo | (hi << 4)) - d * 32.0f;
+                uint32_t w[4];
+                ldw<4>(p + 8 + g * 16, w);
+                const F4* xb = xrow4(xs, b * 256 + g * 32);
+                float a = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const F4 xl = xb[i], xh = xb[i + 4];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t q = (w[i] >> (8 * k)) & 0xFFu;
+                        a += (float)kIq4[q & 0xF] * xl.v[k] + (float)kIq4[q >> 4] * xh.v[k];
+                    }
+                }
+                s += dl * a;
+            }
+            break;
+        }
         default: break;
     }
     return s;
@@ -538,13 +566,33 @@ __device__ __forceinline__ void dq8(int type, const uint8_t* row, int k0, int pa
             const uint8_t* sc = p + 106;
             const int sidx = half >> 1;
             const float scale = d * (float)(1 + 2.0f * ((half & 1) ? (sc[sidx] >> 4) : (sc[sidx] & 0x0F)));
-            const int l = part >> 1, j = part & 1;
-            const uint32_t g = iq3s_grid_c[qs[2 * l + j] | ((qh[0] << (8 - 2 * l - j)) & 256)];
+            // layout di 32 element di una half (cf. deq_iq3_s / row_dot): element l*8+j (j<4) -> g1 byte j,
+            // element l*8+4+j -> g2 byte j. A slab da 8 = l = part, j = i & 3, g = (i < 4) ? g1 : g2.
+            const int l = part;
+            const uint32_t g1 = iq3s_grid_c[qs[2 * l] | ((qh[0] << (8 - 2 * l)) & 256)];
+            const uint32_t g2 = iq3s_grid_c[qs[2 * l + 1] | ((qh[0] << (7 - 2 * l)) & 256)];
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const float v = (float)((g >> (8 * (i & 3))) & 0xFF) * ((sgn[l] & kIq2xs[(j == 0 ? i : i + 4) & 7]) ? -1.0f : 1.0f);
+                const uint32_t g = (i < 4) ? g1 : g2;
+                const float v = (float)((g >> (8 * (i & 3))) & 0xFF) * ((sgn[l] & kIq2xs[i]) ? -1.0f : 1.0f);
                 o[i] = scale * v;
             }
+            break;
+        }
+        case 23: {  // IQ4_XS: slab = meta' part (0..3) da 8 del grupo da 32 (g)
+            const int b = k0 >> 8, e = k0 & 255, g = e >> 5;
+            const uint8_t* p = row + (size_t)b * 136;
+            const float d = h2f(ld16(p));
+            const uint16_t sh = ld16(p + 2);
+            const uint8_t* sl = p + 4;
+            const uint8_t* q = p + 8;
+            const int lo = (sl[g / 2] >> ((g % 2) * 4)) & 0xF;
+            const int hi = (sh >> (2 * g)) & 3;
+            const float dl = d * (float)(lo | (hi << 4)) - d * 32.0f;
+            const int sh4 = (part >> 1) * 4, qb = g * 16 + (part & 1) * 8;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                o[i] = dl * (float)kIq4[(q[qb + i] >> sh4) & 0xF];
             break;
         }
         default:
@@ -1878,6 +1926,14 @@ __global__ void k_add2(float* r, const float* a, const float* b, int n) {
 __global__ void k_res_add(float* res, const float* blk, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) res[i] += blk[i];
+}
+// Batched version of k_res_add: res/blk [T][n], grid = (cdiv(n, blockDim), T). res[t*n+i] += blk[t*n+i].
+// Usata dal prefill batched di qwen3.6 (single-stream: HC=0, residuo e' [T][E]).
+__global__ void k_res_add_b(float* res, const float* blk, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const size_t t = blockIdx.y;
+    res[t * (size_t)n + i] += blk[t * (size_t)n + i];
 }
 
 // ------------------------------------------------------------------ MTP

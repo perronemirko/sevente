@@ -188,7 +188,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
         switch (w.type) {
             case 0: case 1: case 30: case 8: case 20: break;
             case 12: case 13: case 14: if (Kd % 256 != 0) use_gemm = false; break;
-            case 11: case 21: if (Kd % 256 != 0) use_gemm = false; break;
+            case 11: case 21: case 23: if (Kd % 256 != 0) use_gemm = false; break;
             default: use_gemm = false; break;
         }
         if (use_gemm) {
@@ -696,7 +696,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                     switch (ty) {
                         case 0: case 1: case 30: case 8: case 20: return Kd % 32 == 0;
                         case 12: case 13: case 14: return Kd % 256 == 0;
-                        case 11: case 21: return Kd % 256 == 0;
+                        case 11: case 21: case 23: return Kd % 256 == 0;
                         default: return false;
                     }
                 };
