@@ -667,14 +667,22 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
             const double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_c0).count();
             double tot = 0.0;
             for (const auto& kv : prof_acc) tot += kv.second;
-            static int prof_n = 0;
-            if (prof_n++ < 6) {
+            if (off == 0) {   // un profilo per chiamata a prefill(), non solo i primi 6 chunk del processo
                 fprintf(stderr, "[prof] chunk off=%d T=%d wall=%.1fms (%.0f tok/s) non misurato=%.1fms\n", off, T, wall,
                         1000.0 * T / wall, wall - tot);
                 for (const auto& kv : prof_acc)
                     fprintf(stderr, "[prof]   %-26s %9.1fms (%4.1f%%)\n", kv.first.c_str(), kv.second, 100.0 * kv.second / wall);
             }
             prof_acc.clear();
+        }
+
+        // Statistiche per il promote: anche i token del prompt passano da on_route, come nel decode.
+        if (on_route) {
+            std::vector<int> ids((size_t)T * NL * K);
+            d2h(ids.data(), I.pb_ids, ids.size() * sizeof(int));
+            for (int t = 0; t < T; ++t)
+                for (int il = 0; il < NL; ++il)
+                    on_route(il, ids.data() + ((size_t)t * NL + il) * K, nullptr, K);
         }
 
         // 5. advance position and PLE history for all tokens in chunk

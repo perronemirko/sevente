@@ -620,10 +620,11 @@ int main(int argc, char** argv) {
             return e ? std::string(e) : std::string("used.q4exp");
         }();
         std::vector<std::vector<int>> exp_counts((size_t)NL, std::vector<int>((size_t)NE, 0));
-        long long total_tokens_served = 0;
+        long long routed_tokens = 0;   // token visti davvero da on_route dall'ultimo rebalance (prefill + decode)
         if (promote_every > 0 && gpu_full) {
             fw.on_route = [&](int il, const int32_t* ids, const float* /*w*/, int k) {
                 if (il < 0 || il >= NL) return;
+                if (il == 0) ++routed_tokens;
                 std::vector<int>& cnt = exp_counts[(size_t)il];
                 for (int j = 0; j < k; ++j) {
                     const int e = ids[j];
@@ -1068,9 +1069,9 @@ int main(int argc, char** argv) {
                 fflush(stderr);
             }
             // --- expert promotion: rebalance after every promote_every tokens ---
-            total_tokens_served += (long long)(fed.size() - reuse) + (long long)out.size();
-            if (promote_every > 0 && gpu_full && total_tokens_served >= (long long)promote_every) {
-                total_tokens_served = 0;
+            if (promote_every > 0 && gpu_full && routed_tokens >= (long long)promote_every) {
+                fprintf(stderr, "[promote] statistiche raccolte su %lld token\n", routed_tokens);
+                routed_tokens = 0;
                 // Build ExpertList: mark all experts with count > 0 as want=1
                 ExpertList elist;
                 elist.n_layer = NL;

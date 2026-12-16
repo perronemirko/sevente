@@ -406,6 +406,36 @@ int GpuForward::pos() const { return p_->pos; }
 void GpuForward::rebalance_experts(const ExpertList& elist, const std::vector<std::vector<int>>& priority) {
     Impl& I = *p_;
     if (I.bulk_vram) return;  // all in VRAM, nothing to rebalance
+    // Diagnostica: GB di expert in VRAM/host e tipo dei puntatori nelle tabelle gtab/utab/dtab.
+    auto rebalance_report_ = [&](const char* when) {
+        const int NE_ = I.h.n_expert;
+        const int NLm_ = I.h.n_layer + (I.mtp_on ? 1 : 0);
+        long n_dev = 0, n_host = 0, n_pageable = 0, n_other = 0;
+        (void)NE_; (void)NLm_; (void)n_dev; (void)n_host; (void)n_pageable; (void)n_other;
+#ifdef Q4_CUDA_EMU
+        fprintf(stderr, "[promote] %s: expert VRAM=%.2f GB, host=%.2f GB\n", when, I.exp_dev_bytes / 1e9, I.exp_host_bytes / 1e9);
+#else
+        std::vector<const uint8_t*> tab((size_t)NE_);
+        for (int il = 0; il < NLm_; ++il) {
+            auto& D = I.ld[il];
+            const uint8_t** tabs[3] = {D.gtab, D.utab, D.dtab};
+            for (int k = 0; k < 3; ++k) {
+                if (!tabs[k] || D.exp_per[k] == 0) continue;
+                d2h(tab.data(), (const void*)tabs[k], NE_ * sizeof(void*));
+                for (int e = 0; e < NE_; ++e) {
+                    cudaPointerAttributes a;
+                    if (cudaPointerGetAttributes(&a, tab[e]) != cudaSuccess) { cudaGetLastError(); ++n_pageable; continue; }
+                    if (a.type == cudaMemoryTypeDevice) ++n_dev;
+                    else if (a.type == cudaMemoryTypeHost) ++n_host;
+                    else if (a.type == cudaMemoryTypeManaged) ++n_other;
+                    else ++n_pageable;
+                }
+            }
+        }
+        fprintf(stderr, "[promote] %s: expert VRAM=%.2f GB, host=%.2f GB | puntatori: device=%ld host-registrato=%ld non-registrato=%ld altro=%ld\n",
+                when, I.exp_dev_bytes / 1e9, I.exp_host_bytes / 1e9, n_dev, n_host, n_pageable, n_other);
+#endif
+    };
     const Hparams& h = I.h;
     const int NL = h.n_layer, NE = h.n_expert;
     const int NLm = NL + (I.mtp_on ? 1 : 0);
@@ -413,6 +443,12 @@ void GpuForward::rebalance_experts(const ExpertList& elist, const std::vector<st
     size_t budget;
     size_t f = 0, t = 0;
     dfree_info(&f, &t);
+    // FIX: gli expert gia' residenti in VRAM sono contati come "non liberi" da dfree_info, ma qui vengono
+    // liberati e riallocati layer per layer. Il costruttore calcola il budget PRIMA di allocarli: per avere
+    // lo stesso budget va riaggiunto cio' che occupano ora. Senza questo, avail ~ 0 e quasi tutti gli expert
+    // vengono retrocessi in host (letti via PCIe).
+    f += I.exp_dev_bytes;
+    rebalance_report_("prima");
     // PCT semantics: percent of TOTAL device VRAM for the experts, capped by free-minus-margin.
     const bool pct_mode = I.expert_vram_pct >= 0.0;
     size_t share = 0;
@@ -541,6 +577,8 @@ void GpuForward::rebalance_experts(const ExpertList& elist, const std::vector<st
         if (n_dev_layer) ++I.n_res;
         if (n_host_layer) ++I.n_spill;
     }
+    fprintf(stderr, "[promote] budget=%.2f GB (free+residenti=%.2f GB, margin incl.)\n", budget / 1e9, f / 1e9);
+    rebalance_report_("dopo");
 }
 
 void GpuForward::qsa_get_score(int il, float* out, int* n) const {
