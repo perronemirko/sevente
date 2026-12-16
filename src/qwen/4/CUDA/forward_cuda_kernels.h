@@ -133,10 +133,6 @@ __global__ void k_ple_conv(const float* norm, const float* cw, float* ring, floa
 __global__ void k_add2(float* r, const float* a, const float* b, int n);
 __global__ void k_res_add(float* res, const float* blk, int n);   // res += blk (sicura con aliasing)
 __global__ void k_mtp_cat(const float* en, const float* hn, float* out, int E, int hc);
-// batched residual add (qwen3.6 prefill): res/blk [T][n], grid = (cdiv(n, blockDim), T)
-__global__ void k_res_add_b(float* res, const float* blk, int n);
-// batched norm silu (qwen3.5moe: build_norm_gated = ggml_silu): o/fin [T][o_stride], z [T][z_stride], grid = (nv, T)
-__global__ void k_dn_norm_b_silu(const float* o, const float* z, const float* w, float* fin, int S, float eps, int o_stride, int z_stride);
 __global__ void k_rmsnorm_gb(const float* x, const float* w, float* y, int n, int w_stride, float eps);
 __global__ void k_hc_lo_b(const float* li, float* lo, float* inj, int n_lo, int n_inj, float inv_hc);
 __global__ void k_hc_mix_b(const float* xn, const float* gate, float* cur, int E, int hc);
@@ -148,6 +144,8 @@ __global__ void k_l2norm_gb(const float* x, float* y, int n, float eps, int stri
 __global__ void k_dn_recur_seq(float* S_state, const float* conv, const float* g, const float* beta, float* o, int nk, int S,
                                int key_dim, int T, int conv_stride, int nv, int o_stride);
 __global__ void k_dn_norm_b(const float* o, const float* z, const float* w, float* fin, int S, float eps, int o_stride, int z_stride);
+__global__ void k_dn_norm_b_silu(const float* o, const float* z, const float* w, float* fin, int S, float eps, int o_stride, int z_stride);
+__global__ void k_res_add_b(float* res, const float* blk, int n);  // res[t][n] += blk[t][n], grid=(cdiv(n,blk),T)
 __global__ void k_attn_prep_b(const float* qf, const float* kraw, const float* vraw, const float* qnw, const float* knw,
                               float* q_out, float* gate_out, float* kcache, float* vcache, int nh, int Dh, int kvd, int rd,
                               int pos0, float base, float eps);
@@ -158,5 +156,18 @@ __global__ void k_attn_pf(const float* q, const float* kcache, const float* vcac
                           int nh, int nkv, int Dh, int kvd, int pos0, int tile, float scale);
 __global__ void k_attn_pf_q8(const float* q, const uint8_t* kq, const uint8_t* vq, const float* gate, float* out,
                              int nh, int nkv, int Dh, int pos0, int tile, float scale, int seg);
+
+// attention di prefill a tile (flash, esatta FP32): vedi forward_cuda_kernels.cu. block = 256 thread.
+constexpr int kFlBR = 64, kFlBK = 64, kFlKS = 32, kFlLD = kFlKS + 4, kFlPS = 65, kFlVK = 16;
+constexpr size_t kFlSmem = (size_t)(kFlBR * kFlLD + kFlBK * kFlLD + kFlBR * kFlPS + 2 * kFlBR) * sizeof(float);
+#define Q4_FLASH_DECL(NAME)                                                                                            \
+    __global__ void NAME(const float* q, const uint8_t* kq, const uint8_t* vq, const float* kf, const float* vf,      \
+                         const float* gate, float* out, int nh, int nkv, int T, int kvd, int pos0, float scale,       \
+                         int seg);
+Q4_FLASH_DECL(k_attn_flash_q8_256)
+Q4_FLASH_DECL(k_attn_flash_q8_128)
+Q4_FLASH_DECL(k_attn_flash_f32_256)
+Q4_FLASH_DECL(k_attn_flash_f32_128)
+#undef Q4_FLASH_DECL
 }  // namespace gk
 }  // namespace q4
