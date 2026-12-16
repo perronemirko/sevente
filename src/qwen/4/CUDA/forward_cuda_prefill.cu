@@ -5,6 +5,7 @@
 //
 // forward_cuda_prefill.cu - batched prefill (port from Strata): pb_* scratch + GpuForward::prefill().
 #include "forward_cuda.h"
+#include "forward_cuda_impl.h"
 #include "cuda_rt.h"
 #include "dequant.h"
 #include "ops.h"
@@ -18,10 +19,10 @@
 #include <vector>
 #include <chrono>
 #include <future>
+#include <thread>
 #include <map>
 #include "forward_cuda_launch.h"
 #include "forward_cuda_kernels.h"
-#include "forward_cuda_impl.h"
 namespace q4 {
 // ---------------------------------------------------------------------- prefill (batched prompt, port from Strata)
 // Process a chunk of prompt tokens at once: batched matvec for projections, sequential
@@ -275,9 +276,25 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
         // 2) dentro ple_start: il lambda deve avere -> double e fare return
         ple_fut = std::async(std::launch::async, [&I, &tokens, &tokat, &b, o, Tn, ple_pe]() -> double {
             const auto g0 = std::chrono::steady_clock::now();
-            for (int t = 0; t < Tn; ++t)
-                I.ple_gather_to(tokens[o + t], tokat((long long)o + t - 1), tokat((long long)o + t - 2),
-                                b.data() + (size_t)t * ple_pe);
+            // gather parallelo sui token (ple_gather_to e' pura): Q4_PLE_THREADS (default min(16, hw)).
+            static const int nthr_env = [] {
+                const char* e = getenv("Q4_PLE_THREADS");
+                const int hw = (int)std::thread::hardware_concurrency();
+                return e ? atoi(e) : std::min(16, hw > 0 ? hw : 1);
+            }();
+            const int nthr = std::max(1, std::min(nthr_env, Tn / 8));
+            auto work = [&](int a, int z) {
+                for (int t = a; t < z; ++t)
+                    I.ple_gather_to(tokens[o + t], tokat((long long)o + t - 1), tokat((long long)o + t - 2),
+                                    b.data() + (size_t)t * ple_pe);
+            };
+            if (nthr <= 1) work(0, Tn);
+            else {
+                std::vector<std::thread> th;
+                for (int k = 1; k < nthr; ++k) th.emplace_back(work, (int)((long long)Tn * k / nthr), (int)((long long)Tn * (k + 1) / nthr));
+                work(0, Tn / nthr);
+                for (auto& x : th) x.join();
+            }
             return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g0).count();
         });
     };
