@@ -4,12 +4,13 @@
 // NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
 //
 // q4_serve_q36 - tool one-shot MINIMALE per Qwen3.6: niente riuso prefisso, niente checkpoint,
-// niente MTP/speculative, niente streaming. Solo: load -> prefill per-token -> decode -> testo.
+// niente MTP/speculative, niente streaming. Solo: load -> prefill (batched GPU) -> decode -> testo.
 // Serve a isolare il bug "!!!!": se qui l'output e' coerente il problema e' nella logica del
 // daemon q4_serve.cpp; se degrada anche qui il problema e' nel forward (engine).
 //
 //   uso: q4_serve_q36 <model.gguf> [--ctx 2048] [--max 128] [--temp 0.7] [--top-k 20] [--top-p 0.95]
-//        [--debug] "prompt..."      (oppure prompt da stdin se manca)
+//        [--chunk 0] [--debug] "prompt..."      (oppure prompt da stdin se manca)
+//   --chunk N: dimensione chunk per batched prefill GPU (0 = auto). Solo effetto su GPU.
 //   --debug: per ogni token stampa su stderr id, testo, argmax+logit, top-5, min/max e #non-finiti.
 // C++14 only. Build CUDA: target q4_serve_q36 (Q4_GPU_FULL).
 #include <algorithm>
@@ -32,7 +33,7 @@ using namespace q4;
 int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "uso: %s <model.gguf> [--ctx N] [--max N] [--temp T] [--top-k K] [--top-p P] [--debug] \"prompt\"\n", argv[0]); return 2; }
     std::string path = argv[1];
-    int ctx = 2048, max_tokens = 128; double temp = 0.7; int top_k = 0; double top_p = 1.0; bool dbg = false;
+    int ctx = 2048, max_tokens = 128, chunk_size = 0; double temp = 0.7; int top_k = 0; double top_p = 1.0; bool dbg = false;
     std::vector<std::string> words;
     std::vector<int> ids_in;  // --ids a,b,c: feed exact tokeni (bypass tokenizer) for apples-to-apples debug
     for (int i = 2; i < argc; ++i) {
@@ -42,6 +43,7 @@ int main(int argc, char** argv) {
         else if (a == "--temp" && i + 1 < argc) temp = atof(argv[++i]);
         else if (a == "--top-k" && i + 1 < argc) top_k = atoi(argv[++i]);
         else if (a == "--top-p" && i + 1 < argc) top_p = atof(argv[++i]);
+        else if (a == "--chunk" && i + 1 < argc) chunk_size = atoi(argv[++i]);
         else if (a == "--debug") dbg = true;
         else if (a == "--ids" && i + 1 < argc) {
             std::string s = argv[++i]; std::stringstream ss(s); int v;
@@ -70,10 +72,16 @@ int main(int argc, char** argv) {
         if (seq.empty()) { fprintf(stderr, "tokenize fallito\n"); return 1; }
         max_tokens = std::min(max_tokens, ctx - (int)seq.size());
 
-        // prefill per-token (stesso percorso del decode: niente batched)
+        // batched prefill su GPU (fw.prefill usa k_matvec_batch / k_gemm_batch per chunk);
+        // CPU fallback: per-token loop (stesso percorso del decode).
         const float* lg = nullptr;
-        for (size_t i = 0; i < seq.size(); ++i) lg = fw.step(seq[i], i + 1 == seq.size());
-        fprintf(stderr, "[prefill] %zu tok\n", seq.size());
+        if (fw.is_gpu_full()) {
+            lg = fw.prefill(seq.data(), (int)seq.size(), true, chunk_size);
+            fprintf(stderr, "[prefill] %zu tok batched (chunk=%d)\n", seq.size(), chunk_size);
+        } else {
+            for (size_t i = 0; i < seq.size(); ++i) lg = fw.step(seq[i], i + 1 == seq.size());
+            fprintf(stderr, "[prefill] %zu tok per-token\n", seq.size());
+        }
 
         std::vector<int> out;
         auto topk_info = [&](const float* l, int V, int K, std::string& s) {
