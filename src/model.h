@@ -58,6 +58,9 @@ struct Hparams {
     std::vector<uint64_t> ple_mult, ple_offsets, ple_vocab;
     // token special
     int eos_id = -1, pad_id = -1;
+    // sampling defaults declared by the GGUF (general.sampling.*); 0/0/0 = absent
+    int smp_top_k = 0;
+    double smp_top_p = 0.0, smp_temp = 0.0;
 
     int hc_dim() const { return hc * n_embd; }        // 0 si hc == 0 (qwen35moe)
     bool recr(int il) const { return is_recr[il]; }

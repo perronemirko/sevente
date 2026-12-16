@@ -844,6 +844,12 @@ int main(int argc, char** argv) {
             }
             if (max_tokens < 0) max_tokens = 0;
             if (sp.seed >= 0) mt.seed((unsigned)sp.seed);
+            // Defaults declared by the GGUF (general.sampling.*): apply only when the request
+            // leaves the sampler off (top_k=0 / top_p=1). An explicit request always wins.
+            // Without them the sampler runs over the full 248k vocab and degenerates into
+            // repetition loops (the model was quantized/trained expecting top_k=20, top_p=0.95).
+            if (sp.top_k == 0 && h.smp_top_k > 0) sp.top_k = h.smp_top_k;
+            if (sp.top_p >= 1.0 && h.smp_top_p > 0.0 && h.smp_top_p < 1.0) sp.top_p = h.smp_top_p;
 
             std::vector<int> seq;
             if (!ids.empty()) { seq = ids; }

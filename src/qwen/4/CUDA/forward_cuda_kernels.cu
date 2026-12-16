@@ -359,6 +359,34 @@ __device__ float row_dot(int type, const uint8_t* row, int K, const float* xs, i
             }
             break;
         }
+        case 23: {   // IQ4_XS: unita' = (blocco, grupo da 32)
+            const int nu = (K / 256) * 8;
+            for (int u = lane; u < nu; u += nl) {
+                const int b = u >> 3, g = u & 7;
+                const uint8_t* p = row + (size_t)b * 136;
+                const float d = h2f(ld16(p));
+                const uint16_t sh = ld16(p + 2);
+                const uint8_t* sl = p + 4;
+                const int lo = (sl[g / 2] >> ((g % 2) * 4)) & 0xF;
+                const int hi = (sh >> (2 * g)) & 3;
+                const float dl = d * (float)(lo | (hi << 4)) - d * 32.0f;
+                uint32_t w[4];
+                ldw<4>(p + 8 + g * 16, w);
+                const F4* xb = xrow4(xs, b * 256 + g * 32);
+                float a = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const F4 xl = xb[i], xh = xb[i + 4];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t q = (w[i] >> (8 * k)) & 0xFFu;
+                        a += (float)kIq4[q & 0xF] * xl.v[k] + (float)kIq4[q >> 4] * xh.v[k];
+                    }
+                }
+                s += dl * a;
+            }
+            break;
+        }
         default: break;
     }
     return s;
@@ -542,6 +570,22 @@ __device__ __forceinline__ void dq8(int type, const uint8_t* row, int k0, int pa
                 const float v = (float)((g >> (8 * (i & 3))) & 0xFF) * ((sgn[l] & kIq2xs[(j == 0 ? i : i + 4) & 7]) ? -1.0f : 1.0f);
                 o[i] = scale * v;
             }
+            break;
+        }
+        case 23: {  // IQ4_XS: slab = meta' part (0..3) da 8 del grupo da 32 (g)
+            const int b = k0 >> 8, e = k0 & 255, g = e >> 5;
+            const uint8_t* p = row + (size_t)b * 136;
+            const float d = h2f(ld16(p));
+            const uint16_t sh = ld16(p + 2);
+            const uint8_t* sl = p + 4;
+            const uint8_t* q = p + 8;
+            const int lo = (sl[g / 2] >> ((g % 2) * 4)) & 0xF;
+            const int hi = (sh >> (2 * g)) & 3;
+            const float dl = d * (float)(lo | (hi << 4)) - d * 32.0f;
+            const int sh4 = (part >> 1) * 4, qb = g * 16 + (part & 1) * 8;
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                o[i] = dl * (float)kIq4[(q[qb + i] >> sh4) & 0xF];
             break;
         }
         default:
