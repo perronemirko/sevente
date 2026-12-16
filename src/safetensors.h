@@ -70,8 +70,11 @@ inline std::string resolve_model_path(const std::string& path, const std::string
     const std::string gguf = base + "-q4.gguf";
     const time_t src = newest_safetensors_mtime(path);
     if (mtime_of(gguf) >= src && src != 0) return gguf;  // cache hit
-    // run the converter (stdout/stderr passthrough: shows the hparams missing if any)
-    const std::string cmd = "python3 " + converter + " " + path + " " + gguf;
+    // run the converter. NB: stdout e' REDIRECTTA in stderr: quando genitore e' la daemon de q4_serve,
+    // la stdout e' la pipe JSON-LINES dei protocol; la output dei python ("safetensors tensori: N",
+    // "wrote ...") e' lae in pipe BEFORE la riga READY e spezza la handshake dei app.py
+    // ("engine daemon not ready (rc=None)"). La stderr e' la log dei Q4_LOG, safe.
+    const std::string cmd = "python3 " + converter + " " + path + " " + gguf + " 1>&2";
     const int rc = std::system(cmd.c_str());
     if (rc != 0)
         throw std::runtime_error("conversion safetensors -> GGUF fallita (rc " + std::to_string(rc) +

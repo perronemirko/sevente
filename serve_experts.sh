@@ -46,14 +46,14 @@ if [ "$CTX" -gt "$MAXCTX" ]; then
   CTX=$MAXCTX
 fi
 
-MODEL="models/unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+# MODEL="models/unsloth/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
 if [ ! -f "$MODEL" ]; then
   echo "ERRORE: model GGUF not found at $MODEL"
   echo "        set MODEL=.../....gguf or fix the path."
   exit 2
 fi
 
-LIST="used.q4exp"
+LIST="used.q36exp"
 
 # Resolve a working nvcc: the /usr/bin/nvcc wrapper can be broken, so prefer the real CUDA toolkit.
 NVCC="$(command -v nvcc || true)"
@@ -81,15 +81,15 @@ echo
 echo "-- [2/3] CALIBRATE experts list (q4_experts) --"
 # Prefer the GPU-resident forward (q4_experts_cuda --gpu) when the CUDA build is available;
 # routing is identical to the CPU path, so the list is the same. Fall back to CPU q4_experts.
-# CAL=""
-# PROMPTS="calib.txt"
-# [ -n "$PROMPTS" ] && CAL="--prompts $PROMPTS" || CAL="--stdin"
-# if [ "$HAVE_GPU" = "1" ] && [ -f build_cuda/q4_experts_cuda ]; then
-#   printf '%s\n' "$PROMPT" | ./build_cuda/q4_experts_cuda "$MODEL" "$LIST" --ctx "$CTX" --gpu --prompts $CAL
-# else
-#   printf '%s\n' "$PROMPT" | ./build/q4_experts "$MODEL" "$LIST" --ctx "$CTX" --prompts $CAL
-# fi
-# [ -f "$LIST" ] || { echo "ERRORE: experts list not produced"; exit 1; }
+CAL=""
+PROMPTS="calib.txt"
+[ -n "$PROMPTS" ] && CAL="--prompts $PROMPTS" || CAL="--stdin"
+if [ "$HAVE_GPU" = "1" ] && [ -f build_cuda/q4_experts_cuda ]; then
+  printf '%s\n' "$PROMPT" | ./build_cuda/q4_experts_cuda "$MODEL" "$LIST" --ctx "$CTX" --gpu --prompts $PROMPTS
+else
+  printf '%s\n' "$PROMPT" | ./build/q4_experts "$MODEL" "$LIST" --ctx "$CTX" --prompts $CAL
+fi
+[ -f "$LIST" ] || { echo "ERRORE: experts list not produced"; exit 1; }
 
 # echo
 echo "== [3/3] SERVE --gpu-full --expert-list =="

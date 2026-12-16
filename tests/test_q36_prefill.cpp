@@ -52,7 +52,12 @@ int main(int argc, char** argv) {
         std::vector<int32_t> tok(T);
         f.read((char*)tok.data(), 4 * T);
 
-        Q36GpuForward fwA(m, 64), fwB(m, 64);
+        // Opzionali via env (default invariato): Q36_KV_Q8=1 abilita la KV cache Q8 (batched e per-token
+        // devono combaciare), Q36_EXPERT_PCT=<p> limita la VRAM expert (il resto in host pinned).
+        const bool kv_q8 = getenv("Q36_KV_Q8") && atoi(getenv("Q36_KV_Q8")) != 0;
+        const bool kv_host = getenv("Q36_KV_HOST") && atoi(getenv("Q36_KV_HOST")) != 0;
+        const double evp = getenv("Q36_EXPERT_PCT") ? atof(getenv("Q36_EXPERT_PCT")) : -1.0;
+        Q36GpuForward fwA(m, 64, evp, std::string(), kv_host, kv_q8, false), fwB(m, 64, evp, std::string(), kv_host, kv_q8, false);
 
         const std::vector<float> a = grab_last_logits(fwA, tok, false, 0, V);
         const std::vector<float> b = grab_last_logits(fwB, tok, true, chunk, V);

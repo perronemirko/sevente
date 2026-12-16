@@ -21,8 +21,15 @@ namespace q4 {
 
 class Q36GpuForward {
 public:
-    // max_ctx: maximum context (default 2048). expert_vram_pct/expert_list/kv_host/kv_q8/bulk_vram are
-    // accepted for interface compatibility but ignored: this path uploads the whole model to VRAM.
+    // max_ctx: maximum context (default 2048).
+    // expert_vram_pct: % of TOTAL device VRAM reserved for experts (<0 = auto: free VRAM minus a margin,
+    // Q4_VRAM_MARGIN_MB, default 256). Experts that do not fit the budget stay in host pinned+mapped RAM
+    // (zero-copy via PCIe/UVA): the MoE kernels read the pointer tables, so no kernel change is needed.
+    // expert_list: path to a binary list (see expert_list.h) of the experts ACTUALLY used per layer; only
+    // those are promoted to VRAM, the rest stay in host pinned. Empty = greedy fill by budget.
+    // kv_host: KV cache of the full-attention layers in host pinned RAM (zero-copy via PCIe) instead of VRAM.
+    // kv_q8: KV cache quantized Q8 per segment (head_dim+4 bytes vs 4*head_dim): ~3.7x less VRAM/RAM.
+    // bulk_vram: accepted for interface compatibility, IGNORED (qwen3.6 has no bulk mmap path).
     Q36GpuForward(const Model& m, int max_ctx = 2048, double expert_vram_pct = -1.0, const std::string& expert_list = std::string(), bool kv_host = false, bool kv_q8 = false, bool bulk_vram = false);
     ~Q36GpuForward();
     Q36GpuForward(const Q36GpuForward&) = delete;
@@ -44,6 +51,10 @@ public:
 
     std::function<void(int il, const int32_t* ids, const float* w, int k)> on_route;
     std::function<void(int il, const float* res)> on_layer;
+
+    // Snapshot of the GPU memory layout (expert/KV/dense VRAM split), same shape as GpuForward::Stats.
+    struct Stats { int layers_resident = 0, layers_spilled = 0; int n_layer = 0, n_expert = 0; double expert_vram_gb = 0, expert_pinned_gb = 0, dense_vram_gb = 0, kv_host_gb = 0, kv_q8_gb = 0; bool kv_q8 = false; };
+    Stats stats() const;
 
 private:
     struct Impl;

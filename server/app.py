@@ -203,10 +203,32 @@ def _start():
                                  stdout=subprocess.PIPE, stderr=err,
                                  bufsize=1, encoding="utf-8", errors="replace",
                                  env=_env)
-        line = _proc.stdout.readline()
+        # The handshake skips any pre-READY noise on the daemon stdout: the safetensors
+        # converter (resolve_model_path) used to inherit the pipe and print "safetensors
+        # tensori: N" / "wrote ..." before READY, which broke the strict check (rc=None).
+        # The C++ now redirects that output to stderr, but stay tolerant: skip lines until
+        # READY, bail only if the daemon dies or closes the pipe.
+        line = ""
+        skipped = 0
+        while True:
+            line = _proc.stdout.readline()
+            if not line:
+                break
+            if line.startswith("READY"):
+                break
+            skipped += 1
+            _log("startup: skipped pre-READY stdout line: %r" % line.strip()[:200])
         if not line or not line.startswith("READY"):
             rc = _proc.poll()
-            raise RuntimeError("engine daemon not ready (rc=%s) | log tail: %s" % (rc, _tail()))
+            # No READY at all (EOF or the binary exited) usually means Q4_SERVE_BIN is
+            # NOT a daemon: q4_serve_q36 is a one-shot CLI test tool (prints the text
+            # and exits). The daemon protocol binary is q4_serve / q4_serve_cuda.
+            hint = ""
+            if skipped:
+                hint = (" | %d pre-READY lines skipped: Q4_SERVE_BIN=%s is likely the one-shot "
+                        "CLI test tool, not the daemon; use q4_serve_cuda (see serve_*.conf)"
+                        % (skipped, _BIN))
+            raise RuntimeError("engine daemon not ready (rc=%s) | log tail: %s%s" % (rc, _tail(), hint))
         # Il daemon moderno annuncia il supporto al cancel nella riga READY ("... cancel=1").
         _CAN_CANCEL = "cancel=1" in line
 

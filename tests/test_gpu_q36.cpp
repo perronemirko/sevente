@@ -38,7 +38,18 @@ int main(int argc, char** argv) {
         Model m = Model::load(g);
         if (m.hp.arch != Arch::QWEN35MOE) { fprintf(stderr, "ERRORE: arch != qwen35moe\n"); return 1; }
 
-        Q36GpuForward fw(m, 64);
+        // Opzionali via env (default invariato): Q36_KV_Q8=1 abilita la KV cache Q8, Q36_EXPERT_PCT=<p>
+        // limita la VRAM degli expert a <p>% del totale (il resto va in host pinned via UVA).
+        const bool kv_q8 = getenv("Q36_KV_Q8") && atoi(getenv("Q36_KV_Q8")) != 0;
+        const bool kv_host = getenv("Q36_KV_HOST") && atoi(getenv("Q36_KV_HOST")) != 0;
+        const double evp = getenv("Q36_EXPERT_PCT") ? atof(getenv("Q36_EXPERT_PCT")) : -1.0;
+        Q36GpuForward fw(m, 64, evp, std::string(), kv_host, kv_q8, false);
+        {
+            const Q36GpuForward::Stats st = fw.stats();
+            fprintf(stderr, "[stats] experts %d/%d VRAM (%.3f GB) | %d/%d host (%.3f GB) | dense %.3f GB | kv_q8=%d kv_q8_gb=%.3f kv_host_gb=%.3f\n",
+                    st.layers_resident, st.n_layer, st.expert_vram_gb, st.layers_spilled, st.n_layer, st.expert_pinned_gb,
+                    st.dense_vram_gb, (int)st.kv_q8, st.kv_q8_gb, st.kv_host_gb);
+        }
         double worst = 0;
         for (int t = 0; t < T; ++t) {
             const float* lg = fw.step(tok[t], true);
@@ -51,7 +62,9 @@ int main(int argc, char** argv) {
             worst = std::max(worst, mx / std::max(sc, 1e-9));
         }
         printf("GPU vs ref: errore relative peor: %.3g\n", worst);
-        bool ok = worst < 1e-3;
+        // Con KV Q8 la quantizzazione introduce un errore atteso > 1e-3: soglia piu' lasca. Se l'output
+        // del GPU fosse spazzatura (NaN/Inf) worst sarebbe NaN e il test fallirebbe comunque.
+        bool ok = worst < (kv_q8 ? 5e-2 : 1e-3);
         printf("%s\n", ok ? "OK" : "ERRORE");
         return ok ? 0 : 1;
     } catch (const std::exception& e) {

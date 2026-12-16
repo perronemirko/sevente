@@ -147,6 +147,13 @@ public:
             s.expert_vram_gb = g.expert_vram_gb; s.expert_pinned_gb = g.expert_pinned_gb;
             s.dense_vram_gb = g.dense_vram_gb; s.kv_host_gb = g.kv_host_gb;
             s.kv_q8_gb = g.kv_q8_gb; s.kv_q8 = g.kv_q8;
+        } else if (q36gpu_) {
+            const Q36GpuForward::Stats g = q36gpu_->stats();
+            s.layers_resident = g.layers_resident; s.layers_spilled = g.layers_spilled;
+            s.n_layer = g.n_layer; s.n_expert = g.n_expert;
+            s.expert_vram_gb = g.expert_vram_gb; s.expert_pinned_gb = g.expert_pinned_gb;
+            s.dense_vram_gb = g.dense_vram_gb; s.kv_host_gb = g.kv_host_gb;
+            s.kv_q8_gb = g.kv_q8_gb; s.kv_q8 = g.kv_q8;
         }
 #endif
         return s;
@@ -164,7 +171,12 @@ public:
                 fprintf(f, "[gpu-full] KV quantizzato Q8 per segment in %s: %.2f GB (head_dim+4 byte/seg)\n",
                         s.kv_host_gb > 0 ? "host RAM pinned (via PCIe)" : "VRAM", s.kv_q8_gb);
         } else if (q36gpu_) {
-            fprintf(f, "[gpu-full qwen3.6] all weights in VRAM (single-stream GDN hybrid, no host-spill)\n");
+            const Q36GpuForward::Stats s = q36gpu_->stats();
+            fprintf(f, "[gpu-full qwen3.6] pesi densi %.2f GB in VRAM | experts: %d/%d layer in VRAM (%.2f GB), %d/%d layer in host pinned (%.2f GB, via PCIe) | KV in host RAM: %.2f GB (via PCIe)\n",
+                    s.dense_vram_gb, s.layers_resident, s.n_layer, s.expert_vram_gb, s.layers_spilled, s.n_layer, s.expert_pinned_gb, s.kv_host_gb);
+            if (s.kv_q8)
+                fprintf(f, "[gpu-full qwen3.6] KV quantizzato Q8 per segment in %s: %.2f GB (head_dim+4 byte/seg)\n",
+                        s.kv_host_gb > 0 ? "host RAM pinned (via PCIe)" : "VRAM", s.kv_q8_gb);
         }
 #else
         (void)f;

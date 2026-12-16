@@ -23,6 +23,7 @@
 #include <chrono>
 #include "forward_cuda_launch.h"
 #include "forward_cuda_kernels.h"
+#include "expert_list.h"
 
 namespace q4 {
 
@@ -34,7 +35,13 @@ struct Q36GpuForward::Impl {
     int kv_seg = 0;
 
     std::vector<void*> dev_allocs;
-    size_t dense_bytes = 0;
+    std::vector<void*> host_allocs;   // host pinned+mappata (expert spill, KV host): liberare con hostfree
+    size_t dense_bytes = 0, exp_dev_bytes = 0, exp_host_bytes = 0, kv_host_bytes = 0, kv_q8_bytes = 0;
+    int n_res = 0, n_spill = 0;
+    bool kv_host = false;   // KV cache (kcache/vcache) in host pinned RAM (zero-copy) invece di VRAM
+    bool kv_q8 = false;     // KV cache quantizzata Q8 per segment (head_dim): 1 float scale + int8 per elemento
+    double expert_vram_pct = -1.0;  // % della VRAM totale per gli expert (<0 = auto: free minus margin)
+    std::vector<uint8_t*> kq8, vq8;   // per layer full-attn: [max_ctx * n_head_kv * kv_seg] byte (Q8)
 
     struct DevW { uint8_t* p = nullptr; int type = 0, K = 0; int64_t rows = 0, rb = 0; };
 
@@ -51,6 +58,14 @@ struct Q36GpuForward::Impl {
         const uint8_t** gtab = nullptr, * *utab = nullptr, **dtab = nullptr;
         int tg = 0, tu = 0, td = 0;
         int64_t rbg = 0, rbu = 0, rbd = 0;
+        // expert placement (VRAM budget / host spill): sorgente GGUF, byte per expert, blocco device,
+        // blocco host pinned, slot per expert (1=device, 0=host). I kernel MoE leggono gtab/utab/dtab
+        // (tabelle di puntatori): i puntatori host funzionano via UVA, nessuna modifica ai kernel.
+        const uint8_t* exp_src[3] = {nullptr, nullptr, nullptr};
+        int64_t exp_per[3] = {0, 0, 0};
+        uint8_t* exp_dev[3] = {nullptr, nullptr, nullptr};
+        uint8_t* exp_host[3] = {nullptr, nullptr, nullptr};
+        std::vector<uint8_t> exp_slot[3];
         // MTP
         DevW eh_proj;
         float *enorm = nullptr, *hnorm = nullptr, *shnorm = nullptr;
@@ -98,7 +113,8 @@ struct Q36GpuForward::Impl {
     std::function<void(int, const int32_t*, const float*, int)>* on_route = nullptr;
     std::function<void(int, const float*)>* on_layer = nullptr;
 
-    Impl(const Model& mm, int ctx) : m(mm), h(mm.hp), max_ctx(ctx) {}
+    Impl(const Model& mm, int ctx, bool kvh, bool kq8, double evp)
+        : m(mm), h(mm.hp), max_ctx(ctx), kv_host(kvh), kv_q8(kq8), expert_vram_pct(evp) {}
 
     // ---------------------------------------------------------------- helpers
     float* dalloc_f(size_t n) {
@@ -106,6 +122,14 @@ struct Q36GpuForward::Impl {
         dzero(p, n * sizeof(float));
         dev_allocs.push_back(p);
         return (float*)p;
+    }
+    // host pinned + mappata (zero-copy via PCIe): la GPU la legge via UVA con lo stesso puntatore device.
+    float* hostalloc_f(size_t n) {
+        void* dptr = nullptr;
+        void* hp = hostalloc_mapped(n * sizeof(float), &dptr);
+        host_allocs.push_back(hp);
+        memset(hp, 0, n * sizeof(float));
+        return (float*)dptr;
     }
     // libera un bloque e lo toglie da dev_allocs (altrimenti il distruttore fa double free)
     void release(void* ptr) {
@@ -188,7 +212,7 @@ struct Q36GpuForward::Impl {
     void body(bool head);
     const float* mtp_run(int token, bool want_logits);
     void reset_states_();
-    ~Impl() { for (void* p : dev_allocs) dfree(p); }
+    ~Impl() { for (void* p : dev_allocs) dfree(p); for (void* p : host_allocs) hostfree(p); }
 };
 
 // ------------------------------------------------------------------ deltanet (split tensors)
@@ -250,10 +274,18 @@ void Q36GpuForward::Impl::full_attn(int il) {
         float* ys[3] = {d_qf, d_kraw, d_vraw};
         for (int i = 0; i < 3; ++i) mv(*ws[i], d_cur, ys[i], ws[i]->rows);
     }
-    Q4_LAUNCH(gk::k_attn_prep, nh + nkv, kSmBlock, (size_t)(Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
-              d_q, d_gattn, kcache[il], vcache[il], nh, Dh, kvd, h.rope_dim, pos, nullptr, h.rope_base, h.rms_eps);
-    Q4_LAUNCH(gk::k_attn_part, dim3(nh, attn_ns), kSmBlock, (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float), d_q, kcache[il], vcache[il],
-              d_pm, d_pl, d_pacc, nh, nkv, Dh, kvd, pos, nullptr, attn_ns, 1.0f / sqrtf((float)Dh));
+    if (kv_q8) {
+        // KV quantizzato Q8 per segment (seg = head_dim+4 byte): kernel q8, cache in kq8/vq8 (device o host pinned).
+        Q4_LAUNCH(gk::k_attn_prep_q8, nh + nkv, kSmBlock, (size_t)(2 * Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
+                  d_q, d_gattn, kq8[il], vq8[il], nh, Dh, kvd, h.rope_dim, pos, nullptr, h.rope_base, h.rms_eps, nkv, kv_seg);
+        Q4_LAUNCH(gk::k_attn_part_q8, dim3(nh, attn_ns), kSmBlock, (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float), d_q, kq8[il], vq8[il],
+                  d_pm, d_pl, d_pacc, nh, nkv, Dh, pos, nullptr, attn_ns, 1.0f / sqrtf((float)Dh), kv_seg);
+    } else {
+        Q4_LAUNCH(gk::k_attn_prep, nh + nkv, kSmBlock, (size_t)(Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
+                  d_q, d_gattn, kcache[il], vcache[il], nh, Dh, kvd, h.rope_dim, pos, nullptr, h.rope_base, h.rms_eps);
+        Q4_LAUNCH(gk::k_attn_part, dim3(nh, attn_ns), kSmBlock, (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float), d_q, kcache[il], vcache[il],
+                  d_pm, d_pl, d_pacc, nh, nkv, Dh, kvd, pos, nullptr, attn_ns, 1.0f / sqrtf((float)Dh));
+    }
     Q4_LAUNCH(gk::k_attn_comb, nh, kSmBlock, (size_t)(attn_ns + 32) * sizeof(float), d_pm, d_pl, d_pacc, d_gattn, d_att, Dh, attn_ns);
     mv(L.attn_o, d_att, d_blk, E);
 }
@@ -332,10 +364,17 @@ const float* Q36GpuForward::Impl::mtp_run(int token, bool want_logits) {
             float* ys[3] = {d_qf, d_kraw, d_vraw};
             for (int i = 0; i < 3; ++i) mv(*ws[i], d_cur, ys[i], ws[i]->rows);
             const int Dh = h.head_dim, nh = h.n_head, nkv = h.n_head_kv;
-            Q4_LAUNCH(gk::k_attn_prep, nh + nkv, kSmBlock, (size_t)(Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
-                      d_q, d_gattn, kcache[mtp_il], vcache[mtp_il], nh, Dh, kvd, h.rope_dim, pos, nullptr, h.rope_base, h.rms_eps);
-            Q4_LAUNCH(gk::k_attn_part, dim3(nh, attn_ns), kSmBlock, (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float), d_q, kcache[mtp_il], vcache[mtp_il],
-                      d_pm, d_pl, d_pacc, nh, nkv, Dh, kvd, pos, nullptr, attn_ns, 1.0f / sqrtf((float)Dh));
+            if (kv_q8) {
+                Q4_LAUNCH(gk::k_attn_prep_q8, nh + nkv, kSmBlock, (size_t)(2 * Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
+                          d_q, d_gattn, kq8[mtp_il], vq8[mtp_il], nh, Dh, kvd, h.rope_dim, pos, nullptr, h.rope_base, h.rms_eps, nkv, kv_seg);
+                Q4_LAUNCH(gk::k_attn_part_q8, dim3(nh, attn_ns), kSmBlock, (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float), d_q, kq8[mtp_il], vq8[mtp_il],
+                          d_pm, d_pl, d_pacc, nh, nkv, Dh, pos, nullptr, attn_ns, 1.0f / sqrtf((float)Dh), kv_seg);
+            } else {
+                Q4_LAUNCH(gk::k_attn_prep, nh + nkv, kSmBlock, (size_t)(Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
+                          d_q, d_gattn, kcache[mtp_il], vcache[mtp_il], nh, Dh, kvd, h.rope_dim, pos, nullptr, h.rope_base, h.rms_eps);
+                Q4_LAUNCH(gk::k_attn_part, dim3(nh, attn_ns), kSmBlock, (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float), d_q, kcache[mtp_il], vcache[mtp_il],
+                          d_pm, d_pl, d_pacc, nh, nkv, Dh, kvd, pos, nullptr, attn_ns, 1.0f / sqrtf((float)Dh));
+            }
             Q4_LAUNCH(gk::k_attn_comb, nh, kSmBlock, (size_t)(attn_ns + 32) * sizeof(float), d_pm, d_pl, d_pacc, d_gattn, d_att, Dh, attn_ns);
             mv(L.attn_o, d_att, d_blk, E);
         }
@@ -386,11 +425,15 @@ void Q36GpuForward::Impl::reset_states_() {
 }
 
 // ------------------------------------------------------------------ constructor
-Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double, const std::string&, bool, bool, bool) : p_(new Impl(m, max_ctx)) {
+Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct, const std::string& expert_list, bool kv_host, bool kv_q8, bool)
+    : p_(new Impl(m, max_ctx, kv_host, kv_q8, expert_vram_pct)) {
     Impl& I = *p_;
     const Hparams& h = I.h;
     I.on_route = &on_route;
     I.on_layer = &on_layer;   // senza questo il dump per layer non scattava mai
+#ifndef Q4_CUDA_EMU
+    cudaSetDeviceFlags(cudaDeviceMapHost);   // ignorato se il contesto esiste gia': serve per hostalloc_mapped (UVA)
+#endif
     try {
         I.E = h.n_embd;
         I.kc = h.ssm_conv;
@@ -458,27 +501,6 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double, const std::str
             D.up_shexp = I.up(L.ffn_up_shexp);
             D.down_shexp = I.up(L.ffn_down_shexp);
             D.gate_inp_shexp = I.up(L.ffn_gate_inp_shexp);
-            // experts: all in VRAM (model fits). Build pointer tables directly.
-            const TensorInfo* tt[3] = {L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps};
-            for (int k = 0; k < 3; ++k) {
-                const int64_t per_expert = tt[k]->nbytes / tt[k]->ne[2];
-                // tt[k]->data e' memoria HOST (mmap del GGUF): prima si copia il tensore in VRAM,
-                // poi la tabella punta alla copia sul device.
-                uint8_t* wdev = (uint8_t*)dmalloc(tt[k]->nbytes);
-                I.dev_allocs.push_back((void*)wdev);
-                h2d(wdev, tt[k]->data, tt[k]->nbytes);
-                std::vector<const uint8_t*> tab((size_t)NE, nullptr);
-                for (int e = 0; e < NE; ++e) tab[e] = wdev + (size_t)e * per_expert;
-                const uint8_t** dt = (const uint8_t**)dmalloc(NE * sizeof(void*));
-                I.dev_allocs.push_back((void*)dt);
-                h2d((void*)dt, tab.data(), NE * sizeof(void*));
-                if (k == 0) D.gtab = dt; else if (k == 1) D.utab = dt; else D.dtab = dt;
-                I.dense_bytes += tt[k]->nbytes;
-            }
-            D.tg = (int)tt[0]->type; D.tu = (int)tt[1]->type; D.td = (int)tt[2]->type;
-            D.rbg = dtype_row_bytes(tt[0]->type, tt[0]->ne[0]);
-            D.rbu = dtype_row_bytes(tt[1]->type, tt[1]->ne[0]);
-            D.rbd = dtype_row_bytes(tt[2]->type, tt[2]->ne[0]);
             if (has_mtp && il == NL) {
                 D.eh_proj = I.up(L.nextn_eh_proj);
                 D.enorm = I.upvec(L.nextn_enorm);
@@ -494,10 +516,38 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double, const std::str
         I.st_ssm.assign(NLm, nullptr);
         I.kcache.assign(NLm, nullptr);
         I.vcache.assign(NLm, nullptr);
+        I.kq8.assign(NLm, nullptr);
+        I.vq8.assign(NLm, nullptr);
         for (int il = 0; il < NLm; ++il) {
             if (h.recr(il)) {
                 I.st_conv[il] = I.dalloc_f((size_t)(I.kc - 1) * I.conv_dim);
                 I.st_ssm[il] = I.dalloc_f((size_t)NV * S * S);
+            } else if (I.kv_q8) {
+                // KV cache quantizzata Q8 per segment (head_dim): 1 float scale + int8[head_dim] = head_dim+4 byte.
+                // Risparmia ~3.7x vs fp32; errore trascurabile sull'attention.
+                const size_t nseg = (size_t)max_ctx * h.n_head_kv;
+                const size_t nbytes = nseg * (size_t)I.kv_seg;
+                if (I.kv_host) {
+                    // Q8 + host: il KV quantizzato sta in RAM pinned+mappata (zero-copy via PCIe).
+                    void* dk = nullptr; void* dv = nullptr;
+                    void* hk = hostalloc_mapped(nbytes, &dk); I.host_allocs.push_back(hk); memset(hk, 0, nbytes);
+                    void* hv = hostalloc_mapped(nbytes, &dv); I.host_allocs.push_back(hv); memset(hv, 0, nbytes);
+                    I.kq8[il] = (uint8_t*)dk;
+                    I.vq8[il] = (uint8_t*)dv;
+                    I.kv_host_bytes += 2 * nbytes;
+                } else {
+                    void* kp = dmalloc(nbytes); dzero(kp, nbytes); I.dev_allocs.push_back(kp);
+                    void* vp = dmalloc(nbytes); dzero(vp, nbytes); I.dev_allocs.push_back(vp);
+                    I.kq8[il] = (uint8_t*)kp;
+                    I.vq8[il] = (uint8_t*)vp;
+                }
+                I.kv_q8_bytes += 2 * nbytes;
+            } else if (I.kv_host) {
+                // KV cache in host pinned RAM (zero-copy via PCIe): libera VRAM, paga traffico PCIe per token.
+                const size_t nkv = (size_t)max_ctx * I.kvd;
+                I.kcache[il] = I.hostalloc_f(nkv);
+                I.vcache[il] = I.hostalloc_f(nkv);
+                I.kv_host_bytes += 2 * nkv * sizeof(float);
             } else {
                 I.kcache[il] = I.dalloc_f((size_t)max_ctx * I.kvd);
                 I.vcache[il] = I.dalloc_f((size_t)max_ctx * I.kvd);
@@ -531,12 +581,136 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double, const std::str
         I.h_wts.assign((size_t)NL * K, 0.0f);
         I.h_ids.assign((size_t)NL * K, 0);
 
+        // --- esperti: budget VRAM (expert_vram_pct / Q4_VRAM_MARGIN_MB) + expert_list; gli esperti che
+        // non entrano restano in host pinned+mappata (zero-copy via PCIe, UVA): i kernel MoE leggono le
+        // tabelle di puntatori gtab/utab/dtab, quindi nessuna modifica ai kernel (port da qwen4).
+        size_t budget;
+        {
+            size_t f = 0, t = 0;
+            dfree_info(&f, &t);
+            // PCT semantics: expert_vram_pct = percent of TOTAL device VRAM for the experts.
+            // The share is then capped by free VRAM minus margin (same margin as the auto path),
+            // so an over-request is safe and never OOMs.
+            const bool pct_mode = I.expert_vram_pct >= 0.0;
+            size_t share = 0;
+            if (pct_mode) {
+                double p = I.expert_vram_pct > 100.0 ? 100.0 : I.expert_vram_pct;
+                share = (size_t)((double)t * p / 100.0);
+            }
+            // margine lasciato libero DOPO gli esperti (contesto, moduli, display); override: Q4_VRAM_MARGIN_MB
+            const char* env = getenv("Q4_VRAM_MARGIN_MB");
+            const size_t margin = (size_t)(env ? atoi(env) : 256) << 20;
+            const size_t avail = f > margin ? f - margin : 0;
+            budget = pct_mode ? (share < avail ? share : avail) : avail;
+        }
+        // If a calibration list is given, promote in VRAM ONLY the experts actually used; the rest
+        // stay in host pinned (zero-copy via PCIe). Without a list, want = all (layer fallback).
+        ExpertList elist;
+        const bool has_list = !expert_list.empty();
+        if (has_list) {
+            if (!expert_list_load(expert_list, elist))
+                throw std::runtime_error("cannot load expert list: " + expert_list);
+            if (elist.n_layer != NL || elist.n_expert != NE)
+                throw std::runtime_error("expert list dims mismatch (layer/expert)");
+        }
+        size_t used = 0;
+        for (int il = 0; il < NLm; ++il) {
+            const Layer& L = m.layers[il];
+            Impl::LayerDev& D = I.ld[il];
+            const TensorInfo* tt[3] = {L.ffn_gate_exps, L.ffn_up_exps, L.ffn_down_exps};
+            std::vector<uint8_t> want((size_t)NE, 0);
+            if (has_list && il < NL) {   // il == NL (blocco MTP): nessuna calibrazione, prende cio' che resta del budget
+                for (int e = 0; e < NE; ++e) want[e] = elist.used[il][e];
+            } else {
+                for (int e = 0; e < NE; ++e) want[e] = 1;
+            }
+            int n_dev_layer = 0, n_host_layer = 0;
+            for (int k = 0; k < 3; ++k) {
+                const int64_t per_expert = tt[k]->nbytes / tt[k]->ne[2];
+                // Decide which experts of THIS tensor fit the VRAM budget (greedy by id).
+                std::vector<uint8_t> dev_slot((size_t)NE, 0);
+                size_t n_dev = 0;
+                for (int e = 0; e < NE; ++e) {
+                    if (want[e] && used + (size_t)per_expert <= budget) { dev_slot[e] = 1; ++n_dev; used += (size_t)per_expert; }
+                }
+                // Count this layer by the ACTUAL placement of the gate tensor (k==0).
+                if (k == 0) { n_dev_layer = (int)n_dev; n_host_layer = NE - (int)n_dev; }
+                const size_t n_host = (size_t)NE - n_dev;
+                uint8_t* dev = nullptr;
+                uint8_t* host_devptr = nullptr;
+                if (n_dev) {
+                    dev = (uint8_t*)dmalloc(n_dev * (size_t)per_expert);
+                    I.dev_allocs.push_back(dev);
+                }
+                uint8_t* hp = nullptr;
+                if (n_host) {
+                    void* dptr = nullptr;
+                    void* hptr = hostalloc_mapped(n_host * (size_t)per_expert, &dptr);
+                    hp = (uint8_t*)hptr;
+                    I.host_allocs.push_back(hptr);
+                    host_devptr = (uint8_t*)dptr;
+                }
+                // tt[k]->data e' memoria HOST (mmap del GGUF): i slot device ricevono una copia h2d,
+                // gli slot host una memcpy nella RAM pinned; la tabella punta a uno o all'altro (UVA).
+                std::vector<const uint8_t*> tab((size_t)NE, nullptr);
+                size_t di = 0, hi = 0;
+                for (int e = 0; e < NE; ++e) {
+                    if (dev_slot[e]) {
+                        h2d(dev + di * (size_t)per_expert, tt[k]->data + (size_t)e * per_expert, (size_t)per_expert);
+                        tab[e] = dev + di * (size_t)per_expert;
+                        ++di;
+                        I.exp_dev_bytes += (size_t)per_expert;
+                    } else {
+                        memcpy(host_devptr + hi * (size_t)per_expert, tt[k]->data + (size_t)e * per_expert, (size_t)per_expert);
+                        tab[e] = host_devptr + hi * (size_t)per_expert;
+                        ++hi;
+                        I.exp_host_bytes += (size_t)per_expert;
+                    }
+                }
+                D.exp_src[k] = tt[k]->data;
+                D.exp_per[k] = per_expert;
+                D.exp_dev[k] = dev;
+                D.exp_host[k] = hp;
+                D.exp_slot[k] = std::move(dev_slot);
+                const uint8_t** dt = (const uint8_t**)dmalloc(NE * sizeof(void*));
+                I.dev_allocs.push_back((void*)dt);
+                h2d((void*)dt, tab.data(), NE * sizeof(void*));
+                if (k == 0) D.gtab = dt; else if (k == 1) D.utab = dt; else D.dtab = dt;
+            }
+            D.tg = (int)tt[0]->type; D.tu = (int)tt[1]->type; D.td = (int)tt[2]->type;
+            D.rbg = dtype_row_bytes(tt[0]->type, tt[0]->ne[0]);
+            D.rbu = dtype_row_bytes(tt[1]->type, tt[1]->ne[0]);
+            D.rbd = dtype_row_bytes(tt[2]->type, tt[2]->ne[0]);
+            if (n_dev_layer) ++I.n_res;
+            if (n_host_layer) ++I.n_spill;
+        }
+        fprintf(stderr, "[q36-gpu] experts: %d/%d layer fully in VRAM (%.2f GB), %d/%d layer spilled to host pinned (%.2f GB) | dense %.2f GB",
+                I.n_res, NL, I.exp_dev_bytes / 1e9, I.n_spill, NL, I.exp_host_bytes / 1e9, I.dense_bytes / 1e9);
+        if (I.kv_q8) fprintf(stderr, " | KV Q8 %s: %.2f GB\n", I.kv_host ? "host pinned" : "VRAM", I.kv_q8_bytes / 1e9);
+        else if (I.kv_host) fprintf(stderr, " | KV host pinned: %.2f GB\n", I.kv_host_bytes / 1e9);
+        else fprintf(stderr, "\n");
+
         I.reset_states_();
     } catch (...) {
         delete p_;
         p_ = nullptr;
         throw;
     }
+}
+
+Q36GpuForward::Stats Q36GpuForward::stats() const {
+    Stats st;
+    st.layers_resident = p_->n_res;
+    st.layers_spilled = p_->n_spill;
+    st.n_layer = p_->h.n_layer;
+    st.n_expert = p_->h.n_expert;
+    st.expert_vram_gb = p_->exp_dev_bytes / 1e9;
+    st.expert_pinned_gb = p_->exp_host_bytes / 1e9;
+    st.dense_vram_gb = p_->dense_bytes / 1e9;
+    st.kv_host_gb = p_->kv_host_bytes / 1e9;
+    st.kv_q8_gb = p_->kv_q8_bytes / 1e9;
+    st.kv_q8 = p_->kv_q8;
+    return st;
 }
 
 Q36GpuForward::~Q36GpuForward() { delete p_; }
@@ -751,14 +925,26 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
                 mvb(L.attn_q, I.pb_cur, I.pb_qf, E, 2 * qh, T);
                 mvb(L.attn_k, I.pb_cur, I.pb_kraw, E, kvd, T);
                 mvb(L.attn_v, I.pb_cur, I.pb_vraw, E, kvd, T);
-                Q4_LAUNCH(gk::k_attn_prep_b, dim3(nh + nkv, T), kSmBlock, (size_t)(Dh + 32) * sizeof(float),
-                          I.pb_qf, I.pb_kraw, I.pb_vraw, L.qn, L.kn,
-                          I.pb_q, I.pb_gattn, I.kcache[il], I.vcache[il],
-                          nh, Dh, kvd, h.rope_dim, I.pos, h.rope_base, h.rms_eps);
-                Q4_LAUNCH(gk::k_attn_pf, dim3(nkv, T), kSmBlock,
-                          (size_t)(G * (gk::kAttnChunk + 2 * Dh) + 32) * sizeof(float),
-                          I.pb_q, I.kcache[il], I.vcache[il], I.pb_gattn, I.pb_att,
-                          nh, nkv, Dh, kvd, I.pos, gk::kAttnChunk, 1.0f / sqrtf((float)Dh));
+                if (I.kv_q8) {
+                    // KV quantizzato Q8 per segment: k_attn_prep_q8_b quantizza e scrive kq8/vq8, k_attn_pf_q8 legge la cache Q8.
+                    Q4_LAUNCH(gk::k_attn_prep_q8_b, dim3(nh + nkv, T), kSmBlock, (size_t)(2 * Dh + 32) * sizeof(float),
+                              I.pb_qf, I.pb_kraw, I.pb_vraw, L.qn, L.kn,
+                              I.pb_q, I.pb_gattn, I.kq8[il], I.vq8[il],
+                              nh, Dh, kvd, h.rope_dim, I.pos, h.rope_base, h.rms_eps, nkv, I.kv_seg);
+                    Q4_LAUNCH(gk::k_attn_pf_q8, dim3(nkv, T), kSmBlock,
+                              (size_t)(G * (gk::kAttnChunk + 2 * Dh) + 32) * sizeof(float),
+                              I.pb_q, I.kq8[il], I.vq8[il], I.pb_gattn, I.pb_att,
+                              nh, nkv, Dh, I.pos, gk::kAttnChunk, 1.0f / sqrtf((float)Dh), I.kv_seg);
+                } else {
+                    Q4_LAUNCH(gk::k_attn_prep_b, dim3(nh + nkv, T), kSmBlock, (size_t)(Dh + 32) * sizeof(float),
+                              I.pb_qf, I.pb_kraw, I.pb_vraw, L.qn, L.kn,
+                              I.pb_q, I.pb_gattn, I.kcache[il], I.vcache[il],
+                              nh, Dh, kvd, h.rope_dim, I.pos, h.rope_base, h.rms_eps);
+                    Q4_LAUNCH(gk::k_attn_pf, dim3(nkv, T), kSmBlock,
+                              (size_t)(G * (gk::kAttnChunk + 2 * Dh) + 32) * sizeof(float),
+                              I.pb_q, I.kcache[il], I.vcache[il], I.pb_gattn, I.pb_att,
+                              nh, nkv, Dh, kvd, I.pos, gk::kAttnChunk, 1.0f / sqrtf((float)Dh));
+                }
                 mvb(L.attn_o, I.pb_att, I.pb_blk, qh, E, T);
             }
 
