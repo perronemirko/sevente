@@ -12,6 +12,7 @@
 //        [--chunk 0] [--debug] "prompt..."      (oppure prompt da stdin se manca)
 //   --chunk N: dimensione chunk per batched prefill GPU (0 = auto). Solo effetto su GPU.
 //   --debug: per ogni token stampa su stderr id, testo, argmax+logit, top-5, min/max e #non-finiti.
+//   NB: Q4_PREFILL_CHUNK e' letto da' prefill() e OVERRIDE --chunk (same precedence as the daemon).
 // C++14 only. Build CUDA: target q4_serve_q36 (Q4_GPU_FULL).
 #include <algorithm>
 #include <cmath>
@@ -23,6 +24,17 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+static void dump_pf_env() {
+    // Stamp the same env knobs the daemon q4_serve.cpp sets, so a run of this tool and one of
+    // the daemon are apples-to-apples. Unset = default (batched on, chunk 256, gemm on).
+    static const char* keys[] = {"Q4_Q36_PF", "Q4_PREFILL_CHUNK", "Q4_PF_GEMM", "Q4_NANCHECK",
+                                 "Q4_DBG_RES", "Q4_DEBUG_LAYER32"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+        const char* v = getenv(keys[i]);
+        fprintf(stderr, "[env] %s=%s\n", keys[i], v ? v : "(unset)");
+    }
+}
 
 #include "../src/engine.h"
 #include "../src/tokenizer.h"
@@ -76,6 +88,12 @@ int main(int argc, char** argv) {
         // CPU fallback: per-token loop (stesso percorso del decode).
         const float* lg = nullptr;
         if (fw.is_gpu_full()) {
+            dump_pf_env();
+            if (chunk_size > 0) {
+                const char* e = getenv("Q4_PREFILL_CHUNK");
+                if (e && atoi(e) > 0 && atoi(e) != chunk_size)
+                    fprintf(stderr, "[warn] --chunk %d overridden by Q4_PREFILL_CHUNK=%s\n", chunk_size, e);
+            }
             lg = fw.prefill(seq.data(), (int)seq.size(), true, chunk_size);
             fprintf(stderr, "[prefill] %zu tok batched (chunk=%d)\n", seq.size(), chunk_size);
         } else {
