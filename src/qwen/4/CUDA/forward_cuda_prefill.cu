@@ -5,7 +5,6 @@
 //
 // forward_cuda_prefill.cu - batched prefill (port from Strata): pb_* scratch + GpuForward::prefill().
 #include "forward_cuda.h"
-#include "forward_cuda_impl.h"
 #include "cuda_rt.h"
 #include "dequant.h"
 #include "ops.h"
@@ -23,6 +22,7 @@
 #include <map>
 #include "forward_cuda_launch.h"
 #include "forward_cuda_kernels.h"
+#include "forward_cuda_impl.h"
 namespace q4 {
 // ---------------------------------------------------------------------- prefill (batched prompt, port from Strata)
 // Process a chunk of prompt tokens at once: batched matvec for projections, sequential
@@ -39,7 +39,10 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
 
     // chunk size: env Q4_PREFILL_CHUNK or param or default 256
     static const int env_chunk = [] { const char* e = getenv("Q4_PREFILL_CHUNK"); return e ? atoi(e) : 0; }();
-    const int CS = env_chunk > 0 ? env_chunk : (chunk_size > 0 ? chunk_size : 256);
+    const int CS_req = env_chunk > 0 ? env_chunk : (chunk_size > 0 ? chunk_size : 256);
+    // tetto 1536: oltre, il MoE raggruppato non entra piu' nella shared (T*K*4 <= 48 KB) e si cade nel percorso lento
+    const int CS = std::min(CS_req, 1536);
+    if (CS != CS_req) { static bool w = false; if (!w) { w = true; fprintf(stderr, "[prefill] chunk %d ridotto a %d (tetto)\n", CS_req, CS); } }
 
     // Expert streaming ring: init lazy al primo prefill.
     // Q4_PF_RING = num expert in the ring (unit: expert; 1 slot = 1 expert). Q4_PF_RING_BUDGET
@@ -319,8 +322,20 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
         h2d(I.pb_prompt_emb, h_emb_all.data(), (size_t)n * E * sizeof(float));
     }
 
+    // Log leggero (non serializza): quanto la GPU resta ferma ad aspettare la DMA dello staging. Q4_PF_STAGE_LOG=0 lo spegne.
+    static const bool stg_log_env = [] { const char* e = getenv("Q4_PF_STAGE_LOG"); return !e || atoi(e) != 0; }();
+    const bool stg_log = stg_log_env && I.stg_on;
+#ifndef Q4_CUDA_EMU
+    static std::vector<cudaEvent_t> sev;   // 2 per layer: prima/dopo l'attesa; + 2 per inizio/fine chunk
+    if (stg_log && sev.empty()) { sev.resize(2 * (size_t)NL + 2); for (auto& e : sev) cudaEventCreate(&e); }
+#endif
+    static int stg_log_n = 0;
     for (int off = 0; off < n; off += CS) {
         const int T = std::min(CS, n - off);  // tokens in this chunk
+#ifndef Q4_CUDA_EMU
+        if (stg_log) cudaEventRecord(sev[2 * (size_t)NL], cur_stream());
+#endif
+        double stg_mb = 0.0;
         const auto prof_c0 = std::chrono::steady_clock::now();
         if (off == 0) ple_start(0);
         // 3) all'inizio del chunk
@@ -375,6 +390,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
             }
 
             // --- HC attn mix (batched) ---
+            prof_begin();
             hc_rmsnorm(L.hc_attn_norm, T);
             // batched projection: down_inject
             mvb(L.hc_attn_di, I.pb_xn, I.pb_li, HC, hc_lr + h.hc, T);
@@ -382,6 +398,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
             // batched projection: up
             mvb(L.hc_attn_up, I.pb_lo, I.pb_gate, hc_lr, HC, T);
             hc_mix_all(T);
+            prof_end("hc_mix_attn");
 
             // --- attention or deltanet ---
             prof_begin();
@@ -531,6 +548,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
             prof_end(h.recr(il) ? "deltanet" : "attention");
 
             // --- HC attn combine ---
+            prof_begin();
             hc_combine_all(T);
 
             // --- HC ffn mix (batched) ---
@@ -539,6 +557,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
             hc_lo_all(T);
             mvb(L.hc_ffn_up, I.pb_lo, I.pb_gate, hc_lr, HC, T);
             hc_mix_all(T);
+            prof_end("hc_combine+hc_mix_ffn");
 
             // --- MoE (batched projections, per-token routing/experts) ---
             prof_begin();
@@ -641,7 +660,14 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                 if (staged) {
                     // staging DMA: gli expert host sono gia' (o stanno arrivando) in VRAM nel buffer del layer
                     prof_begin();
+#ifndef Q4_CUDA_EMU
+                    if (stg_log) cudaEventRecord(sev[2 * (size_t)il], cur_stream());
+#endif
                     I.stg_wait_(il);
+#ifndef Q4_CUDA_EMU
+                    if (stg_log) cudaEventRecord(sev[2 * (size_t)il + 1], cur_stream());
+#endif
+                    stg_mb += (L.stg_nb[0] + L.stg_nb[1] + L.stg_nb[2]) / 1048576.0;
                     prof_end("stage_attesa");   // con Q4_PF_PROF i dsync serializzano: l'overlap vero si vede dai tok/s del prefill
                     prof_begin();
                     ring_gtab = L.gtab_s;
@@ -720,9 +746,26 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
             }
 
             // --- HC ffn combine ---
+            prof_begin();
             hc_combine_all(T);
+            prof_end("hc_combine_ffn");
         }
 
+#ifndef Q4_CUDA_EMU
+        if (stg_log) {
+            cudaEventRecord(sev[2 * (size_t)NL + 1], cur_stream());
+            cudaEventSynchronize(sev[2 * (size_t)NL + 1]);
+            if (stg_log_n < 3 || stg_log_n % 16 == 0) {
+                float gpu_ms = 0.f, st = 0.f, e;
+                cudaEventElapsedTime(&gpu_ms, sev[2 * (size_t)NL], sev[2 * (size_t)NL + 1]);
+                for (int il = 0; il < NL; ++il)
+                    if (I.ld[il].stg_ok && cudaEventElapsedTime(&e, sev[2 * (size_t)il], sev[2 * (size_t)il + 1]) == cudaSuccess) st += e;
+                fprintf(stderr, "[stage] chunk off=%d T=%d gpu=%.1fms (%.0f tok/s) attesa-DMA=%.1fms (%.0f%%) copiati=%.0f MB (%.1f GB/s effettivi)\n",
+                        off, T, gpu_ms, 1000.0 * T / gpu_ms, st, 100.0 * st / gpu_ms, stg_mb, stg_mb / 1024.0 / (gpu_ms / 1000.0));
+            }
+            ++stg_log_n;
+        }
+#endif
         if (pf_prof) {
             dsync();
             const double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_c0).count();
