@@ -303,6 +303,18 @@ void Q36GpuForward::Impl::moe(int il) {
     mv(L.up_shexp, d_cur, d_us, FS);
     mv(L.gate_inp_shexp, d_cur, d_sg, 1);
     Q4_LAUNCH(gk::k_router_topk, 1, kSmBlock, (size_t)(NE + 96) * sizeof(float), d_rl, NE, K, ids, wts);
+    // Hook dei calibration (q4_experts_cuda --gpu): la route di quest token e' serva in ids/wts.
+    // Letti ONLY aqui (on_route null di default): la d2h + dsync e' slow, but e' la only way
+    // la q4_experts_cuda produce la list used.q36exp (without quest la list e' all-zero ->
+    // all expert in host pinned -> PCIe-bound forward).
+    if (on_route && *on_route) {
+        dsync();
+        std::vector<int32_t> hid((size_t)K);
+        std::vector<float> hw((size_t)K);
+        d2h(hid.data(), ids, (size_t)K * sizeof(int));
+        d2h(hw.data(), wts, (size_t)K * sizeof(float));
+        (*on_route)(il, hid.data(), hw.data(), K);
+    }
     const int nlg = std::min(pick_nl(L.tg, E), pick_nl(L.tu, E)), nld = pick_nl(L.td, FF);
     const int rpbg = (kMvBlock / 32) * (32 / nlg), rpbd = (kMvBlock / 32) * (32 / nld);
     Q4_LAUNCH(gk::k_moe_gate_up, dim3(cdiv(FF, rpbg), K), kMvBlock, xs_bytes(E), L.tg, L.tu, L.gtab, L.utab,
@@ -729,9 +741,6 @@ const float* Q36GpuForward::step(int token, bool want_logits) {
     I.body(want_logits);
     if (want_logits) {
         d2h(I.h_logits.data(), I.d_logits, (size_t)I.h.n_vocab * sizeof(float));
-        if (I.on_route && p_->on_route) {
-            // routing already captured via on_route hook inside moe? not wired here; skip.
-        }
     }
     ++I.pos;
     return want_logits ? I.h_logits.data() : nullptr;
