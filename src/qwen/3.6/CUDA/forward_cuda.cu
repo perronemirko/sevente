@@ -620,12 +620,23 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct
         // If a calibration list is given, promote in VRAM ONLY the experts actually used; the rest
         // stay in host pinned (zero-copy via PCIe). Without a list, want = all (layer fallback).
         ExpertList elist;
-        const bool has_list = !expert_list.empty();
+        bool has_list = !expert_list.empty();
         if (has_list) {
             if (!expert_list_load(expert_list, elist))
                 throw std::runtime_error("cannot load expert list: " + expert_list);
             if (elist.n_layer != NL || elist.n_expert != NE)
                 throw std::runtime_error("expert list dims mismatch (layer/expert)");
+            // Auto-calibration: la list e' all-zero (calibrazione GPU ne' wired, o stale file)
+            // -> lae e' useless: treatta as NO list, lae greedy fill VRAM (want=1). Without quest
+            // guard la model e' 100% host pinned -> PCIe-bound forward (cause of low tok/s).
+            size_t marked = 0;
+            for (int il = 0; il < NL; ++il)
+                for (int e = 0; e < NE; ++e) marked += elist.used[il][e] ? 1u : 0u;
+            if (!marked) {
+                fprintf(stderr, "[q36-gpu] expert list %s e' all-zero: auto-calibration (greedy VRAM fill)\n",
+                        expert_list.c_str());
+                has_list = false;
+            }
         }
         size_t used = 0;
         for (int il = 0; il < NLm; ++il) {
