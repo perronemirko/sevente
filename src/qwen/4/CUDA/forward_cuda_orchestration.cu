@@ -254,13 +254,31 @@ void GpuForward::Impl::moe(int il) {
         Q4_LAUNCH(gk::k_router_topk, 1, kSmBlock, (size_t)(NE + 96) * sizeof(float), d_rl, NE, K, ids, wts);
         const int nlg = std::min(pick_nl(L.tg, E), pick_nl(L.tu, E)), nld = pick_nl(L.td, FF);
         const int rpbg = (kMvBlock / 32) * (32 / nlg), rpbd = (kMvBlock / 32) * (32 / nld);
-        Q4_LAUNCH(gk::k_moe_gate_up, dim3(cdiv(FF, rpbg), K), kMvBlock, xs_bytes(E), L.tg, L.tu, L.gtab, L.utab,
+        
+        // Decode staging: se il layer ha expert in host pinned, usa le tabelle di staging (gtab_s/utab_s/dtab_s)
+        // e sincronizza con lo stream di copia DMA. Altrimenti usa le tabelle originali (expert in VRAM).
+        const uint8_t** use_gtab = L.gtab;
+        const uint8_t** use_utab = L.utab;
+        const uint8_t** use_dtab = L.dtab;
+        if (stg_on && L.stg_ok) {
+            stg_wait_(il);   // aspetta che la copia DMA del layer sia finita
+            use_gtab = L.gtab_s;
+            use_utab = L.utab_s;
+            use_dtab = L.dtab_s;
+        }
+        
+        Q4_LAUNCH(gk::k_moe_gate_up, dim3(cdiv(FF, rpbg), K), kMvBlock, xs_bytes(E), L.tg, L.tu, use_gtab, use_utab,
                   ids, E, FF, L.rbg, L.rbu, d_cur, d_hgu, nlg);
-        Q4_LAUNCH(gk::k_moe_down, dim3(cdiv(E, rpbd), K), kMvBlock, xs_bytes(FF), L.td, L.dtab, ids, FF, E,
+        Q4_LAUNCH(gk::k_moe_down, dim3(cdiv(E, rpbd), K), kMvBlock, xs_bytes(FF), L.td, use_dtab, ids, FF, E,
                   L.rbd, d_hgu, d_oexp, nld);
         Q4_LAUNCH(gk::k_silu_mul, cdiv(FS, kSmBlock), kSmBlock, 0, d_gs, d_us, FS);
         mv(L.down_shexp, d_gs, d_osh, E);
         Q4_LAUNCH(gk::k_moe_combine, cdiv(E, kSmBlock), kSmBlock, 0, d_oexp, wts, d_osh, d_sg, d_blk, E, K);
+        
+        // Rilascia il buffer di staging per il prossimo layer (dopo aver finito di usarlo)
+        if (stg_on && L.stg_ok) {
+            stg_release_(il);
+        }
     }
 void GpuForward::Impl::ple_block(int il) {
         const LayerDev& L = ld[il];
@@ -277,6 +295,12 @@ void GpuForward::Impl::ple_block(int il) {
 void GpuForward::Impl::body(const std::function<void(int, const float*)>* on_layer, bool head) {
         std::vector<float> dbg;
         Q4_LAUNCH(gk::k_bcast, cdiv(HC, kSmBlock), kSmBlock, 0, d_emb, d_res, E, h.hc);
+        
+        // Decode staging: prefetch expert weights for layer 0 before the loop starts
+        if (stg_on && h.n_layer > 0 && ld[0].stg_ok) {
+            stg_issue_(0);
+        }
+        
         for (int il = 0; il < h.n_layer; ++il) {
             LayerDev& D = ld[il];
             if (il == h.ple_layer) ple_block(il);
@@ -285,6 +309,11 @@ void GpuForward::Impl::body(const std::function<void(int, const float*)>* on_lay
             if (h.recr(il)) deltanet(il);
             else full_attn(il);
             hc_combine();
+
+            // Prefetch expert weights for the NEXT layer while computing the current one
+            if (stg_on && il + 1 < h.n_layer && ld[il + 1].stg_ok) {
+                stg_issue_(il + 1);
+            }
 
             hc_mix(D.hc_ffn_norm, &D.hc_ffn_di, nullptr, D.hc_ffn_up, d_cur, d_inj);
             moe(il);

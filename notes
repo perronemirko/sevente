@@ -1,0 +1,653 @@
+17%
+17.2k
+109.0k
+
+
+Let me analyze the situation. The user says decode is "troppo basa" (too slow/bad) and something is wrong with generation. Let me look at the engine.log more carefully:
+
+Decode speed: ~36-40 tok/s
+Prefill speed: ~1300-1800 tok/s
+The model is Qwen4-35B-A3B (MoE with 3B active params)
+Q4_GRAPH=1, Q4_QSA=1, Q4_MTP_GPU=1
+Key observations from the log:
+
+Decode is ~36-40 tok/s which is quite slow for a 3B active param model on RTX 4090
+The log shows Q4_GRAPH=1 but also Q4_QSA=1 - and from the code, when graph_on=true, the QSA sparse path is DISABLED (qsa_on && !graph_on). This means at ctx > 2052, the dense attention path is used which is O(n) per token.
+Wait, looking more carefully: Q4_GRAPH=1 means CUDA graphs are used. But the QSA sparse attention gate is qsa_on && !graph_on - so when graph is ON, QSA sparse is DISABLED. This means the sparse attention optimization is never used during decode with graphs enabled!
+Actually wait, let me re-read. The log says Q4_GRAPH=1 and Q4_QSA=1. The gate for sparse attention is:
+
+const bool sparse = qsa_on && !graph_on && idx_kpool > 0 && idx_top_k > 0 && pos + 1 > gk::kSelMax;
+
+So when graph_on=true, sparse is NEVER used. The dense attention runs for all positions. At ctx=23k+, this means dense attention over 23k positions per token, which is very slow.
+
+But wait - the decode speed is ~36 tok/s even at 23k context. Let me think about what's actually slow here.
+
+Actually, looking at the log more carefully:
+
+The decode is running at 36-40 tok/s consistently
+This is for a 35B MoE model with 3B active params
+On RTX 4090, this seems slow
+The main bottleneck is likely:
+
+Expert staging DMA: 23 layers have experts in host pinned RAM (5.37 GB via PCIe). During decode, each token needs to access these experts, causing PCIe transfers.
+No expert prefetch during decode: The staging DMA (stg_issue_/stg_wait_) is only used in prefill (forward_cuda_prefill.cu), NOT in the decode path (body() in orchestration).
+Dense attention at long context: With QSA disabled during graph execution, attention is O(n) over all positions.
+Wait, let me look at the decode path more carefully. The body() function in orchestration is what runs during decode (via run_graph or directly). Let me check if expert staging is used during decode.
+
+Looking at body() in forward_cuda_orchestration.cu:
+
+void GpuForward::Impl::body(const std::function<void(int, const float*)>* on_layer, bool head) {
+    ...
+    for (int il = 0; il < h.n_layer; ++il) {
+        ...
+        moe(il);
+        ...
+    }
+}
+
+And moe() uses L.gtab, L.utab, L.dtab directly. The staging (stg_issue_/stg_wait_) is only in the prefill path. So during decode, experts that are in host pinned RAM are accessed via zero-copy (UVA) which is very slow over PCIe.
+
+Actually wait, let me re-read the staging logic. The stg_build_ function sets up gtab_s, utab_s, dtab_s as alternative tables pointing to staging buffers. But in moe(), it uses L.gtab, L.utab, L.dtab - the ORIGINAL tables. So during decode, if experts are in host RAM, they're accessed via zero-copy PCIe reads.
+
+This is the main bottleneck! During decode:
+
+23 layers have experts in host pinned RAM
+Each token needs to read expert weights from host RAM via PCIe
+PCIe bandwidth is ~12 GB/s (from the log: "12.2 GB/s effettivi")
+Each expert is ~562 MB / (experts per layer) ... actually let me calculate
+From the log: "experts: 32/40 layer in VRAM (16.58 GB), 23/40 layer in host pinned (5.37 GB, via PCIe)"
+
+Wait, 32+23 = 55 > 40 layers. That doesn't make sense. Let me re-read: "32/40 layer in VRAM" means 32 out of 40 layers have their experts in VRAM. "23/40 layer in host pinned" - wait that's more than 40. Maybe it's 32 layers fully in VRAM and 23 layers have SOME experts in host? Or maybe it's 40-32=8 layers with experts in host, but the staging covers 23 layers?
+
+Actually re-reading: "experts: 32/40 layer in VRAM (16.58 GB), 23/40 layer in host pinned (5.37 GB, via PCIe)". This seems like 32 layers have all experts in VRAM, and 23 layers have some experts in host. But 32+23=55 > 40. Maybe it means 32 layers are fully in VRAM and the remaining 8 layers have a mix, with 23 layers total having at least some experts in host?
+
+Actually, looking at the staging log: "23 layer in staging, 0 oltre il tetto (zero-copy), buffer 2 x 562.0 MB". So 23 layers have staging buffers. These are layers where some experts are in host RAM and get DMA'd to staging buffers.
+
+But the key issue: staging DMA is only used during prefill, not during decode. During decode, the body() function uses L.gtab/L.utab/L.dtab which point to either VRAM or host pinned memory. For host-resident experts, this means PCIe reads during every decode step.
+
+Wait, let me look at stg_build_ more carefully. It creates gtab_s, utab_s, dtab_s as alternative tables. But does moe() use these? Let me check.
+
+Looking at moe():
+
+Q4_LAUNCH(gk::k_moe_gate_up, dim3(cdiv(FF, rpbg), K), kMvBlock, xs_bytes(E), L.tg, L.tu, L.gtab, L.utab,
+          ids, E, FF, L.rbg, L.rbu, d_cur, d_hgu, nlg);
+
+It uses L.gtab and L.utab. Let me check if these get swapped to the staging versions during decode.
+
+Looking at stg_build_:
+
+D.gtab_s = alt[0]; D.utab_s = alt[1]; D.dtab_s = alt[2];
+D.stg_ok = true;
+
+And in prefill:
+
+if (I.stg_on && il + 1 < NL) I.stg_issue_(il + 1);
+...
+I.stg_wait_(il);
+...
+if (staged) I.stg_release_(il);
+
+But I don't see where gtab gets swapped to gtab_s. Let me search for this.
+
+Actually, looking more carefully at the prefill code, it seems like the staging is handled differently there. Let me look at the prefill MoE code to understand how staging tables are used.
+
+Actually, I think the issue might be different. Let me look at what gtab vs gtab_s means. In stg_build_:
+
+const uint8_t** orig[3] = {D.gtab, D.utab, D.dtab};
+
+And then it builds alt[k] tables where host experts point to staging buffers. Then:
+
+D.gtab_s = alt[0]; D.utab_s = alt[1]; D.dtab_s = alt[2];
+
+So gtab_s are the "staging" tables. But in moe(), it uses L.gtab not L.gtab_s. So during decode, the original tables are used, which means host-resident experts are accessed via zero-copy PCIe.
+
+This is the bottleneck! During decode, for the 23 layers with host-resident experts, every expert access goes through PCIe. With 12 experts per token (from the log: "tg=12 tu=12 td=13"), and each expert being several MB, this is a lot of PCIe traffic.
+
+But wait - the log shows "attesa-DMA=215.9ms (59%)" during prefill. During decode, there's no such staging, so the PCIe reads happen inline.
+
+Actually, let me reconsider. The decode speed is 36-40 tok/s. For a 35B MoE model with 3B active params on RTX 4090:
+
+If all experts were in VRAM: should be much faster (maybe 100+ tok/s)
+With 23 layers having host experts: PCIe bottleneck
+The fix would be to either:
+
+Add expert prefetch/staging during decode (like prefill does)
+Or ensure all experts fit in VRAM
+But wait, the user said "troppo basa" which might mean "too slow" or "too bad/broken". Let me re-read: "e' troppo basa ci sta qualcosa che non va nella geeraione" - "it's too slow/bad, something is wrong with the generation".
+
+Actually "basa" might be a typo for "lenta" (slow) or it could mean something else. Given the context of 36 tok/s for a 3B active model, this is indeed slow.
+
+Let me think about what's actually happening:
+
+Q4_GRAPH=1 means CUDA graphs are used for decode
+But QSA sparse attention is disabled when graph is on
+At ctx=23k, dense attention over 23k positions is expensive
+Expert staging is not used during decode
+Actually, wait. Let me re-read the QSA gate:
+
+const bool sparse = qsa_on && !graph_on && idx_kpool > 0 && idx_top_k > 0 && pos + 1 > gk::kSelMax;
+
+When graph_on=true, sparse=false, so dense attention is used. But the dense attention kernel k_attn_part_q8 scans ALL positions up to pos. At pos=23000, that's 23000 positions to scan per head per layer. With 10 full-attention layers and 8 heads, that's a lot of work.
+
+But actually, the bigger issue might be the expert PCIe access. Let me calculate:
+
+23 layers with host experts
+Each layer has some experts in host (5.37 GB total across 23 layers = ~233 MB per layer)
+Per token, 12 experts are activated per layer
+If each expert is ~233MB / (experts per layer in host), and there are maybe 128 experts per layer...
+Actually, I need to understand the model architecture better. Qwen4-35B-A3B has 35B total params, 3B active. With 40 layers and MoE, each layer probably has ~128 experts with ~12 active per token.
+
+The key insight: during decode, the body() function runs inside a CUDA graph. The graph captures all kernel launches. But the expert weights for host-resident experts are accessed via zero-copy (UVA) pointers. This means every expert access during decode triggers a PCIe read.
+
+For 23 layers × 12 experts × (gate_up + down) weights per expert, this is massive PCIe traffic per token.
+
+The fix: during decode, we need to either:
+
+Prefetch experts to VRAM before they're needed (like prefill staging)
+Or use a different strategy
+But actually, looking at the code more carefully, I see that stg_build_ creates gtab_s/utab_s/dtab_s tables. Let me check if these are used during decode or only during prefill.
+
+Let me search for where gtab_s is used.
+
+Actually, I realize I need to look at this more carefully. Let me check the moe() function and see if it uses gtab or gtab_s, and whether there's any mechanism to switch between them during decode.
+
+Let me also check if there's a Q4_PF_MOE flag that affects decode.
+
+Actually, looking at the log again:
+
+[moe] grp=1 btm=16 avg=1.5 tg=12 tu=12 td=13
+
+This is from prefill. tg=12 means 12 experts for gate, tu=12 for up, td=13 for down. This is the MoE routing.
+
+The decode speed of 36-40 tok/s for a 3B active model on RTX 4090 is indeed slow. A well-optimized implementation should get 80-150+ tok/s for a 3B active MoE model.
+
+Let me think about what the main bottlenecks are:
+
+Expert PCIe access: 23 layers with host experts, accessed via zero-copy during decode
+Dense attention at long context: QSA disabled during graph execution
+No expert prefetch during decode: Unlike prefill which has staging DMA
+The most impactful fix would be to add expert prefetch during decode. But that's complex. Let me look at what's simpler.
+
+Actually, wait. Let me re-read the log:
+
+[gpu-full] pesi densi 2.48 GB in VRAM | experts: 32/40 layer in VRAM (16.58 GB), 23/40 layer in host pinned (5.37 GB, via PCIe)
+
+Wait, 32+23=55 but there are only 40 layers. This must mean something different. Maybe it's 32 layers where ALL experts are in VRAM, and 23 layers where SOME experts are in host. But that still doesn't add up to 40.
+
+Actually, maybe it's: 32 layers have experts fully in VRAM, and the remaining 8 layers have experts split between VRAM and host. The "23/40 layer in host pinned" might mean 23 layers have at least some experts in host. But 32+23=55>40, so maybe it's counting differently.
+
+Or maybe: 40 layers total, 32 have all experts in VRAM, 8 have some experts in host. But the staging buffer covers 23 layers (maybe including some that are partially in VRAM).
+
+Actually, I think the numbers might be: 32 layers have experts in VRAM, and separately, 23 layers have staging buffers set up (which could overlap with the 32). The "23/40 layer in host pinned (5.37 GB)" means 23 layers have some expert data in host pinned RAM.
+
+Anyway, the key point is that during decode, expert access for host-resident experts goes through PCIe, which is slow.
+
+Now, let me think about what "qualcosa che non va nella generazione" means. It could be:
+
+Speed issue (36 tok/s is slow)
+Quality issue (generation is bad/broken)
+Given the context "troppo basa" (probably "troppo lenta" = too slow, or maybe "troppo bassa" = too low/bad quality), and "qualcosa che non va nella generazione" (something wrong with generation), it could be either.
+
+But looking at the log, the decode is running at 36-40 tok/s which is functional but slow. The generation seems to be producing output (tokens are being generated). So it's likely a speed issue.
+
+Let me focus on the main bottleneck. The key issue is:
+
+During decode with CUDA graphs, the QSA sparse attention is disabled (qsa_on && !graph_on gate). This means at long context (>2052 tokens), dense attention scans ALL positions, which is O(n) per token. At ctx=23k, this is very expensive.
+
+But wait, the decode speed doesn't seem to degrade much with context length in the log:
+
+At ctx ~48: 37-39 tok/s
+At ctx ~14k: 36-37 tok/s
+At ctx ~23k: 35-37 tok/s
+The degradation is minimal, suggesting attention is NOT the main bottleneck. The bottleneck is likely the expert PCIe access.
+
+Actually, 36 tok/s is quite consistent regardless of context length. This suggests the bottleneck is compute-bound or memory-bandwidth-bound on the expert weights, not attention.
+
+For a 3B active param model at Q4 quantization:
+
+Active params per token: ~3B × 0.5 bytes (Q4) = ~1.5 GB of weight reads per token
+RTX 4090 memory bandwidth: ~1 TB/s
+Theoretical max: ~666 tok/s if all in VRAM
+But with 23 layers having host experts, PCIe bandwidth (~32 GB/s for PCIe 4.0 x16) becomes the bottleneck
+Actually, let me recalculate. The model has 35B total params, 3B active. At Q4_K_XL quantization, each param is ~4.5 bits ≈ 0.56 bytes. So active params per token ≈ 3B × 0.56 = ~1.7 GB.
+
+But the expert weights are the bulk. With 40 layers, 128 experts each, 12 active per layer:
+
+Per layer: 12 experts × (gate_up + down) weights
+If each expert is ~50 MB (Q4), then 12 × 50 MB = 600 MB per layer
+40 layers × 600 MB = 24 GB per token (but this is too high)
+Actually, for a 35B MoE with 3B active, the active params are much less. Let me think differently.
+
+The key observation from the log is:
+
+Prefill: 1300-1800 tok/s (batched, efficient)
+Decode: 36-40 tok/s (single token, latency-bound)
+For decode, the bottleneck is typically:
+
+Memory bandwidth for weight reads
+Kernel launch overhead
+PCIe transfers for host-resident data
+With CUDA graphs (Q4_GRAPH=1), kernel launch overhead is minimized. So the bottleneck is likely memory bandwidth + PCIe.
+
+The 23 layers with host experts are the main issue. During decode, each token needs to read expert weights from these layers via PCIe. At ~32 GB/s PCIe bandwidth, and ~233 MB per layer × 23 layers = ~5.4 GB per token, that's ~168ms per token just for PCIe, which gives ~6 tok/s. But the actual speed is 36 tok/s, so maybe not all 23 layers are accessed every token, or the PCIe bandwidth is higher.
+
+Actually, I think the issue might be different. Let me look at the staging mechanism more carefully.
+
+Wait, I need to understand: during decode, are the host-resident experts accessed via zero-copy (UVA) or via staging DMA?
+
+Looking at the code:
+
+stg_build_ creates gtab_s/utab_s/dtab_s tables pointing to staging buffers
+In prefill, stg_issue_/stg_wait_ are used to DMA experts to staging buffers
+In decode (body()), moe() uses L.gtab/L.utab/L.dtab (the ORIGINAL tables)
+So during decode, host-resident experts are accessed via the original tables, which point to host pinned memory (zero-copy UVA). This means every expert read during decode goes through PCIe.
+
+This is the main bottleneck! The fix would be to either:
+
+Use staging DMA during decode (prefetch experts before they're needed)
+Or ensure all experts fit in VRAM
+But actually, looking at the stg_build_ code more carefully, it seems like the staging tables (gtab_s) are built but might not be used during decode. Let me check if there's a mechanism to use them.
+
+Actually, I think I need to look at this from a different angle. The user says "troppo basa" - maybe it's not just slow but actually BROKEN. Let me look for bugs.
+
+Looking at the QSA gate:
+
+const bool sparse = qsa_on && !graph_on && idx_kpool > 0 && idx_top_k > 0 && pos + 1 > gk::kSelMax;
+
+When graph_on=true (Q4_GRAPH=1), sparse is always false. This means the QSA indexer runs (line 194: if (qsa_on && !graph_on) qsa_indexer(il)) - wait, no, the indexer is ALSO gated by !graph_on. So when graph is on, the QSA indexer doesn't run at all during decode.
+
+But wait, the QSA indexer is needed for the sparse attention path. If sparse is disabled, the indexer doesn't need to run. So this is correct behavior - when graph is on, QSA is completely disabled.
+
+But the issue is: at long context (>2052), dense attention is O(n) which is slow. The QSA sparse path would help, but it's disabled when graph is on.
+
+However, the log shows decode speed is roughly constant (~36 tok/s) regardless of context length (48 to 23k). This suggests attention is NOT the bottleneck. If it were, we'd see degradation as context grows.
+
+So the main bottleneck is likely the expert PCIe access. Let me verify by looking at the decode path more carefully.
+
+Actually, I just realized something. The log shows:
+
+[stage] chunk off=0 T=48 gpu=367.1ms (131 tok/s) attesa-DMA=215.9ms (59%) copiati=4589 MB (12.2 GB/s effettivi)
+
+This is during PREFILL. The "attesa-DMA=215.9ms (59%)" means 59% of prefill time is spent waiting for DMA. This is the expert staging DMA.
+
+During decode, there's no staging DMA (it's only in prefill). So during decode, host-resident experts are accessed via zero-copy PCIe reads, which are synchronous and block the GPU.
+
+This is the main bottleneck for decode speed. The fix would be to add expert prefetch during decode.
+
+But wait, let me think about this differently. The user said "troppo basa" - maybe they mean the generation quality is bad, not just slow. Let me look for potential bugs in the generation logic.
+
+Actually, re-reading the user's message: "devi migliorare l'inferenza del decode in qwen4 e' troppo basa ci sta qualcosa che non va nella geeraione"
+
+"troppo basa" - this could be "troppo bassa" (too low/bad) referring to quality, or "troppo lenta" (too slow). Given "qualcosa che non va nella generazione" (something wrong with generation), it could be either speed or quality.
+
+But looking at the log, the generation seems to be working (tokens are being produced). The speed is 36 tok/s which is slow but functional. I think the user is complaining about speed.
+
+Let me focus on the main performance issue: decode at 36 tok/s is slow for a 3B active model on RTX 4090.
+
+The main bottlenecks I can identify:
+
+Expert PCIe access during decode: 23 layers with host experts, no prefetch during decode
+QSA disabled during graph execution: At long context, dense attention is O(n)
+No expert prefetch during decode: Unlike prefill which has staging DMA
+The most impactful fix would be to add expert prefetch during decode. But this is complex. Let me think about simpler fixes.
+
+Actually, wait. Let me re-read the log more carefully:
+
+[decode] 38/108952 (0.0%) inst=38 tok/s avg=38 tok/s eta=2898s
+
+The ETA is 2898 seconds = ~48 minutes for 108952 tokens. That's a LOT of tokens. This seems like a very long generation request.
+
+But the speed is 36-40 tok/s. For a 3B active MoE model on RTX 4090, this should be much faster. A well-optimized implementation should get 100+ tok/s.
+
+Let me think about what's causing the slowdown:
+
+Expert PCIe access: This is likely the main bottleneck. With 23 layers having host experts, each decode token needs to read expert weights from host RAM via PCIe.
+
+CUDA graph overhead: With Q4_GRAPH=1, CUDA graphs are used. But the graph is captured per bucket of 256 positions. At ctx=23k, that's ~90 buckets. Each bucket transition requires a new graph capture, which is expensive.
+
+Wait, actually looking at the code:
+
+const size_t bi = head ? 1 : 0;   // 0 = senza testa LM (prefill), 1 = con
+if (gexec.size() <= bi) gexec.resize(bi + 1, nullptr);
+
+There are only 2 graphs: one for prefill (head=false) and one for decode (head=true). The bucket is for scap (shared memory capacity), not for graph selection. So the graph is captured once and reused.
+
+Actually wait, let me re-read:
+
+I.scap = I.graph_on ? std::min(I.max_ctx, (I.pos / Impl::kBucket + 1) * Impl::kBucket) : I.pos + 1;
+
+The scap changes with position (bucket), but the graph is only captured once (bi=0 or 1). So the graph is captured with a specific scap value, and when scap changes (at bucket boundaries), the graph might not be valid.
+
+Actually, looking more carefully at the graph capture:
+
+void run_graph(bool head) {
+    if (!gstream) ck(cudaStreamCreate(&gstream), "cudaStreamCreate");
+    const size_t bi = head ? 1 : 0;
+    if (gexec.size() <= bi) gexec.resize(bi + 1, nullptr);
+    if (!gexec[bi]) {
+        // capture
+    }
+    ck(cudaGraphLaunch(gexec[bi], gstream), "GraphLaunch");
+}
+
+The graph is captured once per head value. But scap changes with position. If the graph was captured with a specific scap, and then scap changes, the graph might use the wrong scap.
+
+Wait, but scap is used in the kernel launches inside body(). If the graph is captured with scap=X and then replayed with scap=Y, the kernels would use the captured X value, not the current Y. This could be a bug!
+
+Actually, looking at the code more carefully, scap is passed to kernel launches as a parameter. In CUDA graphs, kernel parameters are captured at capture time. So if scap changes between captures, the graph would use the old value.
+
+But wait, the graph is only captured once (when gexec[bi] is null). After that, it's replayed. So scap is fixed at the value it had when the graph was first captured.
+
+This could be a bug! If scap is set to a bucket boundary value (e.g., 256) when the graph is first captured, but then the position grows to 1000, the graph still uses scap=256. This could cause incorrect attention computation.
+
+But actually, looking at the scap calculation:
+
+I.scap = I.graph_on ? std::min(I.max_ctx, (I.pos / Impl::kBucket + 1) * Impl::kBucket) : I.pos + 1;
+
+With kBucket=256, at pos=0, scap=256. At pos=256, scap=512. At pos=512, scap=768. Etc.
+
+If the graph is captured at pos=0 (scap=256), and then replayed at pos=1000, the attention kernels would use scap=256 instead of scap=1024. This would mean the attention only looks at the first 256 positions, not all 1000. This is a BUG!
+
+Wait, but the log shows decode working at ctx=23k with reasonable speed. If the attention was only looking at 256 positions, the output would be garbage. So maybe this isn't actually a bug, or maybe the graph is re-captured at each bucket boundary.
+
+Let me re-read the graph capture logic:
+
+if (!gexec[bi]) {
+    // capture
+}
+ck(cudaGraphLaunch(gexec[bi], gstream), "GraphLaunch");
+
+The graph is only captured once (when gexec[bi] is null). After that, it's always replayed. So scap is fixed at the value it had during the first capture.
+
+But wait, maybe scap is not actually used in the graph. Let me check where scap is used in the kernel launches.
+
+Looking at the attention kernels, scap is passed as a parameter. In CUDA graphs, parameters are captured by value. So if scap changes after capture, the graph still uses the old value.
+
+This IS a bug! The graph is captured with scap at the initial position, but then replayed at all subsequent positions. The attention kernels would use the wrong scap value.
+
+But wait, maybe the attention kernels don't actually use scap in a way that affects correctness. Let me check.
+
+Actually, looking at the k_attn_part_q8 kernel signature:
+
+__global__ void k_attn_part_q8(const float* q, const uint8_t* kq, const uint8_t* vq, float* pm, float* pl, float* pacc,
+                               int nh, int nkv, int Dh, int pos_arg, const int* dpos, int ns, float scale, int seg)
+
+It takes pos_arg and dpos as parameters. The pos_arg is the position, and dpos is a device pointer to the position. If dpos is used (when graph_on=true), then the position is read from device memory at runtime, not captured in the graph. This would be correct.
+
+Looking at the code:
+
+const int* dp = graph_on ? d_pos : nullptr;
+
+And in step():
+
+if (I.graph_on) h2d(I.d_pos, &I.pos, sizeof(int));
+
+So when graph_on=true, the position is uploaded to device memory (d_pos) before each graph launch, and the kernels read it from device memory. This is correct - the graph doesn't capture the position value, it reads it from device memory at runtime.
+
+But what about scap? Let me check if scap is used in the attention kernels.
+
+Looking at k_attn_part_q8, it takes pos_arg and dpos. The scap might be used to determine the shared memory size or the number of positions to scan. Let me check.
+
+Actually, I don't see scap being passed to the attention kernels in the code I've seen. Let me search for where scap is used.
+
+Looking at the full_attn function:
+
+Q4_LAUNCH(gk::k_attn_part_q8, dim3(nh, attn_ns), kSmBlock, (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float), d_q, kq8[il], vq8[il],
+          d_pm, d_pl, d_pacc, nh, nkv, Dh, pos, dp, attn_ns, 1.0f / sqrtf((float)Dh), kv_seg);
+
+The pos parameter is passed, and dp (d_pos) is passed. The attn_ns is the number of splits. I don't see scap being used here.
+
+Let me search for where scap is actually used.
+
+Actually, looking at the comment in the code:
+
+// capacita' della shared dei punteggi di k_attn_decode: con graph fissa per bucket di 256 posizioni (il graph e'
+// catturato una volta per bucket), altrimenti esattamente pos+1 come prima
+I.scap = I.graph_on ? std::min(I.max_ctx, (I.pos / Impl::kBucket + 1) * Impl::kBucket) : I.pos + 1;
+
+The comment says "capacita' della shared dei punteggi di k_attn_decode" - capacity of the shared memory for scores in k_attn_decode. But looking at the actual kernels used (k_attn_part_q8), they use a fixed shared memory size (kAttnChunk + Dh + 32) * sizeof(float). So scap might not be used in the current kernel implementation.
+
+Let me search for scap usage in the kernels.
+
+Actually, I think scap might be a legacy parameter that's no longer used in the current kernel implementation. The current kernels use a fixed shared memory size and split-K approach, so they don't need a variable shared memory size based on position.
+
+OK so the scap issue might not be a real bug. Let me focus on the actual performance issue.
+
+Let me think about what's actually causing the 36 tok/s decode speed:
+
+Expert PCIe access: 23 layers with host experts. During decode, these are accessed via zero-copy PCIe. This is likely the main bottleneck.
+
+No expert prefetch during decode: The staging DMA is only used during prefill. During decode, host experts are accessed synchronously via PCIe.
+
+Dense attention: QSA is disabled during graph execution, so dense attention is used. But the log shows consistent speed regardless of context length, so this might not be the main bottleneck.
+
+The most impactful fix would be to add expert prefetch during decode. But this is complex and would require significant changes.
+
+Actually, let me reconsider. The user said "troppo basa" - maybe they mean the generation quality is bad. Let me look for potential bugs in the generation logic.
+
+Looking at the MTP (Multi-Token Prediction) speculative decoding:
+
+if (spec) {
+    while ((int)out.size() < max_tokens && lg && !cancelled()) {
+        const int t0 = (int)(std::max_element(lg, lg + h.n_vocab) - lg);
+        if (eos >= 0 && t0 == eos) { finish = "eos"; break; }
+        const float* dl = fw.mtp_draft(t0);
+        const int t1 = (int)(std::max_element(dl, dl + h.n_vocab) - dl);
+        lg = fw.step(t0); fed.push_back(t0);
+        out.push_back(t0);
+        emit_delta(t0);
+        if ((int)out.size() >= max_tokens) break;
+        const int t0v = (int)(std::max_element(lg, lg + h.n_vocab) - lg);
+        if (t0v == t1) {
+            if (eos >= 0 && t1 == eos) { finish = "eos"; out.push_back(t1); emit_delta(t1); break; }
+            out.push_back(t1);
+            emit_delta(t1);
+            lg = fw.step(t1); fed.push_back(t1);
+            fw.mtp_warm(t1);
+        }
+        dec_tick();
+    }
+}
+
+
+Wait, there's a bug here! The MTP speculative decoding logic:
+
+Get t0 from logits (argmax)
+Draft t1 from t0 using MTP
+Step with t0 (trunk forward)
+Get t0v from new logits (argmax)
+If t0v == t1, accept t1
+But step 3 does fw.step(t0) which advances the trunk. Then step 4 gets the new logits. If t0v == t1, it accepts t1 and does another fw.step(t1).
+
+But wait, after fw.step(t0), the logits lg are for the NEXT token after t0. So t0v = argmax(lg) is the model's prediction for the next token. If this matches the draft t1, then t1 is accepted.
+
+This seems correct for MTP-1 speculative decoding. But there's a subtle issue: after accepting t1, it does fw.step(t1) and fw.mtp_warm(t1). But it doesn't check if the NEXT draft would be correct. It just continues the loop.
+
+Actually, I think the logic is correct. Let me not focus on this.
+
+Let me think about what "qualcosa che non va nella generazione" could mean. Maybe the generation is producing repetitive or low-quality output. This could be due to:
+
+Incorrect attention computation (QSA disabled, dense attention used)
+Incorrect expert routing
+Numerical issues
+But without more specific information about what's wrong with the generation, I'll focus on the performance issue.
+
+Actually, let me re-read the user's message: "devi migliorare l'inferenza del decode in qwen4 e' troppo basa ci sta qualcosa che non va nella geeraione"
+
+"troppo basa" - I think this might be "troppo bassa" (too low) referring to the speed (tok/s is too low). Or it could be "troppo basa" as in "too basic/bad". Given the context of "migliorare l'inferenza del decode" (improve decode inference), I think it's about speed.
+
+"qualcosa che non va nella generazione" - something wrong with the generation. This could mean the speed is wrong (too slow) or the quality is wrong.
+
+Given the log shows 36 tok/s which is slow for a 3B active model, I'll focus on improving decode speed.
+
+The main bottleneck is likely the expert PCIe access during decode. Let me look at how to fix this.
+
+Actually, let me look at the moe() function more carefully to understand the expert access pattern during decode.
+
+Looking at moe():
+
+void GpuForward::Impl::moe(int il) {
+    const LayerDev& L = ld[il];
+    ...
+    Q4_LAUNCH(gk::k_moe_gate_up, dim3(cdiv(FF, rpbg), K), kMvBlock, xs_bytes(E), L.tg, L.tu, L.gtab, L.utab,
+              ids, E, FF, L.rbg, L.rbu, d_cur, d_hgu, nlg);
+    Q4_LAUNCH(gk::k_moe_down, dim3(cdiv(E, rpbd), K), kMvBlock, xs_bytes(FF), L.td, L.dtab, ids, FF, E,
+              L.rbd, d_hgu, d_oexp, nld);
+    ...
+}
+
+The L.gtab, L.utab, L.dtab are pointer tables. For experts in VRAM, they point to device memory. For experts in host RAM, they point to host pinned memory (zero-copy UVA).
+
+During decode, when a kernel accesses a host-resident expert via these tables, it triggers a PCIe read. This is synchronous and blocks the GPU.
+
+The fix would be to prefetch experts before they're needed. But this requires knowing which experts will be needed, which requires the router output first.
+
+Actually, looking at the prefill code, it uses stg_issue_/stg_wait_ to prefetch experts. But this is only in the prefill path. During decode, there's no prefetch.
+
+One approach: during decode, before the MoE layer, prefetch the experts that will be needed. But we don't know which experts will be needed until the router runs.
+
+Another approach: use a double-buffering scheme where we prefetch the next layer's experts while computing the current layer.
+
+But this is complex. Let me think of simpler fixes.
+
+Actually, wait. Let me re-read the log:
+
+[gpu-full] pesi densi 2.48 GB in VRAM | experts: 32/40 layer in VRAM (16.58 GB), 23/40 layer in host pinned (5.37 GB, via PCIe)
+
+Wait, 32+23=55 > 40 layers. This doesn't make sense unless some layers have experts split between VRAM and host. Let me re-read the staging log:
+
+[stage] staging DMA: 23 layer in staging, 0 oltre il tetto (zero-copy), buffer 2 x 562.0 MB, layer piu' grande 562.0 MB, expert host nei layer del tronco 4.81 GB
+
+So 23 layers have staging buffers. These are layers where some experts are in host RAM. The staging buffers are 2 × 562 MB = 1124 MB total.
+
+But during decode, the staging buffers are NOT used (they're only used during prefill). So during decode, the host-resident experts are accessed via zero-copy PCIe.
+
+The fix: use staging during decode too. But this requires knowing which experts will be needed.
+
+Actually, looking at the stg_build_ code, it creates gtab_s/utab_s/dtab_s tables. These are "staging" tables where host experts point to staging buffers. During prefill, stg_issue_ copies the needed experts to staging buffers, and then the MoE kernel uses the staging tables.
+
+But during decode, the original tables (gtab/utab/dtab) are used, which point directly to host memory for host-resident experts.
+
+The fix would be to use the staging tables during decode as well, with appropriate prefetching. But this requires knowing which experts will be needed before the router runs.
+
+Actually, I think the simplest fix is to ensure all experts fit in VRAM. But the log shows 5.37 GB of experts in host RAM, which suggests VRAM is full.
+
+Let me think about this differently. The RTX 4090 has 24 GB VRAM. The model uses:
+
+2.48 GB dense weights
+16.58 GB experts in VRAM
+5.37 GB experts in host RAM
+KV cache: 1.25 GB
+Indexer: 0.77 GB
+Graph reserve: 1.07 GB
+Total VRAM: ~22 GB (close to 24 GB limit)
+So VRAM is nearly full. The 5.37 GB of experts in host RAM can't fit in VRAM.
+
+The fix would be to either:
+
+Reduce VRAM usage elsewhere to fit more experts
+Add expert prefetch during decode
+Use a more efficient expert access pattern
+Actually, I think the main issue is that during decode, the expert access pattern is random (different experts are selected for each token). This means we can't easily prefetch.
+
+But wait, the MoE router selects K=12 experts per layer. If we could predict which experts will be needed (e.g., from the previous token's routing), we could prefetch them.
+
+Actually, let me look at this from a different angle. The decode speed is 36 tok/s. For a 3B active model on RTX 4090, this should be much faster. Let me calculate the theoretical maximum:
+
+Active params: ~3B × 0.5 bytes (Q4) = ~1.5 GB per token
+RTX 4090 bandwidth: ~1 TB/s
+Theoretical max: ~666 tok/s
+But with 23 layers having host experts:
+
+Host experts: 5.37 GB total across 23 layers
+Per layer: ~233 MB
+Per token, 12 experts per layer are activated
+If each expert is ~233 MB / (experts per layer), and there are ~128 experts per layer, then each expert is ~1.8 MB
+12 experts × 1.8 MB = ~22 MB per layer
+23 layers × 22 MB = ~500 MB per token via PCIe
+PCIe 4.0 x16: ~32 GB/s
+Time for PCIe: 500 MB / 32 GB/s = ~16 ms per token
+This gives ~62 tok/s from PCIe alone
+But the actual speed is 36 tok/s, which is slower. This suggests there are other bottlenecks.
+
+Actually, I think the issue might be that the expert weights are not being accessed efficiently. Let me look at the k_moe_gate_up and k_moe_down kernels.
+
+Actually, I think I'm overcomplicating this. Let me focus on what the user is asking: "migliorare l'inferenza del decode" (improve decode inference). The main issue is likely the expert PCIe access during decode.
+
+Let me look at whether there's a way to prefetch experts during decode. The key insight is that the router output for layer i+1 can be predicted from the router output of layer i (since the router is a simple linear layer). But this is complex.
+
+A simpler approach: during decode, use the staging DMA to prefetch experts for the NEXT layer while computing the current layer. This is a double-buffering approach.
+
+But this requires significant changes to the decode path. Let me think about what's simpler.
+
+Actually, looking at the code again, I notice that the body() function (used during decode) doesn't use staging at all. The staging is only in the prefill path. This is a significant oversight.
+
+The fix: add staging prefetch to the decode path. Before each MoE layer, prefetch the experts for the next layer.
+
+But wait, during decode with CUDA graphs, the entire body() is captured in a graph. Adding staging DMA to the graph would require capturing the DMA operations as well.
+
+Actually, CUDA graphs can include memcpy operations. So we could add cudaMemcpyAsync calls to the graph for expert prefetching.
+
+But this is complex. Let me think about what the user actually wants.
+
+The user said "devi migliorare l'inferenza del decode in qwen4 e' troppo basa ci sta qualcosa che non va nella geeraione". This translates to "you need to improve the decode inference in qwen4, it's too slow/bad, something is wrong with the generation".
+
+I think the user wants me to:
+
+Identify the bottleneck
+Fix it
+The main bottleneck is likely the expert PCIe access during decode. But fixing this requires significant changes.
+
+Let me look for simpler issues first. Maybe there's a bug causing the slowdown.
+
+Actually, let me look at the Q4_GRAPH=1 setting. With CUDA graphs, the entire decode step is captured in a graph. But the graph is captured once and replayed. If the graph was captured with a specific scap value, and the position changes, the graph might not work correctly.
+
+Wait, I already analyzed this. The position is passed via d_pos (device memory), so it's read at runtime. The scap is used for shared memory sizing, but the current kernels use fixed shared memory sizes. So this shouldn't be an issue.
+
+Let me look at another potential issue: the Q4_QSA=1 setting with Q4_GRAPH=1. When graph is on, QSA is disabled. This means the QSA indexer doesn't run, and the sparse attention path is not used. At long context, this means dense attention is used, which is O(n).
+
+But the log shows consistent speed regardless of context length, so this might not be the main bottleneck.
+
+Actually, wait. Let me re-read the log:
+
+[decode] 38/108952 (0.0%) inst=38 tok/s avg=38 tok/s eta=2898s
+
+This is at the beginning of decode (38 tokens generated). The context is still small at this point. Let me look at later decode entries:
+
+[decode] 413/90415 (0.4%) inst=37 tok/s avg=36 tok/s eta=2483s
+
+At 413 tokens, the speed is still 36-37 tok/s. The context is growing but the speed is consistent. This confirms that attention is not the main bottleneck.
+
+OK so the main bottleneck is the expert PCIe access. Let me think about how to fix this.
+
+Actually, I just realized something. The log shows:
+
+[stage] chunk off=0 T=48 gpu=367.1ms (131 tok/s) attesa-DMA=215.9ms (59%) copiati=4589 MB (12.2 GB/s effettivi)
+
+This is during PREFILL. The "attesa-DMA=215.9ms (59%)" means 59% of prefill time is spent waiting for DMA. This is the expert staging DMA.
+
+During prefill, the staging DMA is used to prefetch experts. But during decode, there's no staging. This means during decode, the host-resident experts are accessed via zero-copy PCIe, which is slower than the staging DMA approach.
+
+The fix: add expert staging/prefetch during decode.
+
+But this is a significant change. Let me think about what's the minimum viable fix.
+
+Actually, I think the issue might be simpler. Let me look at the moe() function and see if there's a way to use the staging tables during decode.
+
+Looking at stg_build_:
+
+D.gtab_s = alt[0]; D.utab_s = alt[1]; D.dtab_s = alt[2];
+D
+
+Scrivi un messaggio...
+
+
+
+
+💻 Code
+
+Strata_testing
+
+qwen4-35b
+
+BRRR
