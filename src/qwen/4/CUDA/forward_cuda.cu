@@ -316,6 +316,13 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_pct, cons
             I.d_iqraw = I.dalloc_f((size_t)I.idx_n_head * I.idx_dim);   // k_idx_q legge nh_i*D float
             I.d_iq = I.dalloc_f((size_t)I.idx_n_head * I.idx_dim);
             I.d_iscore = I.dalloc_f((size_t)n_pool_cap);
+            // QSA stage 4/5: selection list + sparse attention scratch (sized by the CONSTANT ceiling
+            // n_sel = kpool*(top_k/kpool) + kpool - 1, independent of max_ctx: that is the whole point
+            // of the sparse path — the cost stops growing with the context.
+            I.d_sel_pool = (int*)I.dalloc_f((size_t)gk::kSelMax);
+            I.d_sel_cells = (int*)I.dalloc_f((size_t)gk::kSelMax);
+            I.d_sel_n = (int*)I.dalloc_f(8);
+            I.attn_ns_sparse = (gk::kSelMax + gk::kAttnChunk - 1) / gk::kAttnChunk;
         }
         if (I.mtp_on) {
             I.d_tres = I.dalloc_f(HC);     I.d_men = I.dalloc_f(E);     I.d_mhn = I.dalloc_f(HC);

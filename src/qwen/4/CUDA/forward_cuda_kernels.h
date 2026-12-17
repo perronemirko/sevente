@@ -124,6 +124,15 @@ __global__ void k_idx_q(const float* qraw, const float* qn, float* q, int pos_ar
                         float base, float eps, int D, int rd);
 __global__ void k_idx_pool(const float* raw_cache, const float* kn, float* pooled, int p0,
                            float base, float eps, int D, int rd, int kpool);
+__global__ void k_idx_topk(const float* score, int n_pool, int n_top, int* sel, int* sel_n);
+__global__ void k_attn_sparse(const float* q, const float* kcache, const float* vcache,
+                              const int* sel_cell, const int* sel_n, float* pm, float* pl, float* pacc,
+                              int nh, int nkv, int Dh, int kvd, int ns, float scale);
+__global__ void k_attn_sparse_q8(const float* q, const uint8_t* kq, const uint8_t* vq,
+                                 const int* sel_cell, const int* sel_n, float* pm, float* pl, float* pacc,
+                                 int nh, int nkv, int Dh, int seg, int ns, float scale);
+__global__ void k_sel_expand(const int* sel_pool, const int* n_top_i, int kpool, int pos,
+                             int* cells, int* n_cells);
 __global__ void k_idx_score(const float* q, const float* pooled, float* score, int pos_arg, const int* dpos,
                             int n_idx_h, int D, int kpool, float scale);
 __global__ void k_ple_gate(const float* key, const float* value, const float* res, const float* nk, const float* nq,
@@ -162,6 +171,13 @@ __global__ void k_attn_pf_q8(const float* q, const uint8_t* kq, const uint8_t* v
 // attention di prefill a tile (flash, esatta FP32): vedi forward_cuda_kernels.cu. block = 256 thread.
 constexpr int kFlBR = 64, kFlBK = 64, kFlKS = 32, kFlLD = kFlKS + 4, kFlPS = 65, kFlVK = 16;
 constexpr size_t kFlSmem = (size_t)(kFlBR * kFlLD + kFlBK * kFlLD + kFlBR * kFlPS + 2 * kFlBR) * sizeof(float);
+// QSA stage 4/5: selection (top-k pools) + sparse attention over the selected cells.
+// k_idx_topk smem: red[32] float (block reductions) + bcast[1] + pad + cnts[bd] int (per-thread
+// scan counters). No histogram, no atomics: the emulator provides only block reductions.
+// bd = kSmBlock (128 real / 32 emu): size for the worst case, 64 float + 128 int.
+constexpr size_t kIdxTopkSmem = (size_t)(64 + 128) * sizeof(float);
+constexpr int kIdxIters = 40;   // binary-search iterations in k_idx_topk
+constexpr int kSelMax = 4 * 512 + 4;   // n_sel ceiling: kpool*n_top_pool + kpool - 1 (top_k=2048, kpool=4)
 #define Q4_FLASH_DECL(NAME)                                                                                            \
     __global__ void NAME(const float* q, const uint8_t* kq, const uint8_t* vq, const float* kf, const float* vf,      \
                          const float* gate, float* out, int nh, int nkv, int T, int kvd, int pos0, float scale,       \

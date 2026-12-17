@@ -195,6 +195,34 @@ void GpuForward::Impl::full_attn(int il) {
             mv_group(sg, 3, d_cur);
         }
         const int* dp = graph_on ? d_pos : nullptr;
+        // QSA stage 4/5: sparse attention over the selected cells. The decision is host-side and
+        // deterministic: when the selection CEILING (kSelMax = kpool*(top_k/kpool)+kpool-1) is below
+        // the context, the dense scan is strictly more work than the sparse one. At ctx <= 2048 the
+        // selection covers everything, so the DENSE path stays bit-identical to the CPU oracle and
+        // the existing tests keep passing untouched. Direct exec only (the graph buckets do not
+        // capture the indexer, same gate as qsa_indexer above).
+        const bool sparse = qsa_on && !graph_on && idx_kpool > 0 && idx_top_k > 0 &&
+                            pos + 1 > gk::kSelMax;
+        if (sparse) {
+            const int n_pool = (pos + idx_kpool) / idx_kpool;
+            const int n_top = std::min(n_pool, idx_top_k / idx_kpool);
+            Q4_LAUNCH(gk::k_idx_topk, 1, kSmBlock, gk::kIdxTopkSmem, d_iscore, n_pool, n_top, d_sel_pool, d_sel_n);
+            Q4_LAUNCH(gk::k_sel_expand, 1, kSmBlock, 0, d_sel_pool, d_sel_n, idx_kpool, pos, d_sel_cells, d_sel_n + 1);
+            if (kv_q8) {
+                Q4_LAUNCH(gk::k_attn_prep_q8, nh + nkv, kSmBlock, (size_t)(2 * Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
+                          d_q, d_gattn, kq8[il], vq8[il], nh, Dh, kvd, h.rope_dim, pos, dp, h.rope_base, h.rms_eps, nkv, kv_seg);
+                Q4_LAUNCH(gk::k_attn_sparse_q8, dim3(nh, attn_ns_sparse), kSmBlock, (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float),
+                          d_q, kq8[il], vq8[il], d_sel_cells, d_sel_n + 1, d_pm, d_pl, d_pacc,
+                          nh, nkv, Dh, kv_seg, attn_ns_sparse, 1.0f / sqrtf((float)Dh));
+            } else {
+                Q4_LAUNCH(gk::k_attn_sparse, dim3(nh, attn_ns_sparse), kSmBlock, (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float),
+                          d_q, kcache[il], vcache[il], d_sel_cells, d_sel_n + 1, d_pm, d_pl, d_pacc,
+                          nh, nkv, Dh, kvd, attn_ns_sparse, 1.0f / sqrtf((float)Dh));
+            }
+            Q4_LAUNCH(gk::k_attn_comb, nh, kSmBlock, (size_t)(attn_ns_sparse + 32) * sizeof(float), d_pm, d_pl, d_pacc, d_gattn, d_att, Dh, attn_ns_sparse);
+            mv(L.attn_o, d_att, d_blk, E);
+            return;
+        }
         if (kv_q8) {
             Q4_LAUNCH(gk::k_attn_prep_q8, nh + nkv, kSmBlock, (size_t)(2 * Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
                       d_q, d_gattn, kq8[il], vq8[il], nh, Dh, kvd, h.rope_dim, pos, dp, h.rope_base, h.rms_eps, nkv, kv_seg);

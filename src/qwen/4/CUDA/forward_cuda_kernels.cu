@@ -2904,5 +2904,199 @@ Q4_FLASH_TC_WRAP(k_attn_flash_tc_f32_256, 256, false)
 Q4_FLASH_TC_WRAP(k_attn_flash_tc_f32_128, 128, false)
 #undef Q4_FLASH_TC_WRAP
 #endif  // !Q4_CUDA_EMU
+
+// ------------------------------------------------------------------ QSA stage 4/5: selection + sparse attention
+// Semantica letta da ref/qwen4exp.cpp build_qsa_sel:
+//   n_top_pool = min(n_pool, top_k / kpool); top-n_top_pool pools per token (unordered);
+//   selection = the cells of the picked pools + the INCOMPLETE TAIL always kept;
+//   n_sel = kpool*n_top_pool + kpool - 1 (costante: lae e' lae tetto).
+// The reference uses ggml_top_k + a scatter with a "dump row" trick; a GPU kernel must not copy
+// that trick. Here: histogram threshold selection (O(n_pool)) instead of n_top argmax passes
+// (O(n_pool * n_top)), then a compaction of the selected cells.
+
+// Threshold of the n_top-th largest score, via a 1024-bin histogram over [min,max].
+// Writes sel[] = the pool indices selected (unordered, but deterministic: index order) and
+// sel_n = how many. smem: 1024 float (histogram) + 32 float (reductions) = ~4.1 KB.
+// smem layout: hist[1024] | red[32] (block reductions) | bcast[1] (threshold bin) | slot (int counter)
+__global__ void k_idx_topk(const float* score, int n_pool, int n_top, int* sel, int* sel_n) {
+    Q4_DYN_SMEM(float, sm);
+    float* red = sm;              // 32 float: block reductions + warp scan partials
+    float* bcast = sm + 32;       // [1]: lo threshold, broadcast
+    const int tid = threadIdx.x, bd = blockDim.x;
+    if (n_pool <= n_top) {   // everything is selected: the dense path is already optimal
+        if (tid == 0) {
+            for (int i = 0; i < n_pool; ++i) sel[i] = i;
+            *sel_n = n_pool;
+        }
+        return;
+    }
+    float mx = -1e30f, mn = 1e30f;
+    for (int i = tid; i < n_pool; i += bd) { const float v = score[i]; mx = fmaxf(mx, v); mn = fminf(mn, v); }
+    mx = block_max(mx, red);
+    mn = -block_max(-mn, red);
+    // Binary search on the value domain for thr = the n_top-th largest score. No atomics, no
+    // histogram: the emulator (tests/emu_build.sh) has only block reductions, and a 1024-bin
+    // histogram would need atomicAdd. 40 iterations = ~1e-12 relative precision, way past what
+    // the selection needs (the reference top-k is unordered anyway).
+    float lo = mn, hi = mx;
+    for (int it = 0; it < 40; ++it) {
+        const float mid = lo + 0.5f * (hi - lo);
+        int cnt = 0;
+        for (int i = tid; i < n_pool; i += bd) if (score[i] >= mid) ++cnt;
+        // block_sum works on float: carry the count as float (exact up to 2^24)
+        float cf = (float)cnt;
+        cf = block_sum(cf, red);
+        if (cf >= (float)n_top) lo = mid; else hi = mid;
+    }
+    if (tid == 0) bcast[0] = lo;
+    __syncthreads();
+    const float thr = bcast[0];
+    // Deterministic compaction WITHOUT atomics and WITHOUT warp shuffles (the emulator in
+    // tests/emu_build.sh provides only __shfl_xor_sync + block reductions): each thread counts
+    // how many selected elements it owns, thread 0 does the exclusive scan over the blockDim
+    // counters (128 adds, negligible), then each thread writes at its own base. O(n_pool) total.
+    int mine = 0;
+    for (int i = tid; i < n_pool; i += bd) if (score[i] >= thr) ++mine;
+    int* cnts = (int*)(sm + 64);   // [bd] per-thread counters
+    cnts[tid] = mine;
+    __syncthreads();
+    if (tid == 0) {
+        int run = 0;
+        for (int t = 0; t < bd; ++t) { const int c = cnts[t]; cnts[t] = run; run += c; }
+    }
+    __syncthreads();
+    int out = cnts[tid];
+    for (int i = tid; i < n_pool; i += bd) {
+        if (score[i] >= thr) {
+            if (out < n_top) sel[out] = i;
+            ++out;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) *sel_n = n_top;
+}
+
+// Attention over the selected CELLS only (two-pass split-K, no O(pos) shared).
+// sel_cell[] = the cell indices (already expanded from pools by the host orchestration), n_sel.
+// grid = (nh, ns). smem: kAttnChunk + Dh + 32 float, same as k_attn_part.
+__global__ void k_attn_sparse(const float* q, const float* kcache, const float* vcache,
+                              const int* sel_cell, const int* sel_n, float* pm, float* pl, float* pacc,
+                              int nh, int nkv, int Dh, int kvd, int ns, float scale) {
+    Q4_DYN_SMEM(float, sm);
+    float* sc = sm;
+    float* qs = sm + kAttnChunk;
+    float* red = qs + Dh;
+    const int h = blockIdx.x, s = blockIdx.y, kh = h / (nh / nkv);
+    const int n_sel = *sel_n;
+    const size_t o = (size_t)h * ns + s;
+    const int t0 = s * kAttnChunk;
+    if (t0 > n_sel) {
+        if (threadIdx.x == 0) { pm[o] = -1e30f; pl[o] = 0.0f; }
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) pacc[o * Dh + d] = 0.0f;
+        return;
+    }
+    const int n = (n_sel - t0 < kAttnChunk) ? (n_sel - t0) : kAttnChunk;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) qs[d] = q[(size_t)h * Dh + d];
+    __syncthreads();
+    float mx = -1e30f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const int c = sel_cell[t0 + i];
+        const float* kt = kcache + (size_t)c * kvd + (size_t)kh * Dh;
+        float a = 0.0f;
+        for (int d = 0; d < Dh; ++d) a += qs[d] * kt[d];
+        sc[i] = a * scale;
+        mx = fmaxf(mx, sc[i]);
+    }
+    mx = block_max(mx, red);
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) { sc[i] = expf(sc[i] - mx); sum += sc[i]; }
+    sum = block_sum(sum, red);
+    __syncthreads();
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+        float a = 0.0f;
+        for (int t = 0; t < n; ++t) a += sc[t] * vcache[(size_t)sel_cell[t0 + t] * kvd + (size_t)kh * Dh + d];
+        pacc[o * Dh + d] = a;
+    }
+    if (threadIdx.x == 0) { pm[o] = mx; pl[o] = sum; }
+}
+
+// Same over the Q8 quantized cache.
+__global__ void k_attn_sparse_q8(const float* q, const uint8_t* kq, const uint8_t* vq,
+                                 const int* sel_cell, const int* sel_n, float* pm, float* pl, float* pacc,
+                                 int nh, int nkv, int Dh, int seg, int ns, float scale) {
+    Q4_DYN_SMEM(float, sm);
+    float* sc = sm;
+    float* qs = sm + kAttnChunk;
+    float* red = qs + Dh;
+    const int h = blockIdx.x, s = blockIdx.y, kh = h / (nh / nkv);
+    const int n_sel = *sel_n;
+    const size_t o = (size_t)h * ns + s;
+    const int t0 = s * kAttnChunk;
+    if (t0 > n_sel) {
+        if (threadIdx.x == 0) { pm[o] = -1e30f; pl[o] = 0.0f; }
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) pacc[o * Dh + d] = 0.0f;
+        return;
+    }
+    const int n = (n_sel - t0 < kAttnChunk) ? (n_sel - t0) : kAttnChunk;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) qs[d] = q[(size_t)h * Dh + d];
+    __syncthreads();
+    float mx = -1e30f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const int c = sel_cell[t0 + i];
+        const uint8_t* kseg = kq + ((size_t)c * nkv + kh) * seg;
+        const float ks = *(const float*)kseg;
+        const int8_t* k8 = (const int8_t*)(kseg + 4);
+        float a = 0.0f;
+        for (int d = 0; d < Dh; ++d) a += qs[d] * ((float)k8[d] * ks);
+        sc[i] = a * scale;
+        mx = fmaxf(mx, sc[i]);
+    }
+    mx = block_max(mx, red);
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) { sc[i] = expf(sc[i] - mx); sum += sc[i]; }
+    sum = block_sum(sum, red);
+    __syncthreads();
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+        float a = 0.0f;
+        for (int t = 0; t < n; ++t) {
+            const int c = sel_cell[t0 + t];
+            const uint8_t* vseg = vq + ((size_t)c * nkv + kh) * seg;
+            const float vs = *(const float*)vseg;
+            const int8_t* v8 = (const int8_t*)(vseg + 4);
+            a += sc[t] * ((float)v8[d] * vs);
+        }
+        pacc[o * Dh + d] = a;
+    }
+    if (threadIdx.x == 0) { pm[o] = mx; pl[o] = sum; }
+}
+
+// Expand the selected POOLS into the CELLS the attention reads (single block, n_sel <= kSelMax).
+// Cells of distinct pools are disjoint by construction; the INCOMPLETE tail block is always kept
+// (ref/qwen4exp.cpp indexer_kpool_select_tail = true), skipped if its pool was already picked.
+// sel_pool = the pool indices from k_idx_topk (n_top of them). cells/n_cells: the output list.
+__global__ void k_sel_expand(const int* sel_pool, const int* n_top_i, int kpool, int pos,
+                             int* cells, int* n_cells) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    const int n_top = *n_top_i;
+    int cnt = 0;
+    for (int i = 0; i < n_top; ++i) {
+        const int p = sel_pool[i];
+        for (int j = 0; j < kpool; ++j) {
+            const int c = p * kpool + j;
+            if (c <= pos && cnt < gk::kSelMax) cells[cnt++] = c;
+        }
+    }
+    // incomplete tail: the block that contains pos, if it is not complete
+    const int last = pos / kpool;
+    if ((pos + 1) % kpool != 0) {
+        for (int c = last * kpool; c <= pos && cnt < gk::kSelMax; ++c) {
+            bool dup = false;
+            for (int i = 0; i < n_top; ++i) if (sel_pool[i] == c / kpool) { dup = true; break; }
+            if (!dup) cells[cnt++] = c;
+        }
+    }
+    *n_cells = cnt;
+}
+
 }  // namespace gk
 }  // namespace q4

@@ -137,6 +137,10 @@ struct GpuForward::Impl {
     int attn_ns = 0;
     // QSA indexer scratch: raw key (idx_dim), query (n_idx_h*idx_dim), score (n_pool_cap).
     float *d_iqraw = nullptr, *d_iq = nullptr, *d_iscore = nullptr;
+    // QSA stage 4/5: selection list (top-k pools -> cells) + sparse attention over them.
+    int *d_sel_pool = nullptr, *d_sel_cells = nullptr;
+    int *d_sel_n = nullptr;   // [2]: n_top (from k_idx_topk), n_cells (from k_sel_expand)
+    int attn_ns_sparse = 0;   // ns for the sparse path (n_sel ceiling, not max_ctx)
     std::vector<float> h_emb, h_ple_emb, h_logits, h_wts;
     std::vector<int32_t> h_ids;
 
