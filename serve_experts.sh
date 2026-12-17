@@ -13,7 +13,10 @@
 #   cudaMemcpyAsync). Fastest load; bypasses the expert-list/budget logic (all experts resident).
 #   default prompt = "The capital of France is", n=16, ctx=2048.
 #   MODEL detection: auto-detects qwen4exp vs qwen35moe from GGUF header.
-#   Qwen4 (qwen4exp): ctx <= 2048 only (dense attention + QSA indexer).
+#   Qwen4 (qwen4exp): ctx <= 2048 by default. NOT a kernel limit: the decode attention
+#   smem is fixed (k_attn_part/k_attn_comb). The ceiling is VRAM (KV Q8 + QSA indexer
+#   cache + one CUDA graph per 256-pos bucket); the engine preflight prints the real
+#   maximum for the current config.
 #   Qwen3.6 (qwen35moe): supports larger ctx (e.g. 136000).
 set -u
 
@@ -163,8 +166,9 @@ fi
 if [ "$CTX" -gt "$MAXCTX" ]; then
   echo "WARN: ctx=$CTX exceeds the $MODEL_TYPE ceiling ($MAXCTX)."
   if [ "$MODEL_TYPE" = "qwen4" ]; then
-    echo "      dense-attention decode shared-mem (scap=pos+1) and QSA indexer top_k=$MAXCTX"
-    echo "      do NOT support ctx>$MAXCTX. Clamping to $MAXCTX."
+    echo "      the decode attention smem is FIXED (k_attn_part/k_attn_comb, kAttnChunk=512):"
+    echo "      the limit is VRAM (KV Q8 + QSA indexer cache + one CUDA graph per 256-pos"
+    echo "      bucket). The engine preflight prints the real ceiling; clamping to $MAXCTX."
   else
     echo "      Qwen3.6 supports larger ctx, but engine may have practical limits. Clamping to $MAXCTX."
   fi
