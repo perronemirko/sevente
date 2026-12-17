@@ -99,6 +99,8 @@ struct Q36GpuForward::Impl {
         *pb_sg = nullptr;
     float *pb_wts = nullptr;
     int *pb_ids = nullptr;
+    // MoE raggruppato per esperto (k_moe_bucket/k_moe_gate_up_grp/k_moe_down_grp): bucket scratch
+    int *pb_moe = nullptr;
 
     // MTP
     bool mtp_on = false;
@@ -773,7 +775,10 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
     }
 
     static const int env_chunk = [] { const char* e = getenv("Q4_PREFILL_CHUNK"); return e ? atoi(e) : 0; }();
-    const int CS = env_chunk > 0 ? env_chunk : (chunk_size > 0 ? chunk_size : 256);
+    const int CS_req = env_chunk > 0 ? env_chunk : (chunk_size > 0 ? chunk_size : 256);
+    // cap 1536: sobre i MoE raggruppato ne' entra mas shared (T*K*4 > 48 KB) ne si cade nel path slow
+    const int CS = std::min(CS_req, 1536);
+    if (CS != CS_req) { static bool w = false; if (!w) { w = true; fprintf(stderr, "[q36-prefill] chunk %d reducido a %d (tetto)\n", CS_req, CS); } }
 
     const int E = I.E, K = h.n_expert_used, NL = h.n_layer, NE = h.n_expert;
     const int FF = h.n_ff_exp, FS = h.n_ff_shexp;
@@ -790,6 +795,8 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
         for (size_t i = 0; i < sizeof(pp_list) / sizeof(pp_list[0]); ++i) I.release(pp_list[i]);
         I.release(I.pb_ids);
         I.pb_ids = nullptr;
+        I.release(I.pb_moe);
+        I.pb_moe = nullptr;
         I.pb_alloc = false; I.pb_cs = 0;
     }
     if (!I.pb_alloc || I.pb_cs < CS) {
@@ -828,6 +835,8 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
         I.pb_sg    = palloc((size_t)CS);
         I.pb_wts   = palloc((size_t)CS * NL * K);
         I.pb_ids   = palloc_i((size_t)CS * NL * K);
+        I.pb_oexp  = palloc((size_t)CS * K * E);
+        I.pb_moe   = palloc_i((size_t)2 * NE + 8 + 2 * (size_t)CS * K);
         I.pb_cs    = CS;
         I.pb_alloc = true;
     }
@@ -858,12 +867,35 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
     const int G = nkv > 0 ? nh / nkv : 0;
     const bool pf_att = G >= 1 && G <= gk::kMaxG && nh % nkv == 0 && Dh % 4 == 0 &&
                         (size_t)(G * (gk::kAttnChunk + 2 * Dh) + 32) * sizeof(float) <= 48 * 1024;
+    // attention a tile (flash, esatta FP32): Q4_PF_FLASH=0 => k_attn_pf*; =2 => tensor core (mma fp16, accum FP32).
+    // Port da qwen4 prefill: same kernel di namespace gk, same griglia (nkv, cdiv(T, kFlBR/G)).
+    static const int pf_flash_mode = [] { const char* e = getenv("Q4_PF_FLASH"); return e ? atoi(e) : 1; }();
+    const bool pf_flash = pf_flash_mode != 0 && G >= 1 && G <= gk::kMaxG && (gk::kFlBR % G) == 0 &&
+                          (Dh == 128 || Dh == 256) && (!I.kv_q8 || I.kv_seg % 4 == 0);
+#ifdef Q4_CUDA_EMU
+    const bool pf_tc = false;
+#define Q4_TC_LAUNCH(...) ((void)0)
+#else
+    const bool pf_tc = pf_flash && pf_flash_mode == 2;
+#define Q4_TC_LAUNCH(...) Q4_LAUNCH(__VA_ARGS__)
+#endif
+    // MoE raggruppato per esperto: dequantizza cada expert ONE time per tile of btm token (k_moe_bucket +
+    // k_moe_gate_up_grp/k_moe_down_grp), instead of once per (token, slot) pair. Q4_PF_MOE=0 => batch per-token.
+    static const bool pf_moe_env = [] { const char* e = getenv("Q4_PF_MOE"); return !e || atoi(e) != 0; }();
+    auto moe_ty_ok = [](int ty, int Kd) {
+        switch (ty) {
+            case 0: case 1: case 30: case 8: case 20: return Kd % 32 == 0;
+            case 12: case 13: case 14: return Kd % 256 == 0;
+            case 11: case 21: case 23: return Kd % 256 == 0;
+            default: return false;
+        }
+    };
     {
         static bool logged = false;
         if (!logged) {
             logged = true;
-            fprintf(stderr, "[q36-prefill] batched: dn=%d att=%d gemm=%d (Q4_Q36_PF=0 => per-token)\n",
-                    (int)pf_dn, (int)pf_att, 1);
+            fprintf(stderr, "[q36-prefill] batched: dn=%d att=%d flash=%d tc=%d moe_grp=%d gemm=%d (Q4_Q36_PF=0 => per-token)\n",
+                    (int)pf_dn, (int)pf_att, (int)pf_flash, (int)pf_tc, (int)pf_moe_env, 1);
         }
     }
     if (!pf_dn || !pf_att) {
@@ -926,11 +958,30 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
                 mvb(L.attn_k, I.pb_cur, I.pb_kraw, E, kvd, T);
                 mvb(L.attn_v, I.pb_cur, I.pb_vraw, E, kvd, T);
                 if (I.kv_q8) {
-                    // KV quantizzato Q8 per segment: k_attn_prep_q8_b quantizza e scrive kq8/vq8, k_attn_pf_q8 legge la cache Q8.
+                    // KV quantizzato Q8 per segment: k_attn_prep_q8_b quantizza e scrive kq8/vq8; attention letta by
+                    // flash (tile, tensor-core optional) o k_attn_pf_q8 (online softmax).
                     Q4_LAUNCH(gk::k_attn_prep_q8_b, dim3(nh + nkv, T), kSmBlock, (size_t)(2 * Dh + 32) * sizeof(float),
                               I.pb_qf, I.pb_kraw, I.pb_vraw, L.qn, L.kn,
                               I.pb_q, I.pb_gattn, I.kq8[il], I.vq8[il],
                               nh, Dh, kvd, h.rope_dim, I.pos, h.rope_base, h.rms_eps, nkv, I.kv_seg);
+                    if (pf_flash) {
+                        const dim3 fg(nkv, cdiv(T, gk::kFlBR / G));
+                        const float att_scale = 1.0f / sqrtf((float)Dh);
+                        if (Dh == 256)
+                            { if (pf_tc) Q4_TC_LAUNCH(gk::k_attn_flash_tc_q8_256, fg, gk::kGemmThreads, gk::tc_smem(256),
+                                  I.pb_q, I.kq8[il], I.vq8[il], (const float*)nullptr, (const float*)nullptr, I.pb_gattn, I.pb_att,
+                                  nh, nkv, T, kvd, I.pos, att_scale, I.kv_seg);
+                              else Q4_LAUNCH(gk::k_attn_flash_q8_256, fg, gk::kGemmThreads, gk::kFlSmem,
+                                  I.pb_q, I.kq8[il], I.vq8[il], (const float*)nullptr, (const float*)nullptr, I.pb_gattn, I.pb_att,
+                                  nh, nkv, T, kvd, I.pos, att_scale, I.kv_seg); }
+                        else
+                            { if (pf_tc) Q4_TC_LAUNCH(gk::k_attn_flash_tc_q8_128, fg, gk::kGemmThreads, gk::tc_smem(128),
+                                  I.pb_q, I.kq8[il], I.vq8[il], (const float*)nullptr, (const float*)nullptr, I.pb_gattn, I.pb_att,
+                                  nh, nkv, T, kvd, I.pos, att_scale, I.kv_seg);
+                              else Q4_LAUNCH(gk::k_attn_flash_q8_128, fg, gk::kGemmThreads, gk::kFlSmem,
+                                  I.pb_q, I.kq8[il], I.vq8[il], (const float*)nullptr, (const float*)nullptr, I.pb_gattn, I.pb_att,
+                                  nh, nkv, T, kvd, I.pos, att_scale, I.kv_seg); }
+                    } else
                     Q4_LAUNCH(gk::k_attn_pf_q8, dim3(nkv, T), kSmBlock,
                               (size_t)(G * (gk::kAttnChunk + 2 * Dh) + 32) * sizeof(float),
                               I.pb_q, I.kq8[il], I.vq8[il], I.pb_gattn, I.pb_att,
@@ -940,6 +991,24 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
                               I.pb_qf, I.pb_kraw, I.pb_vraw, L.qn, L.kn,
                               I.pb_q, I.pb_gattn, I.kcache[il], I.vcache[il],
                               nh, Dh, kvd, h.rope_dim, I.pos, h.rope_base, h.rms_eps);
+                    if (pf_flash) {
+                        const dim3 fg(nkv, cdiv(T, gk::kFlBR / G));
+                        const float att_scale = 1.0f / sqrtf((float)Dh);
+                        if (Dh == 256)
+                            { if (pf_tc) Q4_TC_LAUNCH(gk::k_attn_flash_tc_f32_256, fg, gk::kGemmThreads, gk::tc_smem(256),
+                                  I.pb_q, (const uint8_t*)nullptr, (const uint8_t*)nullptr, I.kcache[il], I.vcache[il], I.pb_gattn, I.pb_att,
+                                  nh, nkv, T, kvd, I.pos, att_scale, 0);
+                              else Q4_LAUNCH(gk::k_attn_flash_f32_256, fg, gk::kGemmThreads, gk::kFlSmem,
+                                  I.pb_q, (const uint8_t*)nullptr, (const uint8_t*)nullptr, I.kcache[il], I.vcache[il], I.pb_gattn, I.pb_att,
+                                  nh, nkv, T, kvd, I.pos, att_scale, 0); }
+                        else
+                            { if (pf_tc) Q4_TC_LAUNCH(gk::k_attn_flash_tc_f32_128, fg, gk::kGemmThreads, gk::tc_smem(128),
+                                  I.pb_q, (const uint8_t*)nullptr, (const uint8_t*)nullptr, I.kcache[il], I.vcache[il], I.pb_gattn, I.pb_att,
+                                  nh, nkv, T, kvd, I.pos, att_scale, 0);
+                              else Q4_LAUNCH(gk::k_attn_flash_f32_128, fg, gk::kGemmThreads, gk::kFlSmem,
+                                  I.pb_q, (const uint8_t*)nullptr, (const uint8_t*)nullptr, I.kcache[il], I.vcache[il], I.pb_gattn, I.pb_att,
+                                  nh, nkv, T, kvd, I.pos, att_scale, 0); }
+                    } else
                     Q4_LAUNCH(gk::k_attn_pf, dim3(nkv, T), kSmBlock,
                               (size_t)(G * (gk::kAttnChunk + 2 * Dh) + 32) * sizeof(float),
                               I.pb_q, I.kcache[il], I.vcache[il], I.pb_gattn, I.pb_att,
@@ -964,14 +1033,46 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
                       I.pb_rl, NE, K, ids_base, wts_base, ids_stride, T);
             const int nlg = std::min(pick_nl(L.tg, E), pick_nl(L.tu, E)), nld = pick_nl(L.td, FF);
             const int rpbg = (kMvBlock / 32) * (32 / nlg), rpbd = (kMvBlock / 32) * (32 / nld);
-            Q4_LAUNCH(gk::k_moe_gate_up_batch, dim3(cdiv(FF, rpbg), K, T), kMvBlock, xs_bytes(E),
-                      L.tg, L.tu, L.gtab, L.utab, ids_base, ids_stride, E, FF, L.rbg, L.rbu,
-                      I.pb_cur, I.pb_hgu, nlg);
+            // MoE raggruppato per esperto: le expert dequantizato ONE time per tile of btm token,
+            // not one per (token, slot) pair. Port da qwen4 prefill (same kernel di namespace gk).
+            const double moe_avg = (double)T * K / (double)NE;
+            const int btm = moe_avg < 12.0 ? 16 : (moe_avg < 24.0 ? 32 : 64);
+            const bool grp = pf_moe_env && I.pb_moe != nullptr && T >= 16 &&
+                             moe_ty_ok(L.tg, E) && moe_ty_ok(L.tu, E) && moe_ty_ok(L.td, FF) &&
+                             (size_t)T * K * sizeof(int) <= 48 * 1024 &&
+                             (((uintptr_t)I.pb_cur & 15) == 0) && (((uintptr_t)I.pb_hgu & 15) == 0);
+            int* moe_eoff = I.pb_moe;
+            int* moe_list = I.pb_moe ? moe_eoff + (NE + 1) : nullptr;
+            int* moe_tiles = I.pb_moe ? moe_list + (size_t)CS * K : nullptr;
+            int* moe_nt = I.pb_moe ? moe_tiles + (size_t)NE + (size_t)CS * K : nullptr;
+            const int moe_max_tiles = (int)std::min<int64_t>((int64_t)NE * cdiv(T, btm),
+                                                              (int64_t)NE + (int64_t)T * K / btm + 1);
+            if (grp) {
+                Q4_LAUNCH(gk::k_moe_bucket, 1, kSmBlock, (size_t)T * K * sizeof(int),
+                          ids_base, ids_stride, T, K, NE, btm, moe_eoff, moe_list, moe_tiles, moe_nt);
+                Q4_LAUNCH(gk::k_moe_gate_up_grp, dim3(cdiv(FF, gk::kGemmBR), moe_max_tiles), gk::kGemmThreads,
+                          (size_t)(2 * gk::kGemmBR + btm) * gk::kGemmLD * sizeof(float) + (size_t)btm * sizeof(int),
+                          L.tg, L.tu, L.gtab, L.utab, moe_eoff, moe_list, moe_tiles, moe_nt,
+                          K, E, FF, L.rbg, L.rbu, btm, I.pb_cur, I.pb_hgu);
+            } else {
+                Q4_LAUNCH(gk::k_moe_gate_up_batch, dim3(cdiv(FF, rpbg), K, T), kMvBlock, xs_bytes(E),
+                          L.tg, L.tu, L.gtab, L.utab, ids_base, ids_stride, E, FF, L.rbg, L.rbu,
+                          I.pb_cur, I.pb_hgu, nlg);
+            }
             Q4_LAUNCH(gk::k_silu_mul_batch, dim3(cdiv(FS, kSmBlock), 1, T), kSmBlock, 0, I.pb_gs, I.pb_us, FS);
             mvb(L.down_shexp, I.pb_gs, I.pb_osh, FS, E, T);
-            Q4_LAUNCH(gk::k_moe_down_combine_batch, dim3(cdiv(E, rpbd), 1, T), kMvBlock, xs_bytes(FF),
-                      L.td, L.dtab, ids_base, ids_stride, wts_base, ids_stride,
-                      FF, E, K, L.rbd, I.pb_hgu, I.pb_osh, I.pb_sg, I.pb_blk, nld);
+            if (grp) {
+                Q4_LAUNCH(gk::k_moe_down_grp, dim3(cdiv(E, gk::kGemmBR), moe_max_tiles), gk::kGemmThreads,
+                          (size_t)(gk::kGemmBR + btm) * gk::kGemmLD * sizeof(float) + (size_t)btm * sizeof(int),
+                          L.td, L.dtab, moe_eoff, moe_list, moe_tiles, moe_nt, FF, E, L.rbd, btm,
+                          I.pb_hgu, I.pb_oexp);
+                Q4_LAUNCH(gk::k_moe_combine_batch, dim3(cdiv(E, kSmBlock), 1, T), kSmBlock, 0,
+                          I.pb_oexp, wts_base, ids_stride, I.pb_osh, I.pb_sg, I.pb_blk, E, K);
+            } else {
+                Q4_LAUNCH(gk::k_moe_down_combine_batch, dim3(cdiv(E, rpbd), 1, T), kMvBlock, xs_bytes(FF),
+                          L.td, L.dtab, ids_base, ids_stride, wts_base, ids_stride,
+                          FF, E, K, L.rbd, I.pb_hgu, I.pb_osh, I.pb_sg, I.pb_blk, nld);
+            }
 
             Q4_LAUNCH(gk::k_res_add_b, dim3(cdiv(E, kSmBlock), T), kSmBlock, 0, I.pb_res, I.pb_blk, E);
         }
