@@ -214,6 +214,23 @@ struct Q36GpuForward::Impl {
     void body(bool head);
     const float* mtp_run(int token, bool want_logits);
     void reset_states_();
+
+    // Snapshot del estado recurrente (DeltaNet conv + ssm) for prefix reuse. The KV cache is positional
+    // and NOT copied: after state_put_() it is enough that positions < pos hold the K/V of the same
+    // tokens (same contract as GpuForward). qwen3.6 has NO PLE and NO QSA: the blob is only the
+    // recurrent state + pos/mtp_pos.
+    std::vector<float*> sn_conv, sn_ssm;
+    bool sn_allocated = false;
+    int sn_pos = -1, sn_mtp_pos = 0;
+    size_t conv_elems() const;
+    size_t ssm_elems() const;
+    size_t state_base_floats() const;
+    bool allocate_snapshot_();
+    bool save_state_();
+    bool restore_state_(int n);
+    bool state_get_(GpuForward::StateBlob& o);
+    bool state_put_(const GpuForward::StateBlob& in);
+
     ~Impl() { for (void* p : dev_allocs) dfree(p); for (void* p : host_allocs) hostfree(p); }
 };
 
@@ -438,6 +455,112 @@ void Q36GpuForward::Impl::reset_states_() {
     }
 }
 
+// ------------------------------------------------------------------ state snapshot (prefix reuse)
+// The ONLY recurrent state of qwen3.6 is the DeltaNet one (conv window + ssm matrix) per recurrent
+// layer: there is NO PLE ring and NO QSA indexer cache. The KV cache is positional: restoring the
+// recurrent state at position n is enough, because the K/V rows [0..n) belong to the same tokens.
+size_t Q36GpuForward::Impl::conv_elems() const {
+    return (size_t)(kc - 1) * conv_dim;
+}
+size_t Q36GpuForward::Impl::ssm_elems() const {
+    return (size_t)h.ssm_dt_rank * h.ssm_state * h.ssm_state;
+}
+size_t Q36GpuForward::Impl::state_base_floats() const {
+    size_t n = 0;
+    for (size_t i = 0; i < st_conv.size(); ++i) {
+        if (st_conv[i]) n += conv_elems();
+        if (st_ssm[i]) n += ssm_elems();
+    }
+    return n;
+}
+bool Q36GpuForward::Impl::allocate_snapshot_() {
+    if (sn_allocated) return true;
+    if (st_conv.empty()) return false;
+    sn_conv.assign(st_conv.size(), nullptr);
+    sn_ssm.assign(st_ssm.size(), nullptr);
+    for (size_t i = 0; i < st_conv.size(); ++i) {
+        if (st_conv[i]) sn_conv[i] = dalloc_f(conv_elems());
+        if (st_ssm[i]) sn_ssm[i] = dalloc_f(ssm_elems());
+    }
+    sn_allocated = true;
+    return true;
+}
+bool Q36GpuForward::Impl::save_state_() {
+    if (pos < 0 || pos > max_ctx) return false;
+    if (!allocate_snapshot_()) return false;
+    for (size_t i = 0; i < st_conv.size(); ++i) {
+        if (st_conv[i]) d2d(sn_conv[i], st_conv[i], conv_elems() * sizeof(float));
+        if (st_ssm[i]) d2d(sn_ssm[i], st_ssm[i], ssm_elems() * sizeof(float));
+    }
+    dsync();
+    sn_pos = pos;
+    sn_mtp_pos = mtp_pos;
+    return true;
+}
+bool Q36GpuForward::Impl::restore_state_(int n) {
+    if (!sn_allocated || sn_pos < 0 || sn_pos != n) return false;
+    for (size_t i = 0; i < st_conv.size(); ++i) {
+        if (st_conv[i]) d2d(st_conv[i], sn_conv[i], conv_elems() * sizeof(float));
+        if (st_ssm[i]) d2d(st_ssm[i], sn_ssm[i], ssm_elems() * sizeof(float));
+    }
+    dsync();
+    pos = sn_pos;
+    mtp_pos = sn_mtp_pos;
+    return true;
+}
+bool Q36GpuForward::Impl::state_get_(GpuForward::StateBlob& o) {
+    if (pos < 0 || pos > max_ctx) return false;
+    const size_t n = state_base_floats();
+    if (n == 0) return false;
+
+    o.data.resize(n);
+    float* p = o.data.data();
+    for (size_t i = 0; i < st_conv.size(); ++i) {
+        if (st_conv[i]) {
+            d2h(p, st_conv[i], conv_elems() * sizeof(float));
+            p += conv_elems();
+        }
+        if (st_ssm[i]) {
+            d2h(p, st_ssm[i], ssm_elems() * sizeof(float));
+            p += ssm_elems();
+        }
+    }
+    // qwen3.6 has no QSA indexer: the qsa_* fields stay empty (state_put_ checks they are empty too).
+    o.qsa_raw.clear();
+    o.qsa_pool.clear();
+    o.qsa_max_ctx = 0;
+    o.qsa_idx_dim = 0;
+    o.qsa_kpool = 0;
+
+    dsync();
+    o.pos = pos;
+    o.mtp_pos = mtp_pos;
+    o.prev1 = -1;
+    o.prev2 = -1;
+    return true;
+}
+bool Q36GpuForward::Impl::state_put_(const GpuForward::StateBlob& in) {
+    if (in.pos < 0 || in.pos > max_ctx) return false;
+    if (in.data.size() != state_base_floats()) return false;
+    if (!in.qsa_raw.empty() || !in.qsa_pool.empty()) return false;   // blob from another arch
+
+    const float* p = in.data.data();
+    for (size_t i = 0; i < st_conv.size(); ++i) {
+        if (st_conv[i]) {
+            h2d(st_conv[i], p, conv_elems() * sizeof(float));
+            p += conv_elems();
+        }
+        if (st_ssm[i]) {
+            h2d(st_ssm[i], p, ssm_elems() * sizeof(float));
+            p += ssm_elems();
+        }
+    }
+    dsync();
+    pos = in.pos;
+    mtp_pos = in.mtp_pos;
+    return true;
+}
+
 // ------------------------------------------------------------------ constructor
 Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct, const std::string& expert_list, bool kv_host, bool kv_q8, bool)
     : p_(new Impl(m, max_ctx, kv_host, kv_q8, expert_vram_pct)) {
@@ -657,6 +780,13 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct
                 size_t n_dev = 0;
                 for (int e = 0; e < NE; ++e) {
                     if (want[e] && used + (size_t)per_expert <= budget) { dev_slot[e] = 1; ++n_dev; used += (size_t)per_expert; }
+                }
+                // The list is a PRIORITY, not an exclusion. On qwen3.6 the whole expert set (15.93 GB)
+                // fits the 24 GB device, so promoting ONLY the marked experts would spill thousands of
+                // experts that were never used but still fit: pure PCIe cost for nothing. Fill the
+                // remaining budget with the unmarked ones (marked ones keep priority by the pass order).
+                for (int e = 0; e < NE; ++e) {
+                    if (!want[e] && used + (size_t)per_expert <= budget) { dev_slot[e] = 1; ++n_dev; used += (size_t)per_expert; }
                 }
                 // Count this layer by the ACTUAL placement of the gate tensor (k==0).
                 if (k == 0) { n_dev_layer = (int)n_dev; n_host_layer = NE - (int)n_dev; }
@@ -1097,6 +1227,25 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
             Q4_LAUNCH(gk::k_res_add_b, dim3(cdiv(E, kSmBlock), T), kSmBlock, 0, I.pb_res, I.pb_blk, E);
         }
 
+        // --- on_route hook for the batched prefill (calibration only) ---
+        // Without this hook the expert list stays all-zero: the prefill is 99% of the routed tokens,
+        // so the calibration would be blind and the ctor would promote the WRONG experts in VRAM.
+        // ONE d2h per chunk (not per token): pb_ids/pb_wts hold the whole [T][NL][K] of the chunk.
+        // Null hook di default (serve) => zero cost, zero extra sync.
+        if (I.on_route && *I.on_route) {
+            dsync();
+            std::vector<int32_t> hid((size_t)T * NL * K);
+            std::vector<float> hw((size_t)T * NL * K);
+            d2h(hid.data(), I.pb_ids, (size_t)T * NL * K * sizeof(int32_t));
+            d2h(hw.data(), I.pb_wts, (size_t)T * NL * K * sizeof(float));
+            for (int t = 0; t < T; ++t) {
+                for (int il = 0; il < NL; ++il) {
+                    const size_t o = ((size_t)t * NL + il) * K;
+                    (*I.on_route)(il, hid.data() + o, hw.data() + o, K);
+                }
+            }
+        }
+
         I.pos += T;
     }
 
@@ -1132,5 +1281,12 @@ const float* Q36GpuForward::trunk_res() {
 }
 void Q36GpuForward::mtp_reset() { p_->mtp_pos = 0; }
 int Q36GpuForward::mtp_pos() const { return p_->mtp_pos; }
+
+// ------------------------------------------------------------------ state snapshot (prefix reuse)
+bool Q36GpuForward::save_state() { return p_->save_state_(); }
+bool Q36GpuForward::restore_state(int n) { return p_->restore_state_(n); }
+size_t Q36GpuForward::state_bytes() const { return p_->state_base_floats() * sizeof(float); }
+bool Q36GpuForward::state_get(GpuForward::StateBlob& out) { return p_->state_get_(out); }
+bool Q36GpuForward::state_put(const GpuForward::StateBlob& in) { return p_->state_put_(in); }
 
 }  // namespace q4

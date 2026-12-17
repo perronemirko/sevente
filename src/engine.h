@@ -214,11 +214,13 @@ private:
     // Qwen3.6 GPU-resident forward (same interface as GpuForward).
     void q36gpu_reset() { q36gpu_->reset(); }
     int q36gpu_pos() const { return q36gpu_->pos(); }
-    bool q36gpu_save_state() { return false; }
-    bool q36gpu_restore_state(int) { return false; }
-    size_t q36gpu_state_bytes() { return 0; }
-    bool q36gpu_state_get(StateBlob&) { return false; }
-    bool q36gpu_state_put(const StateBlob&) { return false; }
+    // State snapshot of the recurrent state (DeltaNet): enables prefix reuse on Qwen3.6 too.
+    // The KV cache is positional and NOT copied (same contract as GpuForward).
+    bool q36gpu_save_state() { return q36gpu_->save_state(); }
+    bool q36gpu_restore_state(int n) { return q36gpu_->restore_state(n); }
+    size_t q36gpu_state_bytes() const { return q36gpu_->state_bytes(); }
+    bool q36gpu_state_get(GpuForward::StateBlob& b) { return q36gpu_->state_get(b); }
+    bool q36gpu_state_put(const GpuForward::StateBlob& b) { return q36gpu_->state_put(b); }
     const float* q36gpu_step(int t, bool want_logits) {
         q36gpu_->on_route = on_route;
         q36gpu_->on_layer = on_layer;

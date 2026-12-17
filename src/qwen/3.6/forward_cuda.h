@@ -16,6 +16,9 @@
 #include <vector>
 
 #include "model.h"
+// The checkpoint blob type is the shared one: engine.h uses `using StateBlob = GpuForward::StateBlob`
+// for BOTH archs, so Q36GpuForward must accept exactly that type (not a look-alike copy).
+#include "qwen/4/forward_cuda.h"
 
 namespace q4 {
 
@@ -39,6 +42,15 @@ public:
     const float* step(int token, bool want_logits = true);   // want_logits=false: prefill, ritorna nullptr
     int pos() const;
     const float* prefill(const int* tokens, int n, bool want_logits = true, int chunk_size = 0);
+
+    // Snapshot del estado recurrente (DeltaNet conv + ssm) e del pos, for reusing the prompt prefix.
+    // The KV cache is positional and NOT copied: after state_put() it is enough that positions < pos
+    // contain the K/V of the same tokens (same contract as GpuForward). state_bytes() = 0 => unsupported.
+    bool save_state();
+    bool restore_state(int n);
+    size_t state_bytes() const;
+    bool state_get(GpuForward::StateBlob& out);
+    bool state_put(const GpuForward::StateBlob& in);
 
     // MTP (draft head) sul device: mtp_step(token, res) esegue el block di draft alla position mtp_pos(),
     // accoda K/V alla cache di draft, avanza mtp_pos() e ritorna i logits [n_vocab]; NON tocca el tronco.
