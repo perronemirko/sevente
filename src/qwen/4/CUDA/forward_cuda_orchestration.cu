@@ -260,7 +260,7 @@ void GpuForward::Impl::moe(int il) {
         const uint8_t** use_gtab = L.gtab;
         const uint8_t** use_utab = L.utab;
         const uint8_t** use_dtab = L.dtab;
-        if (stg_on && L.stg_ok) {
+        if (stg_on && !graph_on && L.stg_ok) {
             stg_wait_(il);   // aspetta che la copia DMA del layer sia finita
             use_gtab = L.gtab_s;
             use_utab = L.utab_s;
@@ -276,7 +276,7 @@ void GpuForward::Impl::moe(int il) {
         Q4_LAUNCH(gk::k_moe_combine, cdiv(E, kSmBlock), kSmBlock, 0, d_oexp, wts, d_osh, d_sg, d_blk, E, K);
         
         // Rilascia il buffer di staging per il prossimo layer (dopo aver finito di usarlo)
-        if (stg_on && L.stg_ok) {
+        if (stg_on && !graph_on && L.stg_ok) {
             stg_release_(il);
         }
     }
@@ -297,7 +297,7 @@ void GpuForward::Impl::body(const std::function<void(int, const float*)>* on_lay
         Q4_LAUNCH(gk::k_bcast, cdiv(HC, kSmBlock), kSmBlock, 0, d_emb, d_res, E, h.hc);
         
         // Decode staging: prefetch expert weights for layer 0 before the loop starts
-        if (stg_on && h.n_layer > 0 && ld[0].stg_ok) {
+        if (stg_on && !graph_on && h.n_layer > 0 && ld[0].stg_ok) {
             stg_issue_(0);
         }
         
@@ -311,7 +311,7 @@ void GpuForward::Impl::body(const std::function<void(int, const float*)>* on_lay
             hc_combine();
 
             // Prefetch expert weights for the NEXT layer while computing the current one
-            if (stg_on && il + 1 < h.n_layer && ld[il + 1].stg_ok) {
+            if (stg_on && !graph_on && il + 1 < h.n_layer && ld[il + 1].stg_ok) {
                 stg_issue_(il + 1);
             }
 
