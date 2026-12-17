@@ -293,6 +293,7 @@ per RTX 4090 24 GB con Qwen4-35B-A3B Q4_K_XL.
 | `Q4_NANCHECK` | `nancheck` | `0` | `0` | Check CUDA error/NaN/Inf dopo ogni blocco (lento, solo debug) |
 | `Q4_DBG_RES` | `dbg_res` | `0` | `0` | Log per-layer della norma del residuo (debug collasso/overflow) |
 | `Q4_DEBUG_LAYER32` | `debug_layer32` | `0` | `0` | Dump verbose del layer 32 (debug) |
+| `Q4_DECODE_LOG` | — | `1` | `1` | Log `[decode] ... tok/s` su stderr: token in output per second (same format as `[prefill]`); `0` = off |
 | `Q4_NL_THRESH` | `nl_thresh` | `16` | `16` | Sotto questa soglia di unit si usa un partial warp nel matvec (`1<<30` = sempre full warp) |
 | `Q4_MV_MINBLK` | `mv_minblk` | `0` | `0` | Numero minimo di blocchi per un matvec (shrink del block finche' la grid >= questo) |
 | `Q4_ADAPTIVE` | — | `1` (server) | `1` | Override on/off dell'adaptive runtime (legge `Q4_ADAPTIVE_CONF`) |
@@ -444,6 +445,7 @@ NOTE: chat template `` role\n...`` e' un fallback; se il GGUF porta `tokenizer.c
 | `Q4_NANCHECK` | `0` | after every block check CUDA error, NaN/Inf and all-zero output (slow, debug only) |
 | `Q4_DBG_RES` | `0` | log per-layer the norm of the residual (debug collapse to zero / overflow) |
 | `Q4_DEBUG_LAYER32` | `0` | verbose dump of layer 32 (deltanet start + load) (debug) |
+| `Q4_DECODE_LOG` | `1` | log `[decode] N/M tok/s` progress + `[decode] done ... tok/s` on stderr (token in output per second); `0` = off |
 | `Q4_MTP_GPU` | `0` | MTP draft block on device (needs a model with the nextn block) |
 | `Q4_KEEP_THINK` | `1` | UI: keep `<think>...</think>` in the context (prefix reuse survives); `0` = strip it |
 
@@ -475,6 +477,10 @@ The page POSTs to `/v1/chat/completions` (same-origin, no CORS needed).
 `Q4_GRAPH=1`, `Q4_FUSE=1`, `Q4_PF_GEMM=1`, `Q4_QSA=1`, `Q4_PREFILL_CHUNK=4096`.
 
 ## Prossimo passo
+Low throughput / low inferenza on both archs: diagnosed and staged in `plans/low-tok-s-plan.md` (root causes:
+all-zero expert list, `on_route` hook missing in the batched prefill, dead prefix reuse because `q36gpu_state_*`
+are stubs, `Q4_PF_FLASH=2` never set, degenerate promote policy, q4 OOM before the first token).
+
 QSA indexer beyond stage 1 (see `plans/qsa-indexer-plan.md`): `k_idx_topk` -> `sel_idx`, then `k_attn_sparse`
 (two-pass/split-K, no O(pos) shared) to lift the 2048 ceiling, then batched prefill (3-6h -> minutes for 1M).
 Memory for 1M: KV Q8 ~10.4 GB + indexer cache ~1.6-10 GB -> competes with the experts; use `--kv-q8` +

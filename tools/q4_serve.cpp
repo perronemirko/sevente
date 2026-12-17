@@ -988,6 +988,30 @@ int main(int argc, char** argv) {
             if (ck_on && !cancelled() && fed.size() == (size_t)n_prompt) ck_save(n_prompt);
             const auto t_decode0 = std::chrono::steady_clock::now();
 
+            // ---- Decode log: same format as the prefill progress, so the decode axis (tok/s in output)
+            // is visible in Q4_LOG. At most one riga per second on stderr. Q4_DECODE_LOG=0 spegne. ----
+            static const bool dec_log = [] { const char* e = getenv("Q4_DECODE_LOG"); return !e || atoi(e) != 0; }();
+            auto t_dec_last = t_decode0;
+            int i_dec_last = 0;
+            auto dec_tick = [&]() {
+                if (!dec_log) return;
+                const auto now = std::chrono::steady_clock::now();
+                const double dt = std::chrono::duration<double>(now - t_dec_last).count();
+                if (dt < 1.0) return;
+                const double tot = std::chrono::duration<double>(now - t_decode0).count();
+                const int done = (int)out.size();
+                const double inst = (done - i_dec_last) / dt;
+                const double avg = tot > 0 ? done / tot : 0.0;
+                const double eta = avg > 0 ? (max_tokens - done) / avg : 0.0;
+                fprintf(stderr,
+                        "[decode] %d/%d (%.1f%%) inst=%.0f tok/s avg=%.0f tok/s eta=%.0fs\n",
+                        done, max_tokens, max_tokens > 0 ? 100.0 * done / max_tokens : 0.0,
+                        inst, avg, eta);
+                fflush(stderr);
+                t_dec_last = now;
+                i_dec_last = done;
+            };
+
             // ---- Streaming: emit only the bytes of the single newly-accepted token.
             // Byte-level BPE: each token maps to whole bytes, but a multibyte UTF-8 character can be
             // split across tokens: the incomplete tail is held back (pending) and sent with the next
@@ -1031,7 +1055,7 @@ int main(int argc, char** argv) {
                         lg = fw.step(t1); fed.push_back(t1);
                         fw.mtp_warm(t1);  // warm draft KV with accepted t1 (no logits)
                     }
-                    // else: t1 rejected; both caches already aligned at the accepted length
+                    dec_tick();   // one log riga per second (accepted tokens, not draft attempts)
                 }
             } else {
                 // ---- Plain single-token decode ----
@@ -1043,10 +1067,18 @@ int main(int argc, char** argv) {
                     out.push_back(chosen);
                     emit_delta(chosen);
                     if (gen + 1 < max_tokens) { lg = fw.step(chosen); fed.push_back(chosen); }
+                    dec_tick();
                 }
             }
             if (finish == "max_tokens" && cancelled()) finish = "cancelled";
             const double decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_decode0).count();
+            // Rieme il decode: token generated, seconds, tok/s in output (same format as [prefill] done).
+            if (dec_log) {
+                const double tot = decode_ms / 1000.0;
+                fprintf(stderr, "[decode] done %d tok in %.2fs = %.0f tok/s\n",
+                        (int)out.size(), tot, tot > 0 ? (double)(int)out.size() / tot : 0.0);
+                fflush(stderr);
+            }
             if (stream && has_vocab) {
                 // Deltas already flushed per token; send any held-back bytes, then close with the usage line.
                 if (!pending.empty()) send_delta(pending);
