@@ -435,7 +435,13 @@ int main(int argc, char** argv) {
         else if (a == "--dense-on-ram") setenv("Q4_DENSE_ON_RAM", "1", 1); // lae lae pesi densi in host pinned RAM (zero-copy via PCIe) statt VRAM: free VRAM, pay PCIe per access
         else if (a == "--mmap") mmap = true;
         else if (a == "--expert-vram-pct" && i + 1 < argc) evram = atof(argv[++i]);
-        else if (a == "--expert-vram-gb" && i + 1 < argc) evram = atof(argv[++i]);
+        else if (a == "--expert-vram-gb" && i + 1 < argc) {
+            // GB is an ABSOLUTE cap, not a percent: it must NOT go through expert_vram_pct (a value
+            // of 40 would mean 40% of the device). Set the env the forward now reads.
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%s", argv[++i]);
+            setenv("Q4_EXPERT_VRAM_GB", buf, 1);
+        }
         else if (a == "--expert-list" && i + 1 < argc) expert_list = argv[++i];
         else if (a == "--adaptive-conf" && i + 1 < argc) adaptive_conf_path = argv[++i];
     }
@@ -531,7 +537,9 @@ int main(int argc, char** argv) {
         if (const char* e = getenv("Q4_KV_HOST")) adaptive_cfg.auto_kv_placement = (atoi(e) == 0);
         // CLI flags win over the conf file for the engine args parsed above.
         if (evram < 0.0 && adaptive_cfg.expert_vram_pct >= 0.0) evram = adaptive_cfg.expert_vram_pct;
-        if (evram < 0.0 && adaptive_cfg.expert_vram_gb >= 0.0) evram = adaptive_cfg.expert_vram_gb;
+        // GB must NOT be assigned to evram: evram is the expert_vram_pct ctor argument, and a GB
+        // value (e.g. 40) would be read as 40% of the device. The forward reads Q4_EXPERT_VRAM_GB,
+        // already exported above from the conf; keep it on that channel only.
         if (adaptive_cfg.kv_host) kv_host = true;
         if (adaptive_cfg.kv_q8) kv_q8 = true;
         if (adaptive_cfg.mtp_gpu) mtp = true;
@@ -1110,15 +1118,35 @@ int main(int argc, char** argv) {
             if (promote_every > 0 && gpu_full && routed_tokens >= (long long)promote_every) {
                 fprintf(stderr, "[promote] statistiche raccolte su %lld token\n", routed_tokens);
                 routed_tokens = 0;
-                // Build ExpertList: mark all experts with count > 0 as want=1
+                // Build ExpertList: the TOP-N most-used experts per layer, where N is the number
+                // that actually fits the VRAM budget. Marking "count > 0" instead marks EVERY
+                // expert ever touched: after a few thousand tokens that is all 256 (used.q4exp
+                // measured 10210/10240 bits), so the rebalance gets no signal and the greedy-by-id
+                // fill can put COLD experts in VRAM and hot ones in host pinned = pure PCIe cost.
+                const Engine::EngineStats st = fw.stats();
+                const double tot_exp = st.expert_vram_gb + st.expert_pinned_gb;
+                double frac = tot_exp > 0.0 ? st.expert_vram_gb / tot_exp : 0.5;
+                if (frac < 0.0) frac = 0.0;
+                if (frac > 1.0) frac = 1.0;
+                int n_keep = (int)((double)NE * frac);
+                if (n_keep < 1) n_keep = 1;
+                if (n_keep > NE) n_keep = NE;
+                fprintf(stderr, "[promote] keep top-%d/%d experts per layer (VRAM frac=%.2f)\n", n_keep, NE, frac);
+
                 ExpertList elist;
                 elist.n_layer = NL;
                 elist.n_expert = NE;
                 elist.used.assign((size_t)NL, std::vector<uint8_t>((size_t)NE, 0));
-                for (int il = 0; il < NL; ++il)
-                    for (int e = 0; e < NE; ++e)
-                        if (exp_counts[(size_t)il][(size_t)e] > 0)
-                            elist.used[il][e] = 1;
+                for (int il = 0; il < NL; ++il) {
+                    std::vector<int> order((size_t)NE);
+                    for (int e = 0; e < NE; ++e) order[(size_t)e] = e;
+                    const std::vector<int>& cnt = exp_counts[(size_t)il];
+                    std::sort(order.begin(), order.end(), [&](int a, int b) {
+                        if (cnt[a] != cnt[b]) return cnt[a] > cnt[b];
+                        return a < b;
+                    });
+                    for (int j = 0; j < n_keep; ++j) elist.used[il][(size_t)order[(size_t)j]] = 1;
+                }
                 // Write updated used.q4exp
                 if (!expert_list_save(promote_path, elist))
                     fprintf(stderr, "[promote] WARN: cannot write %s\n", promote_path.c_str());

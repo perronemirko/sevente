@@ -172,6 +172,56 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_pct, cons
         I.out_up = I.up(m.out_hc_up);
         I.out_w = I.up(m.output ? m.output : m.tok_embd);
 
+        // --- PREFLIGHT dei memoria: la KV cache + i QSA indexer cache + gli CUDA graph e' allocata
+        // QUI, before the expert budget. Without this the first big cudaMalloc fails and the daemon
+        // dies with "CUDA cudaMalloc: out of memory" (see test_promote.log / repro_run.log with
+        // Q4_CTX=126000/136000): no cause, no remedy. Compute the reservation and refuse the ctx
+        // with an actionable message instead.
+        {
+            size_t f0 = 0, t0 = 0;
+            dfree_info(&f0, &t0);
+            int n_full = 0;
+            for (int il = 0; il < NLm; ++il) if (!h.recr(il)) ++n_full;
+            const size_t ctx_sz = (size_t)max_ctx;
+            size_t kv_dev = 0, idx_dev = 0;
+            if (I.kv_q8) {
+                kv_dev = (size_t)n_full * 2u * ctx_sz * (size_t)I.kv_seg;   // Q8: head_dim+4 byte/seg
+            } else if (!I.kv_host) {
+                kv_dev = (size_t)n_full * 2u * ctx_sz * (size_t)I.kvd * sizeof(float);
+            }
+            if (I.qsa_on && I.idx_dim > 0) {
+                const size_t n_pool_cap = (ctx_sz + (size_t)(I.idx_kpool > 0 ? I.idx_kpool : 1) - 1u) /
+                                          (size_t)(I.idx_kpool > 0 ? I.idx_kpool : 1);
+                idx_dev = (size_t)n_full * (ctx_sz + n_pool_cap) * (size_t)I.idx_dim * sizeof(float);
+            }
+            size_t graph_res = 0;
+            if (I.graph_on) {
+                const char* genv = getenv("Q4_GRAPH_MARGIN_MB");
+                graph_res = (size_t)(genv ? atoi(genv) : 1024) << 20;   // headroom for the graph execs
+            }
+            const size_t need = kv_dev + idx_dev + graph_res;
+            if (need > f0) {
+                std::string msg = "ctx=" + std::to_string(max_ctx) + " does not fit: KV+indexer+graph need ";
+                msg += std::to_string(need / 1048576u) + " MB, only " + std::to_string(f0 / 1048576u) + " MB free. ";
+                // ctx che entra (KV + indexer e' linear in max_ctx; la graph reserva e' costante)
+                const size_t per_tok = (size_t)n_full * 2u *
+                    (size_t)(I.kv_q8 ? I.kv_seg : (int)(I.kvd * sizeof(float)));
+                const size_t per_tok_idx = I.qsa_on && I.idx_dim > 0
+                    ? (size_t)n_full * (size_t)(1 + 1.0 / (double)(I.idx_kpool > 0 ? I.idx_kpool : 1)) *
+                        (size_t)I.idx_dim * sizeof(float)
+                    : 0u;
+                const size_t per_tok_total = per_tok + per_tok_idx;
+                const size_t slack = f0 > graph_res ? f0 - graph_res : 0;
+                size_t fit_ctx = per_tok_total > 0 ? slack / per_tok_total : 0;
+                if (fit_ctx > (size_t)Impl::kBucket) fit_ctx = fit_ctx / (size_t)Impl::kBucket * (size_t)Impl::kBucket;
+                msg += "try: --kv-host (KV in host pinned RAM), or --kv-q8, or ctx<=" + std::to_string(fit_ctx) + ".";
+                throw std::runtime_error(msg);
+            }
+            fprintf(stderr,
+                    "[gpu] preflight OK: KV device=%.2f GB, indexer=%.2f GB, graph reserve=%.2f GB, free=%.2f GB\n",
+                    kv_dev / 1e9, idx_dev / 1e9, graph_res / 1e9, f0 / 1e9);
+        }
+
         // --- stati e scratch
         I.st_conv.assign(NLm, nullptr);
         I.st_ssm.assign(NLm, nullptr);
@@ -277,11 +327,27 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_pct, cons
         // PCT semantics: expert_vram_pct = percent of TOTAL device VRAM for the experts.
         // The share is then capped by free VRAM minus margin (same margin as the auto path),
         // so an over-request is safe and never OOMs.
-        const bool pct_mode = expert_vram_pct >= 0.0;
+        bool explicit_share = expert_vram_pct >= 0.0;
         size_t share = 0;
-        if (pct_mode) {
+        if (explicit_share) {
             double p = expert_vram_pct > 100.0 ? 100.0 : expert_vram_pct;
             share = (size_t)((double)t * p / 100.0);
+        }
+        // Q4_EXPERT_VRAM_GB: absolute cap in GB for the expert share. It was a DEAD KNOB: the daemon
+        // sets it (tools/q4_serve.cpp) and the adaptive config parses it, but no getenv existed in
+        // either forward, so test_promote.sh --expert-vram-gb 40 was silently ignored. Honour it now:
+        // the GB cap wins over the percent (it is the more explicit request), and both are still
+        // clamped by the free-minus-margin below, so an over-request never OOMs.
+        {
+            const char* genv = getenv("Q4_EXPERT_VRAM_GB");
+            if (genv) {
+                const double gb = atof(genv);
+                if (gb >= 0.0) {
+                    const size_t cap = (size_t)(gb * 1048576.0);
+                    share = explicit_share ? (share > cap ? cap : share) : cap;
+                    explicit_share = true;
+                }
+            }
         }
         {
             // margine lasciato libero DOPO gli esperti (contesto, moduli, display); override: Q4_VRAM_MARGIN_MB
@@ -296,7 +362,7 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_pct, cons
                 if (margin < gm) margin = gm;
             }
             size_t avail = f > margin ? f - margin : 0;
-            budget = pct_mode ? (share < avail ? share : avail) : avail;
+            budget = explicit_share ? (share < avail ? share : avail) : avail;
         }
         // If a calibration list is given, promote in VRAM ONLY the experts actually used; the rest
         // stay in host pinned (zero-copy via PCIe). Without a list, want = all (layer fallback).
@@ -488,11 +554,25 @@ void GpuForward::rebalance_experts(const ExpertList& elist, const std::vector<st
     f += I.exp_dev_bytes;
     rebalance_report_("prima");
     // PCT semantics: percent of TOTAL device VRAM for the experts, capped by free-minus-margin.
-    const bool pct_mode = I.expert_vram_pct >= 0.0;
+    // Must match the constructor formula EXACTLY, otherwise the first rebalance moves experts that
+    // the ctor would never have promoted (and demotes ones it did).
+    bool explicit_share = I.expert_vram_pct >= 0.0;
     size_t share = 0;
-    if (pct_mode) {
+    if (explicit_share) {
         double p = I.expert_vram_pct > 100.0 ? 100.0 : I.expert_vram_pct;
         share = (size_t)((double)t * p / 100.0);
+    }
+    {
+        // Q4_EXPERT_VRAM_GB: same absolute cap as the ctor (the GB cap wins over the percent).
+        const char* genv2 = getenv("Q4_EXPERT_VRAM_GB");
+        if (genv2) {
+            const double gb = atof(genv2);
+            if (gb >= 0.0) {
+                const size_t cap = (size_t)(gb * 1048576.0);
+                share = explicit_share ? (share > cap ? cap : share) : cap;
+                explicit_share = true;
+            }
+        }
     }
     {
         const char* env = getenv("Q4_VRAM_MARGIN_MB");
@@ -503,7 +583,7 @@ void GpuForward::rebalance_experts(const ExpertList& elist, const std::vector<st
             if (margin < gm) margin = gm;
         }
         size_t avail = f > margin ? f - margin : 0;
-        budget = pct_mode ? (share < avail ? share : avail) : avail;
+        budget = explicit_share ? (share < avail ? share : avail) : avail;
     }
     // subtract non-expert device usage already accounted (dense weights, states, etc.)
     // The constructor budget was computed BEFORE expert allocation, so we use the same formula.

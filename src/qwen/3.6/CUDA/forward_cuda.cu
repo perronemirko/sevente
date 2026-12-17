@@ -728,17 +728,30 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct
             // PCT semantics: expert_vram_pct = percent of TOTAL device VRAM for the experts.
             // The share is then capped by free VRAM minus margin (same margin as the auto path),
             // so an over-request is safe and never OOMs.
-            const bool pct_mode = I.expert_vram_pct >= 0.0;
+            bool explicit_share = I.expert_vram_pct >= 0.0;
             size_t share = 0;
-            if (pct_mode) {
+            if (explicit_share) {
                 double p = I.expert_vram_pct > 100.0 ? 100.0 : I.expert_vram_pct;
                 share = (size_t)((double)t * p / 100.0);
+            }
+            {
+                // Q4_EXPERT_VRAM_GB: absolute cap in GB, same semantics as the q4 forward. Without
+                // this the knob is dead on q36 too (only Q4_EXPERT_VRAM_PCT was ever read).
+                const char* genv = getenv("Q4_EXPERT_VRAM_GB");
+                if (genv) {
+                    const double gb = atof(genv);
+                    if (gb >= 0.0) {
+                        const size_t cap = (size_t)(gb * 1048576.0);
+                        share = explicit_share ? (share > cap ? cap : share) : cap;
+                        explicit_share = true;
+                    }
+                }
             }
             // margine lasciato libero DOPO gli esperti (contesto, moduli, display); override: Q4_VRAM_MARGIN_MB
             const char* env = getenv("Q4_VRAM_MARGIN_MB");
             const size_t margin = (size_t)(env ? atoi(env) : 256) << 20;
             const size_t avail = f > margin ? f - margin : 0;
-            budget = pct_mode ? (share < avail ? share : avail) : avail;
+            budget = explicit_share ? (share < avail ? share : avail) : avail;
         }
         // If a calibration list is given, promote in VRAM ONLY the experts actually used; the rest
         // stay in host pinned (zero-copy via PCIe). Without a list, want = all (layer fallback).
