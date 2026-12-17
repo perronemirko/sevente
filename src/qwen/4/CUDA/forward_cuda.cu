@@ -195,9 +195,17 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_pct, cons
                 idx_dev = (size_t)n_full * (ctx_sz + n_pool_cap) * (size_t)I.idx_dim * sizeof(float);
             }
             size_t graph_res = 0;
+            const int n_bucket = I.graph_on ? (max_ctx / Impl::kBucket + 1) : 0;
             if (I.graph_on) {
+                // One cudaGraphExec_t per 256-position bucket: at ctx 136000 that is 532 graphs.
+                // Q4_GRAPH_MARGIN_MB is a FIXED headroom, so it under-reserves at large ctx.
+                // Q4_GRAPH_PER_BUCKET_MB = headroom PER graph (default 2): the honest model.
                 const char* genv = getenv("Q4_GRAPH_MARGIN_MB");
-                graph_res = (size_t)(genv ? atoi(genv) : 1024) << 20;   // headroom for the graph execs
+                const char* penv = getenv("Q4_GRAPH_PER_BUCKET_MB");
+                const size_t per_b = (size_t)(penv ? atoi(penv) : 2) << 20;
+                const size_t by_bucket = (size_t)n_bucket * per_b;
+                const size_t by_margin = (size_t)(genv ? atoi(genv) : 1024) << 20;
+                graph_res = by_bucket > by_margin ? by_bucket : by_margin;
             }
             const size_t need = kv_dev + idx_dev + graph_res;
             if (need > f0) {
