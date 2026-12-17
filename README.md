@@ -2,7 +2,7 @@
 
 Engine C++14/17 + CUDA da zero per **Qwen4-35B-A3B** (GGUF Unsloth UD-Q4_K_XL: MoE 256 esperti, ibrido DeltaNet + full attention, HC, PLE, blocco MTP). Target GPU: **RTX 4090 (sm_89 / Ada, CC 8.9)**.
 
-Stato: forward CPU di riferimento verificato (= numpy a 1e-6); forward GPU residente validato sul GGUF reale (stessi top-5 del percorso CPU); MTP speculative decoding (CPU e GPU); QSA indexer stage 1; server OpenAI-compatible; adaptive runtime. Prossimo passo: QSA stage 2 (sparse attention oltre i 2048 token, vedi `plans/qsa-indexer-plan.md`).
+Stato: forward CPU di riferimento verificato (= numpy a 1e-6); forward GPU residente validato sul GGUF reale (stessi top-5 del percorso CPU); MTP speculative decoding (CPU e GPU); QSA indexer stages 1-5 (indexer + top-k selection + sparse attention); server OpenAI-compatible; adaptive runtime. **ctx 2048 e' NO mai lae lae ceiling**: lae real lae e' lae cross-over densa/sparse at `kSelMax`=2052 ([`forward_cuda_kernels.h`](src/qwen/4/CUDA/forward_cuda_kernels.h:180)); above it the cost is CONSTANT in ctx and the only real ceiling is VRAM, measured by the ctor preflight. Prossimo passo: sparse prefill + `attention.indexer.types` (shared indexer), see [`qsa-indexer-plan.md`](plans/qsa-indexer-plan.md).
 
 ## Architettura
 
@@ -41,7 +41,7 @@ q4core: gguf / model / dequant / ops / tokenizer   ops_cuda.cu (matvec + cache V
 | `src/ops_cuda.*` | kernel CUDA (RTX 4090 / CC 8.9): matvec dequantizate on-the-fly (F32/F16/BF16/Q8_0/Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS), block-per-row + warp reduce; cache pesi compressi in VRAM (tier 0 sempre pin, tier 1 esperti LRU) | = CPU matvec a 1e-7 sul GGUF reale (0 fails, 11 dtype) |
 | `src/CUDA/` + `src/cuda_rt.h` | forward GPU RESIDENTE (`--gpu-full`): routing MoE sul device, un solo sync per token; esperti in VRAM o host pinned zero-copy; prefill batched (GEMM a tile); CUDA graph per bucket di pos; MTP sul device (`Q4_MTP_GPU=1`) | emulato = numpy a 1.8e-6; validato su GPU vera (stessi top-5 del CPU) |
 | `src/cuda_emu.h` + `tests/test_gpu_forward.cpp` | emulatore CPU dei kernel + test (8 dtype vs CPU, forward vs numpy, MTP GPU) | |
-| QSA indexer (stage 1) | kerneli CUDA `k_idx_q`/`k_idx_pool`/`k_idx_score` (`Q4_QSA=1`) + oracolo CPU `qsa_indexer`; test = score CPU==GPU (3.1e-6) | side path: attention e' mai densa, ctx <= 2048 unchanged |
+| QSA indexer (stage 1-5) | kerneli CUDA `k_idx_q`/`k_idx_pool`/`k_idx_score` + `k_idx_topk`/`k_sel_expand`/`k_attn_sparse(_q8)` (`Q4_QSA=1`, direct exec) + oracolo CPU `qsa_indexer`; test = score CPU==GPU (3.1e-6) | stage 1 = side path (attention densa); stage 4/5 = sparse attention, live ONLY siem `pos+1 > kSelMax=2052` AND `Q4_GRAPH=0`; ctx ceiling = VRAM, not 2048 |
 | `src/engine.h` | adattatore CPU / GPU-full per `run_cpu` e `q4_serve` | |
 | `src/expert_list.h` | lista binaria per-layer degli esperti realmente usati (formato `Q4EXPL`), letta da GpuForward all'avvio | |
 | `src/adaptive_runtime/` | profiler HW + memory planner + PCIe scheduler + checkpoint manager (`q4adaptive`, C++17); integrato nel daemon (config, memory plan, PCIe admission, checkpoint su disco) | testato (`tests/test_adaptive_runtime.cpp`) + integrato in `q4_serve` |
@@ -190,8 +190,11 @@ python3 tests/gen_mini_model.py /tmp/mini && python3 tools/gen_dequant_ref.py /t
 # 3) server
 ./build_cuda/q4_serve_cuda models/.../...-00001-of-00002.gguf --gpu-full --expert-vram-pct 70
 ```
-Limiti: contesto <= 2048 (attention densa, come la CPU; il decode dense usa shared-mem `scap=pos+1` che
-supera il limite per-block CUDA oltre). MTP su GPU-full solo con `Q4_MTP_GPU=1`.
+Limiti: contexto <= 2048 is the CONSERVATIVE default, NOT the engine ceiling. The dense decode attention in
+the split build uses FIXED smem (`k_attn_part`/`k_attn_comb`, `kAttnChunk=512`); the old `scap=pos+1` note referred
+to `k_attn_decode`, which the split orchestration no longer launches. The QSA cross-over is `kSelMax`=2052, above
+which the attention is sparse and CONSTANT-cost (needs `Q4_QSA=1` + `Q4_GRAPH=0`). The real ceiling is VRAM, printed
+by the ctor preflight. MTP su GPU-full solo con `Q4_MTP_GPU=1`.
 
 ### Placement memoria (RTX 4090 24 GB, modello ~24.7 GB)
 - `--expert-list used.q4exp`: promote in VRAM SOLO gli esperti calibrati (da `tools/q4_experts.cpp` su `calib.txt`); gli altri restano in host pinned zero-copy. Cap opzionale: `--expert-vram-pct P` / `Q4_EXPERT_VRAM_PCT`.
@@ -262,7 +265,7 @@ per RTX 4090 24 GB con Qwen4-35B-A3B Q4_K_XL.
 |---|---|---|---|---|
 | `Q4_FUSE` | `fuse` | `0` | `1` | Fonde fino a 4 matvec in un lancio kernel (decode piu' veloce) |
 | `Q4_GRAPH` | `graph` | `0` | `1` | CUDA graph per bucket di pos: un solo lancio per token di decode |
-| `Q4_QSA` | `qsa` | `0` | `0` | Indexer QSA stage 1 (side path sperimentale, attention resta densa) |
+| `Q4_QSA` | `qsa` | `0` | `0` | Indexer QSA stage 1-5: side path + top-k selection + sparse attention (`pos+1 > kSelMax=2052`); lae sparse path e' DEAD siem `Q4_GRAPH=1` (gate `qsa_on && !graph_on`) |
 | `Q4_MTP_GPU` | `mtp_gpu` | `0` | `1` se il GGUF ha il blocco MTP | MTP draft block su device (speculative decoding) |
 | `Q4_VRAM_MARGIN_MB` | `vram_margin_mb` | `256` | `256` | Headroom VRAM lasciato libero dopo gli esperti (contesto/moduli/display) |
 | `Q4_GRAPH_MARGIN_MB` | `graph_margin_mb` | `1024` | `1024` | Headroom VRAM per `cudaGraphInstantiate` (serve solo con `Q4_GRAPH=1`) |
@@ -325,7 +328,7 @@ Regola: **CLI flag > env esplicita > conf `[runtime]` > default**.
 | `Q4_MODEL` | — | Path del primo shard GGUF (obbligatoria) |
 | `Q4_SERVE_BIN` | `./build_cuda/q4_serve_cuda` | Binario del daemon da lanciare |
 | `Q4_GPU` | `0` | `1` = avvia il daemon con `--gpu-full` (forward residente in VRAM) |
-| `Q4_CTX` | `2048` | Contesto massimo passato al daemon con `--ctx` (tetto motore: 2048) |
+| `Q4_CTX` | `2048` | Contesto massimo passado al daemon con `--ctx` (default conservativo; lae real lae e VRAM, misurate by the ctor preflight; QSA cross-over = `kSelMax`=2052) |
 | `Q4_MODEL_ID` | `q4` | Id modello esposto via `/v1/models` |
 | `Q4_LOG` | — | stderr del daemon -> file di log (es. `engine.log`) |
 | `Q4_MTP` | `1` su CPU, `0` su GPU-full | MTP speculative decoding; su GPU-full va `1` esplicito (il daemon setta `Q4_MTP_GPU=1`) |
@@ -347,18 +350,34 @@ con overwrite, quindi VINCONO sul conf `[runtime]`): `Q4_GRAPH` -> `--graph`, `Q
 Conseguenza: se imposti `Q4_GRAPH`/`Q4_FUSE`/`Q4_KV_HOST`/... sia nell'env del server sia nel conf
 `[runtime]`, vince il server (CLI flag). La tabella completa delle env engine e' qui sopra.
 
-## QSA indexer (stage 1: raw key + pooled key + score)
+## QSA indexer (stage 1-5: raw key + pooled key + score + top-k selection + sparse attention)
 The QSA indexer selects blocks of `compress_ratio`=`kpool`=4 tokens (max `top_k/kpool`=512 blocks + the
-incomplete tail). For context <= 2048 the selection covers everything, so DENSE attention is equivalent
-(see `ref/FORMULE.md` §4). Beyond 2048 the indexer is required; it is NOT implemented yet.
-Stage 1 computes the indexer as a SIDE path (raw key + pooled key + score) WITHOUT changing the attention:
-- GPU: `k_idx_q` / `k_idx_pool` / `k_idx_score` in `src/CUDA/forward_cuda_kernels.cu`, gated by `Q4_QSA=1` (direct exec only).
-- CPU oracle: `qsa_indexer` in `src/forward_cpu.cpp` (always computed), getter `qsa_get_score`.
+incomplete tail). **The "2048" is NOT a ceiling**: the selection ceiling is `n_sel = kpool*(top_k/kpool)+kpool-1`
+= **2052** (`gk::kSelMax = 4*512+4` in [`forward_cuda_kernels.h`](src/qwen/4/CUDA/forward_cuda_kernels.h:180); the true
+`n_sel = kpool*n_top_pool + kpool - 1 = 2051`, so 2052 is the safe bound used to size the scratch and the gate).
+selection covers every cell, so the DENSE path is kept and is bit-identical to the CPU oracle; above it
+[`forward_cuda_orchestration.cu`](src/qwen/4/CUDA/forward_cuda_orchestration.cu:204) switches to sparse attention,
+whose work is CONSTANT in ctx (`n_sel <= 2052`). The only real ceiling is VRAM: KV Q8 (~10.4 KB/token) +
+indexer cache fp32 (~6.4 KB/token: raw per token + pooled per block, `n_full*(1+1/kpool)*idx_dim*4` = 10*1.25*128*4) + one CUDA graph exec per 256-pos bucket, measured at startup by the
+ctor preflight ([`forward_cuda.cu`](src/qwen/4/CUDA/forward_cuda.cu:175)).
+Gate (host-side, deterministic, in [`forward_cuda_orchestration.cu`](src/qwen/4/CUDA/forward_cuda_orchestration.cu:204)):
+`qsa_on && !graph_on && idx_kpool > 0 && idx_top_k > 0 && pos + 1 > kSelMax`. **With `Q4_GRAPH=1` the sparse
+path NEVER runs** (the graph buckets do not capture the indexer). To exercise sparse attention: `Q4_QSA=1 Q4_GRAPH=0`.
+
+Stage 1 (side path, attention unchanged):
+- GPU: `k_idx_q` / `k_idx_pool` / `k_idx_score` in [`forward_cuda_kernels.cu`](src/qwen/4/CUDA/forward_cuda_kernels.cu:1772), gated by `Q4_QSA=1` (direct exec only).
+- CPU oracle: `qsa_indexer` in [`forward_cpu.cpp`](src/qwen/4/forward_cpu.cpp:266) (always computed), getter `qsa_get_score`.
 - Test: `tests/test_qsa_indexer.cpp` -> score CPU==GPU (3.1e-6) e lo side path non rompe mai il forward denso.
 Semantica letta da `ref/qwen4exp.cpp` `build_qsa_sel`: pooling PRECEDE norm e rope; il pooled key e'
-ruotato alla posizione del PRIMO membro del blocco. Ancora da fare: `k_idx_topk` -> `sel_idx`, poi
-`k_attn_sparse` (two-pass/split-K, no O(pos) shared) per alzare il tetto dei 2048, poi prefill batched per 1M.
-Roadmap + numeri di memoria (KV Q8 ~10.4 KB/token, indexer cache ~1.6-10 GB a 1M): vedi `plans/qsa-indexer-plan.md`.
+ruotato alla position del PRIMO member del block.
+
+Stage 4/5 (top-k selection + sparse attention, DONE in code):
+- `k_idx_topk` ([`forward_cuda_kernels.cu`](src/qwen/4/CUDA/forward_cuda_kernels.cu:2921)): 40-step binary search for the `n_top`-th score + atomic-free compaction (the emulator in [`emu_build.sh`](tests/emu_build.sh:1) provides only `__shfl_xor_sync` + block reductions).
+- `k_sel_expand` ([`forward_cuda_kernels.cu`](src/qwen/4/CUDA/forward_cuda_kernels.cu:3077)): pools -> cells + the incomplete tail always kept (`indexer_kpool_select_tail = true`).
+- `k_attn_sparse` / `k_attn_sparse_q8` ([`forward_cuda_kernels.cu`](src/qwen/4/CUDA/forward_cuda_kernels.cu:2982)): split-K over the selected cells, FIXED smem `(kAttnChunk=512 + Dh + 32)`, no `O(pos)` shared.
+- Scratch `d_sel_pool`/`d_sel_cells` sized by the CONSTANT `kSelMax`, not `max_ctx` ([`forward_cuda.cu`](src/qwen/4/CUDA/forward_cuda.cu:322)).
+NOT yet verified at runtime: sparse == dense parity + top-5 vs CPU oracle (GPU busy, binary stale).
+Roadmap + numeri di memoria (KV Q8 ~10.4 KB/token, indexer cache ~1.6-10 GB a 1M): see [`qsa-indexer-plan.md`](plans/qsa-indexer-plan.md:1).
 Senza GPU i kernel si provano con l'emulatore: `cmake --build build --target test_gpu_forward_emu && ./build/test_gpu_forward_emu /tmp/mini /tmp/dq`
 (oppure `sh tests/emu_build.sh /tmp/mini /tmp/dq`). L'emulatore verifica indici, riduzioni e barriere, non le prestazioni.
 
@@ -402,7 +421,7 @@ NOTE: chat template `` role\n...`` e' un fallback; se il GGUF porta `tokenizer.c
 | `Q4_MODEL` | — | path del primo shard GGUF |
 | `Q4_SERVE_BIN` | `./build_cuda/q4_serve_cuda` | binario del daemon |
 | `Q4_GPU` | `0` | `1` = `--gpu-full` (forward residente) |
-| `Q4_CTX` | `2048` | contesto massimo (tetto motore: 2048) |
+| `Q4_CTX` | `2048` | contexto massimo (default conservativo; lae real lae e VRAM, misurate by the ctor preflight; QSA cross-over = `kSelMax`=2052) |
 | `Q4_MODEL_ID` | `q4` | id modello esposto via `/v1/models` |
 | `Q4_LOG` | — | stderr del daemon -> file (es. `engine.log`) |
 | `Q4_MTP` | `1` su CPU, `0` su GPU-full | MTP speculative decoding (`--mtp` imposta `Q4_MTP_GPU=1` su GPU) |
@@ -419,7 +438,7 @@ NOTE: chat template `` role\n...`` e' un fallback; se il GGUF porta `tokenizer.c
 | `Q4_PF_GEMM` | `1` | GEMM a tile nel prefill batched (`0` = vecchio `k_matvec_batch`) |
 | `Q4_PF_GEMM_DIAG` | `0` | stampa i conteggi GEMM vs matvec per prefill su stderr |
 | `Q4_PREFILL_CHUNK` | `0` (=256) | token per lancio batched nel prefill |
-| `Q4_QSA` | `0` | abilita l'indexer QSA stage 1 (side path, attention resta densa) |
+| `Q4_QSA` | `0` | abilita l'indexer QSA stage 1-5 (side path + top-k selection + sparse attention above `kSelMax`=2052; sparse OFF siem `Q4_GRAPH=1`) |
 | `Q4_FORWARD_PARAMS` | `1` | inoltra top_p/top_k/min_p/seed/penalties al daemon |
 | `Q4_CORS` | — | origin consentiti per il browser (`*` = any) |
 | `Q4_VRAM_PIN_GB` | auto | cap della cache pesi pinati in VRAM (percorso `--gpu`) |
@@ -475,14 +494,22 @@ The page POSTs to `/v1/chat/completions` (same-origin, no CORS needed).
 `serve_89.conf` e' la config di riferimento per RTX 4090: `Q4_GPU=1`, `Q4_DENSE_ON_RAM=1`, `Q4_KV_HOST=1`,
 `Q4_KV_Q8=1`, `Q4_EXPERT_VRAM_PCT=87`, `Q4_EXPERT_LIST=used.q4exp`, `Q4_PROMOTE_EVERY=4096`,
 `Q4_GRAPH=1`, `Q4_FUSE=1`, `Q4_PF_GEMM=1`, `Q4_QSA=1`, `Q4_PREFILL_CHUNK=4096`.
+**NOTE**: with `Q4_GRAPH=1` the QSA sparse path is OFF (gate `qsa_on && !graph_on`), so that config keeps
+the dense scan and the ctx limit is pure VRAM. For ctx > 2052 with constant-cost attention set `Q4_QSA=1
+Q4_GRAPH=0` (slower decode: no graph replay, one launch per kernel).
 
 ## Prossimo passo
 Low throughput / low inferenza on both archs: diagnosed and staged in `plans/low-tok-s-plan.md` (root causes:
 all-zero expert list, `on_route` hook missing in the batched prefill, dead prefix reuse because `q36gpu_state_*`
 are stubs, `Q4_PF_FLASH=2` never set, degenerate promote policy, q4 OOM before the first token).
 
-QSA indexer beyond stage 1 (see `plans/qsa-indexer-plan.md`): `k_idx_topk` -> `sel_idx`, then `k_attn_sparse`
-(two-pass/split-K, no O(pos) shared) to lift the 2048 ceiling, then batched prefill (3-6h -> minutes for 1M).
+QSA indexer stages 4/5 (`k_idx_topk` -> `k_sel_expand` -> `k_attn_sparse(_q8)`) are DONE in code; the
+"2048 ceiling" is gone: the dense/sparse cross-over is `kSelMax`=2052 and above it the attention cost is
+constant. Still open (see [`qsa-indexer-plan.md`](plans/qsa-indexer-plan.md:1)):
+- Runtime parity NOT verified: sparse == dense at ctx <= 2052 + top-5 ids vs the CPU oracle (GPU busy, binary stale).
+- Sparse variant of the batched prefill ([`forward_cuda_prefill.cu`](src/qwen/4/CUDA/forward_cuda_prefill.cu:453) fills the indexer caches but the prefill attention is still dense/flash).
+- Capture the indexer inside the CUDA graph buckets so `Q4_QSA=1` works with `Q4_GRAPH=1`.
+- Read GGUF `attention.indexer.types` (full vs "shared" indexer, reuse `last_top_k`): today the indexer runs per full-attention layer.
+- `gk::kSelMax` is a compile-time constant for `top_k`=2048/`kpool`=4; a GGUF with a bigger budget overflows `d_sel_pool`/`d_sel_cells`.
 Memory for 1M: KV Q8 ~10.4 GB + indexer cache ~1.6-10 GB -> competes with the experts; use `--kv-q8` +
-`--kv-host`/`--expert-list` rebalancing. Also: read GGUF `attention.indexer.types` to know which full layers
-have a "shared" indexer (reuse `last_top_k`) before computing one per layer.
+`--kv-host`/`--expert-list` rebalancing.

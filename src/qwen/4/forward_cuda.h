@@ -6,7 +6,9 @@
 // forward_cuda.h - forward GPU RESIDENTE (un token alla volta, come CpuForward): attivazioni, stati DeltaNet,
 // KV cache e routing MoE restano sul device; l'unico sync per token e' la copia dei logits. I pesi non-esperti stanno
 // in VRAM; gli esperti dei primi N layer in VRAM, gli altri in memoria host pinned+mappata letta via PCIe (zero-copy).
-// Stessa interfaccia di CpuForward (senza MTP). Contesto <= 2048 (attention densa, come CpuForward).
+// Stessa interfaccia di CpuForward (senza MTP). Default contexto 2048 = CONSERVATIVE, NOT a kernel limit:
+// the dense decode smem is FIXED (k_attn_part/k_attn_comb); the QSA cross-over is kSelMax=2052 (above it
+// the attention is sparse, constant-cost, gated by Q4_QSA=1 + Q4_GRAPH=0). Real ceiling = VRAM, see the ctor preflight.
 #pragma once
 #include <cstdint>
 #include <functional>

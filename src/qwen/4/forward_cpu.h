@@ -5,7 +5,10 @@
 //
 // forward_cpu.h - forward FP32 di riferimento, un token alla volta (prefill e decode uguali).
 // Formule: ref/FORMULE.md (lette da llama.cpp qwen4exp.cpp). Non ottimizzato: serve da oracolo per i kernel CUDA.
-// Limite: contesto <= 2048 token, dove la selezione QSA dell'indexer copre tutti i blocchi (attention densa).
+// Limite: contexto under 2052 token (kSelMax = kpool*(top_k/kpool)+kpool-1 = 4*512+4), where the QSA indexer
+// selection covers every cell, so the DENSE attention here is exact. Above it the reference switches to
+// sparse attention (GPU stage 4/5: k_idx_topk/k_sel_expand/k_attn_sparse); the CPU oracle stays dense and
+// keeps the QSA score path (side path) for any ctx.
 #pragma once
 #include <functional>
 #include <vector>

@@ -13,10 +13,14 @@
 #   cudaMemcpyAsync). Fastest load; bypasses the expert-list/budget logic (all experts resident).
 #   default prompt = "The capital of France is", n=16, ctx=2048.
 #   MODEL detection: auto-detects qwen4exp vs qwen35moe from GGUF header.
-#   Qwen4 (qwen4exp): ctx <= 2048 by default. NOT a kernel limit: the decode attention
-#   smem is fixed (k_attn_part/k_attn_comb). The ceiling is VRAM (KV Q8 + QSA indexer
-#   cache + one CUDA graph per 256-pos bucket); the engine preflight prints the real
-#   maximum for the current config.
+#   Qwen4 (qwen4exp): ctx <= 2048 by default. NOT a kernel limit and NOT the QSA threshold:
+#   the QSA "2048" is the selection ceiling kSelMax = kpool*(top_k/kpool)+kpool-1 = 2052, and
+#   stages 4/5 (k_idx_topk / k_sel_expand / k_attn_sparse) exist: above 2052 the attention
+#   switches to a CONSTANT-cost sparse scan. The decode attention smem is fixed
+#   (k_attn_part/k_attn_comb, kAttnChunk=512): no O(pos) shared. The ceiling is VRAM (KV Q8 +
+#   QSA indexer cache + one CUDA graph per 256-pos bucket); the engine preflight prints the
+#   real maximum. CAVEAT: the sparse path needs qsa_on && !graph_on, so with Q4_GRAPH=1 it
+#   never runs and the dense O(pos) scan is the cost at long ctx.
 #   Qwen3.6 (qwen35moe): supports larger ctx (e.g. 136000).
 set -u
 
@@ -167,8 +171,10 @@ if [ "$CTX" -gt "$MAXCTX" ]; then
   echo "WARN: ctx=$CTX exceeds the $MODEL_TYPE ceiling ($MAXCTX)."
   if [ "$MODEL_TYPE" = "qwen4" ]; then
     echo "      the decode attention smem is FIXED (k_attn_part/k_attn_comb, kAttnChunk=512):"
-    echo "      the limit is VRAM (KV Q8 + QSA indexer cache + one CUDA graph per 256-pos"
-    echo "      bucket). The engine preflight prints the real ceiling; clamping to $MAXCTX."
+    echo "      the QSA threshold is kSelMax=2052, above which the attention is sparse and"
+    echo "      CONSTANT-cost (needs Q4_QSA=1 + Q4_GRAPH=0); the limit is VRAM (KV Q8 + QSA"
+    echo "      indexer cache + one CUDA graph per 256-pos bucket). The engine preflight prints"
+    echo "      the real ceiling; clamping to $MAXCTX."
   else
     echo "      Qwen3.6 supports larger ctx, but engine may have practical limits. Clamping to $MAXCTX."
   fi

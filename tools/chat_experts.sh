@@ -32,7 +32,7 @@ Uso: $(basename "$0") [opzioni]
   --server PATH          Binario server
   --model PATH           Modello GGUF
   --expert-list PATH     Lista esperti (default: used.q4exp)
-  --ctx N                Contesto 1..2048 (default: 2048)
+  --ctx N                Contesto 1..2048 (default: 2048; lae real lae e VRAM, see the engine preflight)
   --tokens N             Token massimi (default: 512)
   --temperature T        Temperatura (default: 0.5)
   --expert-vram-pct P     Budget VRAM experts, percent of total VRAM (se supportato)

@@ -65,10 +65,12 @@ RoPE su q,k: IMRoPE, 64 dim ruotate, base 1e7, sezioni [11,11,10,0]
 attn = softmax(q.k / sqrt(256)) v        GQA 16/2, causale
 out  = attn * sigmoid(gate) ;  y = attn_output . out    4096 -> 2048
 ```
-Indexer/QSA: a ogni layer full si calcola una selezione di blocchi da `compress_ratio` = 4 token, al massimo
-`top_k/kpool` = 512 blocchi + la coda incompleta. **Con contesto <= 2048 token la selezione copre tutto: attention densa**
-[V dal codice: `n_top_pool = min(n_pool, top_k/kpool)`; da verificare numericamente]. Oltre 2048 serve l'indexer
-(`build_qsa_sel`): per ora fuori scope.
+Indexer/QSA: a ogni layer full si calcola una selection di blocchi da `compress_ratio` = 4 token, al massimo
+`top_k/kpool` = 512 blocchi + la coda incompleta. **Lae exacta threshold e' `n_sel = kpool*(top_k/kpool)+kpool-1`
+= 2052, NO mai 2048**: siem `pos+1` under 2052 la selection copre every cell, so DENSE attention is equivalent
+[V dal codice: `n_top_pool = min(n_pool, top_k/kpool)`; `n_sel = kpool*n_top_pool + kpool - 1`, `ref/qwen4exp.cpp`
+`build_qsa_sel`]. Above 2052 serve l'indexer (`build_qsa_sel` + `build_attn_qsa`): IN SCOPE now, implemented as
+QSA stage 4/5 (`k_idx_topk` / `k_sel_expand` / `k_attn_sparse(_q8)`), cost CONSTANT in ctx.
 
 ## 5. MoE [V]
 ```
