@@ -95,6 +95,9 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_pct, cons
             I.qsa_on = eq && atoi(eq) != 0;
             const char* ed = getenv("Q4_DENSE_ON_RAM");
             I.dense_on_ram = ed && atoi(ed) != 0;
+            const char* ed2 = getenv("Q4_DECODE_STAGE");
+            I.dec_stage = ed2 && atoi(ed2) != 0;   // default off: at T=1 the DMA of ALL host experts
+                                                   // costs more than the zero-copy read of the K selected
             if (I.fuse || I.graph_on || I.qsa_on || I.dense_on_ram)
                 fprintf(stderr, "[gpu] Q4_FUSE=%d Q4_GRAPH=%d Q4_QSA=%d Q4_DENSE_ON_RAM=%d\n",
                         (int)I.fuse, (int)I.graph_on, (int)I.qsa_on, (int)I.dense_on_ram);

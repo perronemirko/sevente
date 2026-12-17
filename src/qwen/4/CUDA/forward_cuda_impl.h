@@ -120,6 +120,7 @@ struct GpuForward::Impl {
     // opzioni (variabili d'ambiente, lette nel costruttore): Q4_FUSE=1 matvec fuse; Q4_GRAPH=1 CUDA graph per bucket di pos.
     // Con Q4_GRAPH nell'emulatore non c'e' cattura: si esegue lo stesso codice (pos da memoria, shared a bucket) in modo diretto.
     bool fuse = false, graph_on = false;
+    bool dec_stage = false;   // Q4_DECODE_STAGE=1: staging DMA dei expert host nel decode (default off)
     int* d_pos = nullptr;     // posizione corrente sul device (usata solo con graph_on)
     int scap = 0;             // capacita' (in float) della parte "score" della shared di k_attn_decode
     static constexpr int kBucket = 256;
