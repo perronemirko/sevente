@@ -1945,6 +1945,50 @@ __global__ void k_mtp_cat(const float* en, const float* hn, float* out, int E, i
     out[i] = j < E ? en[j] : hn[(size_t)s * E + (j - E)];
 }
 
+// MTP fusion: rmsnorm(enorm) + rmsnorm(hnorm) + concat in un solo kernel.
+// Riduce 3 lanci (2 rmsnorm + 1 cat) a 1, migliorando la latenza per MTP draft.
+// emb: [E] embedding token, enorm: [E] norm weight, tres: [HC] trunk residual, hnorm: [HC] norm weight
+// en_out: [E] output rmsnorm(emb), hn_out: [HC] output rmsnorm(tres), cat_out: [hc * 2E] concatenazione
+__global__ void k_mtp_norm_cat(const float* emb, const float* enorm, const float* tres, const float* hnorm,
+                                float* en_out, float* hn_out, float* cat_out, int E, int HC, int hc, float eps) {
+    // Fase 1: rmsnorm su emb -> en_out (E elementi)
+    // Fase 2: rmsnorm su tres -> hn_out (HC elementi)
+    // Fase 3: concat [en_out ; hn_out[s]] per ogni stream s -> cat_out
+    // Usiamo shared memory per le riduzioni (macro Q4_DYN_SMEM per compatibilità emulatore)
+    Q4_DYN_SMEM(float, sh);
+    
+    const int tid = threadIdx.x;
+    const int bid = blockIdx.x;
+    
+    // Fase 1: rmsnorm emb (un solo blocco, E elementi)
+    if (bid == 0) {
+        float ss = 0.0f;
+        for (int i = tid; i < E; i += blockDim.x) ss += emb[i] * emb[i];
+        ss = block_sum(ss, sh);
+        const float inv = 1.0f / sqrtf(ss / (float)E + eps);
+        for (int i = tid; i < E; i += blockDim.x)
+            en_out[i] = emb[i] * inv * enorm[i];
+    }
+    
+    // Fase 2: rmsnorm tres (un solo blocco, HC elementi)
+    if (bid == 1) {
+        float ss = 0.0f;
+        for (int i = tid; i < HC; i += blockDim.x) ss += tres[i] * tres[i];
+        ss = block_sum(ss, sh);
+        const float inv = 1.0f / sqrtf(ss / (float)HC + eps);
+        for (int i = tid; i < HC; i += blockDim.x)
+            hn_out[i] = tres[i] * inv * hnorm[i];
+    }
+    
+    // Fase 3: concat (tutti i blocchi lavorano insieme)
+    // cat_out[s * 2E + j] = (j < E) ? en_out[j] : hn_out[s * E + (j - E)]
+    const int total = 2 * E * hc;
+    for (int i = bid * blockDim.x + tid; i < total; i += gridDim.x * blockDim.x) {
+        const int s = i / (2 * E), j = i % (2 * E);
+        cat_out[i] = j < E ? en_out[j] : hn_out[(size_t)s * E + (j - E)];
+    }
+}
+
 
 // ================================================================== PREFILL PARALLELO SUI TOKEN
 // Versioni "batched" dei kernel per-token usati da prefill(): un solo lancio per chunk (blockIdx.y / grid.x = token t).

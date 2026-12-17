@@ -106,6 +106,8 @@ CpuForward::CpuForward(const Model& m, int max_ctx, bool kv_q8) : m_(m), h_(m.hp
         m_o_.assign(E_, 0.0f);
         m_gs_.assign(h_.n_ff_shexp, 0.0f);
         m_us_.assign(h_.n_ff_shexp, 0.0f);
+        m_emb_.assign(E_, 0.0f);
+        m_order_.resize(h_.n_expert);
     }
 }
 
@@ -557,9 +559,9 @@ const float* CpuForward::mtp_step(int token, const float* trunk_res_hc) {
     const int hc = h_.hc, E = E_, HC = HC_;
 
     // e_norm = rmsnorm(tok_embd[token], enorm), broadcast over hc streams
-    std::vector<float> emb(E);
-    dequant_tensor_row(*m_.tok_embd, token, emb.data());
-    rmsnorm(emb.data(), f32_data(L.nextn_enorm), m_en_.data(), E, h_.rms_eps);
+    // OTTIMIZZAZIONE: usa m_emb_ pre-allocato invece di allocazione temporanea
+    dequant_tensor_row(*m_.tok_embd, token, m_emb_.data());
+    rmsnorm(m_emb_.data(), f32_data(L.nextn_enorm), m_en_.data(), E, h_.rms_eps);
 
     // h_norm = single RMS over the whole hc*n_embd trunk residual (not per stream)
     rmsnorm(trunk_res_hc, f32_data(L.nextn_hnorm), m_hn_.data(), HC, h_.rms_eps);
@@ -623,18 +625,18 @@ const float* CpuForward::mtp_step(int token, const float* trunk_res_hc) {
         const int NE = h_.n_expert, K = h_.n_expert_used, FF = h_.n_ff_exp;
         matvec(*L.ffn_gate_inp, 0, NE, m_cur_.data(), m_probs_.data());
         softmax_inplace(m_probs_.data(), NE);
-        std::vector<int> order(NE);
-        std::iota(order.begin(), order.end(), 0);
-        std::partial_sort(order.begin(), order.begin() + K, order.end(), [&](int a, int b) {
+        // OTTIMIZZAZIONE: usa m_order_ pre-allocato invece di allocazione temporanea
+        std::iota(m_order_.begin(), m_order_.end(), 0);
+        std::partial_sort(m_order_.begin(), m_order_.begin() + K, m_order_.end(), [&](int a, int b) {
             return m_probs_[a] > m_probs_[b] || (m_probs_[a] == m_probs_[b] && a < b);
         });
         std::fill(m_blk_.begin(), m_blk_.end(), 0.0f);
         float sum = 0;
-        for (int i = 0; i < K; ++i) sum += m_probs_[order[i]];
+        for (int i = 0; i < K; ++i) sum += m_probs_[m_order_[i]];
         sum = std::max(sum, 6.103515625e-5f);
         for (int i = 0; i < K; ++i) {
-            const int64_t e = order[i];
-            const float w = m_probs_[order[i]] / sum;
+            const int64_t e = m_order_[i];
+            const float w = m_probs_[m_order_[i]] / sum;
             matvec(*L.ffn_gate_exps, e * FF, FF, m_cur_.data(), m_g_.data());
             matvec(*L.ffn_up_exps, e * FF, FF, m_cur_.data(), m_u_.data());
             for (int j = 0; j < FF; ++j) m_g_[j] = siluf_(m_g_[j]) * m_u_[j];

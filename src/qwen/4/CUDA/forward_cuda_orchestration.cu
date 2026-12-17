@@ -32,9 +32,11 @@ const float* GpuForward::Impl::mtp_run(int token, bool want_logits) {
         try {
             dequant_tensor_row(*m.tok_embd, token, h_emb.data());
             h2d(d_emb, h_emb.data(), (size_t)E * sizeof(float));
-            Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_emb, L.enorm, d_men, E, 0, h.rms_eps);        // e_norm
-            Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_tres, L.hnorm, d_mhn, HC, 0, h.rms_eps);      // h_norm: UNA rms su hc*E
-            Q4_LAUNCH(gk::k_mtp_cat, cdiv(2 * E * h.hc, kSmBlock), kSmBlock, 0, d_men, d_mhn, d_meh, E, h.hc);
+            // OTTIMIZZAZIONE MTP: kernel fusionato rmsnorm+concat (3 kernel -> 1 kernel)
+            // Riduce la latenza per il draft MTP fusionando 2 rmsnorm + 1 concat in un solo lancio
+            const int smem_size = 2 * kSmBlock * sizeof(float);  // shared memory per le riduzioni
+            Q4_LAUNCH(gk::k_mtp_norm_cat, 3, kSmBlock, smem_size, d_emb, L.enorm, d_tres, L.hnorm, d_men, d_mhn, d_meh, E, HC, h.hc, h.rms_eps);
+            // Matvec per ogni stream HC (sequenziale, ma il kernel fusionato riduce già la latenza)
             for (int s = 0; s < h.hc; ++s) mv(L.eh_proj, d_meh + (size_t)s * 2 * E, d_res + (size_t)s * E, E);   // res[s] = eh_proj @ [e ; h_s]
 
             hc_mix(L.hc_attn_norm, &L.hc_attn_di, nullptr, L.hc_attn_up, d_cur, d_inj);

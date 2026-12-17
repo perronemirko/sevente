@@ -93,6 +93,11 @@ __global__ void k_router_topk_batch(
 );
 __global__ void k_rmsnorm_g(const float* x, const float* w, float* y, int n, int w_stride, float eps);
 __global__ void k_l2norm_g(const float* x, float* y, int n, float eps);
+// MTP fusion: rmsnorm(enorm) + rmsnorm(hnorm) + concat in un solo kernel
+// en: [E] embedding normalizzato, hn: [HC] trunk residual normalizzato
+// out: [hc * 2E] concatenazione [en ; hn_s] per ogni stream s
+__global__ void k_mtp_norm_cat(const float* emb, const float* enorm, const float* tres, const float* hnorm,
+                                float* en_out, float* hn_out, float* cat_out, int E, int HC, int hc, float eps);
 __global__ void k_bcast(const float* emb, float* res, int E, int hc);
 __global__ void k_hc_lo(const float* li, float* lo, float* inj, int n_lo, int n_inj, float inv_hc);
 __global__ void k_hc_mix(const float* xn, const float* gate, float* cur, int E, int hc);

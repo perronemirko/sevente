@@ -91,6 +91,8 @@ private:
     std::vector<float> m_qf_, m_q_, m_gate_, m_kraw_, m_vraw_, m_att_, m_sc_;  // draft attention scratch
     std::vector<float> m_probs_, m_g_, m_u_, m_o_;                           // draft MoE scratch
     std::vector<float> m_gs_, m_us_;                                         // draft shared-expert scratch
+    std::vector<float> m_emb_;                                               // embedding scratch (ottimizzazione: evita allocazione per chiamata)
+    std::vector<int> m_order_;                                               // MoE expert order scratch
 
     // PLE
     std::vector<float> ple_emb_, ple_hist_, ple_conv_w_;
