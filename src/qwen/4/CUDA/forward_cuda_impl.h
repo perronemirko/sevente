@@ -46,6 +46,7 @@ struct GpuForward::Impl {
     //   idx_pool[il]: [ceil(max_ctx/kpool) * idx_dim] pooled key per block (mean -> norm -> rope at first member).
     std::vector<float*> idx_raw, idx_pool;
     int idx_dim = 0, idx_n_head = 0, idx_kpool = 0, idx_top_k = 0;
+    int idx_pool_cap = 0;   // ceil(max_ctx / idx_kpool): grid fissa di k_idx_score (graph mode)
     size_t idx_bytes = 0;
     bool qsa_on = false;   // Q4_QSA=1: build the indexer caches and score (stage 1; selection/attention still dense)
     // bulk-upload --mmap: ONE cudaMemcpyAsync of the whole GGUF into a single device buffer, then
@@ -95,7 +96,11 @@ struct GpuForward::Impl {
         uint8_t* exp_host[3];            // current host pinned block (nullptr if none)
         std::vector<uint8_t> exp_slot[3]; // 1=device, 0=host per expert
         // staging DMA del prefill: tabelle alternative in cui gli expert in host puntano al buffer di staging in VRAM
-        // (i residenti restano uguali). Il prefill le usa al posto di gtab/utab/dtab; il decode no.
+        // (i residenti restano uguali). Il prefill le usa al posto de gtab/utab/dtab; il decode to' only with
+        // Q4_DECODE_STAGE=1 and to' SELECTIVE (only the K experti the router selected, see stg_sel_).
+        // exp_hi[k][e] = index of expert e inside the packed host block exp_host[k] (-1 = e' in VRAM):
+        // serve the destination/source address of a single expert, needed by the selective decode staging.
+        std::vector<int> exp_hi[3];
         const uint8_t** gtab_s = nullptr;
         const uint8_t** utab_s = nullptr;
         const uint8_t** dtab_s = nullptr;
@@ -120,7 +125,7 @@ struct GpuForward::Impl {
     // opzioni (variabili d'ambiente, lette nel costruttore): Q4_FUSE=1 matvec fuse; Q4_GRAPH=1 CUDA graph per bucket di pos.
     // Con Q4_GRAPH nell'emulatore non c'e' cattura: si esegue lo stesso codice (pos da memoria, shared a bucket) in modo diretto.
     bool fuse = false, graph_on = false;
-    bool dec_stage = false;   // Q4_DECODE_STAGE=1: staging DMA dei expert host nel decode (default off)
+    bool dec_stage = false;   // Q4_DECODE_STAGE=1: staging DMA dei SELECTED expert host nel decode (default off)
     int* d_pos = nullptr;     // posizione corrente sul device (usata solo con graph_on)
     int scap = 0;             // capacita' (in float) della parte "score" della shared di k_attn_decode
     static constexpr int kBucket = 256;

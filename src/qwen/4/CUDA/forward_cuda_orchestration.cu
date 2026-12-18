@@ -171,27 +171,41 @@ void GpuForward::Impl::deltanet(int il) {
 void GpuForward::Impl::qsa_indexer(int il) {
         const LayerDev& L = ld[il];
         const int D = idx_dim, nh_i = idx_n_head, kp = idx_kpool;
+        // graph mode: pos vive su device (d_pos), tutti gli offset/branching dipendono da device.
+        const int* dp = graph_on ? d_pos : nullptr;
         // raw key: project cur and write DIRECTLY into the cache cell (no norm, no rope).
-        mv(L.idx_k, d_cur, idx_raw[il] + (size_t)pos * D, D);
+        // graph mode: k_matvec_pos scrive a idx_raw[*dpos*D + r] (offset da device, non da pos host).
+        if (dp) {
+            const int nl = pick_nl(L.idx_k.type, L.idx_k.K), blk = mv_block(D, nl, kMvBlock), rpb = (blk / 32) * (32 / nl);
+            Q4_LAUNCH(gk::k_matvec_pos, cdiv(D, rpb), blk, xs_bytes(L.idx_k.K), L.idx_k.type, L.idx_k.p, L.idx_k.rb,
+                      L.idx_k.K, D, d_cur, idx_raw[il], nl, dp, (int64_t)D);
+        } else {
+            mv(L.idx_k, d_cur, idx_raw[il] + (size_t)pos * D, D);
+        }
         // build the pooled key only when a block of kp cells just completed (pos+1 == multiple of kp).
-        if ((pos + 1) % kp == 0) {
+        // graph mode: il kernel decide da d_pos (early-exit se non boundary); grid fissa = 1.
+        if (dp) {
+            Q4_LAUNCH(gk::k_idx_pool, 1, kSmBlock, (size_t)(2 * D + 32) * sizeof(float), idx_raw[il], L.ikn,
+                      idx_pool[il], 0, h.rope_base, h.rms_eps, D, h.rope_dim, kp, dp);
+        } else if ((pos + 1) % kp == 0) {
             const int p = pos / kp;
             Q4_LAUNCH(gk::k_idx_pool, 1, kSmBlock, (size_t)(2 * D + 32) * sizeof(float), idx_raw[il], L.ikn,
-                      idx_pool[il], p, h.rope_base, h.rms_eps, D, h.rope_dim, kp);
+                      idx_pool[il], p, h.rope_base, h.rms_eps, D, h.rope_dim, kp, nullptr);
         }
         // query: project cur into scratch, then per-head RMS-norm + rope at pos.
         mv(L.idx_q, d_cur, d_iqraw, (int64_t)nh_i * D);
         Q4_LAUNCH(gk::k_idx_q, nh_i, kSmBlock, (size_t)(D + 32) * sizeof(float), d_iqraw, L.iqn, d_iq,
-                  pos, nullptr, h.rope_base, h.rms_eps, D, h.rope_dim);
+                  pos, dp, h.rope_base, h.rms_eps, D, h.rope_dim);
         // score of every live pool against the query (causal self-mask inside the kernel).
-        const int n_pool = (pos + kp) / kp;   // ceil((pos+1)/kp)
+        // graph mode: grid fissa = idx_pool_cap (i pool invisibili scrivono -inf, k_idx_topk li clampa).
+        const int n_pool = graph_on ? idx_pool_cap : (pos + kp) / kp;   // ceil((pos+1)/kp)
         Q4_LAUNCH(gk::k_idx_score, n_pool, kSmBlock, (size_t)(D + 32) * sizeof(float), d_iq, idx_pool[il],
-                  d_iscore, pos, nullptr, nh_i, D, kp, 1.0f / sqrtf((float)D));
+                  d_iscore, pos, dp, nh_i, D, kp, 1.0f / sqrtf((float)D));
     }
 void GpuForward::Impl::full_attn(int il) {
         const LayerDev& L = ld[il];
         const int Dh = h.head_dim, nh = h.n_head, nkv = h.n_head_kv;
-        if (qsa_on && !graph_on) qsa_indexer(il);
+        if (qsa_on) qsa_indexer(il);
         {
             const Seg sg[3] = {{&L.attn_q, d_qf, 2 * qh}, {&L.attn_k, d_kraw, kvd}, {&L.attn_v, d_vraw, kvd}};
             mv_group(sg, 3, d_cur);
@@ -201,15 +215,17 @@ void GpuForward::Impl::full_attn(int il) {
         // deterministic: when the selection CEILING (kSelMax = kpool*(top_k/kpool)+kpool-1) is below
         // the context, the dense scan is strictly more work than the sparse one. At ctx <= 2048 the
         // selection covers everything, so the DENSE path stays bit-identical to the CPU oracle and
-        // the existing tests keep passing untouched. Direct exec only (the graph buckets do not
-        // capture the indexer, same gate as qsa_indexer above).
-        const bool sparse = qsa_on && !graph_on && idx_kpool > 0 && idx_top_k > 0 &&
-                            pos + 1 > gk::kSelMax;
+        // the existing tests keep passing untouched. Under CUDA graph the sparse path is ALWAYS used
+        // (the graph is captured once, pos is device-driven, so the pos+1>kSelMax host gate cannot work).
+        const bool sparse = qsa_on && idx_kpool > 0 && idx_top_k > 0 &&
+                            (graph_on || pos + 1 > gk::kSelMax);
         if (sparse) {
-            const int n_pool = (pos + idx_kpool) / idx_kpool;
-            const int n_top = std::min(n_pool, idx_top_k / idx_kpool);
-            Q4_LAUNCH(gk::k_idx_topk, 1, kSmBlock, gk::kIdxTopkSmem, d_iscore, n_pool, n_top, d_sel_pool, d_sel_n);
-            Q4_LAUNCH(gk::k_sel_expand, 1, kSmBlock, 0, d_sel_pool, d_sel_n, idx_kpool, pos, d_sel_cells, d_sel_n + 1);
+            // graph mode: n_pool/n_top computed device-side by k_idx_topk from d_pos (grid fissa).
+            const int n_pool = graph_on ? idx_pool_cap : (pos + idx_kpool) / idx_kpool;
+            const int n_top = graph_on ? (idx_top_k / idx_kpool) : std::min(n_pool, idx_top_k / idx_kpool);
+            Q4_LAUNCH(gk::k_idx_topk, 1, kSmBlock, gk::kIdxTopkSmem, d_iscore, n_pool, n_top, d_sel_pool, d_sel_n,
+                      dp, idx_kpool, idx_pool_cap);
+            Q4_LAUNCH(gk::k_sel_expand, 1, kSmBlock, 0, d_sel_pool, d_sel_n, idx_kpool, pos, dp, d_sel_cells, d_sel_n + 1);
             if (kv_q8) {
                 Q4_LAUNCH(gk::k_attn_prep_q8, nh + nkv, kSmBlock, (size_t)(2 * Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
                           d_q, d_gattn, kq8[il], vq8[il], nh, Dh, kvd, h.rope_dim, pos, dp, h.rope_base, h.rms_eps, nkv, kv_seg);
@@ -255,16 +271,50 @@ void GpuForward::Impl::moe(int il) {
         const int nlg = std::min(pick_nl(L.tg, E), pick_nl(L.tu, E)), nld = pick_nl(L.td, FF);
         const int rpbg = (kMvBlock / 32) * (32 / nlg), rpbd = (kMvBlock / 32) * (32 / nld);
         
-        // Decode staging: se il layer ha expert in host pinned, usa le tabelle di staging (gtab_s/utab_s/dtab_s)
-        // e sincronizza con lo stream di copia DMA. Altrimenti usa le tabelle originali (expert in VRAM).
+        // Decode staging SELECTIVO: at T=1 the full-layer DMA (ALL the host experts of the layer, ~5.37 GB/token)
+        // costs ~20x more than the zero-copy read of the K selected (~275 MB/token): that is why Q4_DECODE_STAGE=1
+        // dropped the generation from ~100 to ~8 tok/s. Copy ONLY the expert the router actually selected: the
+        // destination is the slot of the staging table (exp_hi = index inside the packed host block), so gtab_s
+        // stays valid and the traffic per token becomes K*per instead of n_host*per.
         const uint8_t** use_gtab = L.gtab;
         const uint8_t** use_utab = L.utab;
         const uint8_t** use_dtab = L.dtab;
-        if (stg_on && dec_stage && !graph_on && L.stg_ok) {
-            stg_wait_(il);   // aspetta che la copia DMA del layer sia finita
-            use_gtab = L.gtab_s;
-            use_utab = L.utab_s;
-            use_dtab = L.dtab_s;
+        if (stg_on && dec_stage && !graph_on && L.stg_ok && K <= 64) {
+            bool sel_ok = true;
+            for (int k = 0; k < 3; ++k)
+                if (L.exp_per[k] == 0 || !L.exp_host[k] || L.exp_hi[k].size() != (size_t)NE) { sel_ok = false; break; }
+            if (sel_ok) {
+                int sel[64];
+                d2h(sel, (const int*)ids, (size_t)K * sizeof(int));   // ids of this token (the router just finished)
+                const int b = il & 1;
+#ifndef Q4_CUDA_EMU
+                ck(cudaStreamWaitEvent(stg_stream, stg_freed[b], 0), "stg sel wait freed");
+#endif
+                for (int k = 0; k < 3; ++k) {
+                    const int64_t per = L.exp_per[k];
+                    for (int j = 0; j < K; ++j) {
+                        const int e = sel[j];
+                        if (e < 0 || e >= NE) continue;
+                        const int hi = L.exp_hi[k][e];
+                        if (hi < 0) continue;   // expert resident in VRAM: nothing to copy
+#ifndef Q4_CUDA_EMU
+                        ck(cudaMemcpyAsync(stg_buf[b] + L.stg_off[k] + (size_t)hi * per,
+                                          L.exp_host[k] + (size_t)hi * per, (size_t)per,
+                                          cudaMemcpyHostToDevice, stg_stream), "stg sel copy");
+#else
+                        memcpy(stg_buf[b] + L.stg_off[k] + (size_t)hi * per,
+                               L.exp_host[k] + (size_t)hi * per, (size_t)per);
+#endif
+                    }
+                }
+#ifndef Q4_CUDA_EMU
+                ck(cudaEventRecord(stg_done[b], stg_stream), "stg sel record");
+                ck(cudaStreamWaitEvent(cur_stream(), stg_done[b], 0), "stg sel wait");
+#endif
+                use_gtab = L.gtab_s;
+                use_utab = L.utab_s;
+                use_dtab = L.dtab_s;
+            }
         }
         
         Q4_LAUNCH(gk::k_moe_gate_up, dim3(cdiv(FF, rpbg), K), kMvBlock, xs_bytes(E), L.tg, L.tu, use_gtab, use_utab,
@@ -296,11 +346,9 @@ void GpuForward::Impl::body(const std::function<void(int, const float*)>* on_lay
         std::vector<float> dbg;
         Q4_LAUNCH(gk::k_bcast, cdiv(HC, kSmBlock), kSmBlock, 0, d_emb, d_res, E, h.hc);
         
-        // Decode staging: prefetch expert weights for layer 0 before the loop starts
-        if (stg_on && dec_stage && !graph_on && h.n_layer > 0 && ld[0].stg_ok) {
-            stg_issue_(0);
-        }
-        
+        // NB: no prefetch here. The ids of a layer exist only after its router has run, so the
+        // selective staging is issued inside moe(); stg_issue_ would DMA the WHOLE host block of the
+        // layer (5.37 GB/token at T=1), which is the regression this path caused.
         for (int il = 0; il < h.n_layer; ++il) {
             LayerDev& D = ld[il];
             if (il == h.ple_layer) ple_block(il);
@@ -309,11 +357,6 @@ void GpuForward::Impl::body(const std::function<void(int, const float*)>* on_lay
             if (h.recr(il)) deltanet(il);
             else full_attn(il);
             hc_combine();
-
-            // Prefetch expert weights for the NEXT layer while computing the current one
-            if (stg_on && dec_stage && !graph_on && il + 1 < h.n_layer && ld[il + 1].stg_ok) {
-                stg_issue_(il + 1);
-            }
 
             hc_mix(D.hc_ffn_norm, &D.hc_ffn_di, nullptr, D.hc_ffn_up, d_cur, d_inj);
             moe(il);

@@ -316,6 +316,7 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_pct, cons
         // QSA indexer scratch: raw key (idx_dim), query (n_idx_h*idx_dim), score (n_pool_cap).
         if (I.qsa_on) {
             const int n_pool_cap = (max_ctx + I.idx_kpool - 1) / I.idx_kpool;
+            I.idx_pool_cap = n_pool_cap;   // grid fissa di k_idx_score (graph mode)
             I.d_iqraw = I.dalloc_f((size_t)I.idx_n_head * I.idx_dim);   // k_idx_q legge nh_i*D float
             I.d_iq = I.dalloc_f((size_t)I.idx_n_head * I.idx_dim);
             I.d_iscore = I.dalloc_f((size_t)n_pool_cap);
@@ -443,6 +444,7 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_pct, cons
             for (int k = 0; k < 3; ++k) {
                 const int64_t per_expert = tt[k]->nbytes / tt[k]->ne[2];
                 std::vector<const uint8_t*> tab((size_t)NE, nullptr);
+                std::vector<int> hi_idx((size_t)NE, -1);   // index of expert e inside the packed host block (-1 = VRAM)
                 if (I.bulk_vram) {
                     // bulk-upload --mmap: la tensor data e' gia' in VRAM (repointed by the single
                     // cudaMemcpyAsync). All experts device-resident: build the pointer table directly,
@@ -484,6 +486,7 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_pct, cons
                         } else {
                             memcpy(host_devptr + hi * per_expert, tt[k]->data + (size_t)e * per_expert, per_expert);
                             tab[e] = host_devptr + hi * per_expert;
+                            hi_idx[e] = (int)hi;
                             ++hi;
                             I.exp_host_bytes += per_expert;
                         }
@@ -493,6 +496,7 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_pct, cons
                     D.exp_dev[k] = dev;
                     D.exp_host[k] = hp;
                     D.exp_slot[k] = std::move(dev_slot);
+                    D.exp_hi[k] = std::move(hi_idx);   // selective decode staging: source slot of each host expert
                 }
                 const uint8_t** dt = (const uint8_t**)dmalloc(NE * sizeof(void*));
                 I.dev_allocs.push_back((void*)dt);
@@ -655,7 +659,7 @@ void GpuForward::rebalance_experts(const ExpertList& elist, const std::vector<st
                 if (D.exp_slot[k][e] != new_slot[e]) { changed = true; break; }
             }
             if (!changed) {
-                // same placement: just account bytes
+                // same placement: just account bytes (exp_hi stays valid: nothing moved)
                 if (k == 0) { n_dev_layer = (int)n_dev; n_host_layer = NE - (int)n_dev; }
                 I.exp_dev_bytes += n_dev * (size_t)per_expert;
                 I.exp_host_bytes += n_host * (size_t)per_expert;
@@ -686,6 +690,7 @@ void GpuForward::rebalance_experts(const ExpertList& elist, const std::vector<st
             }
             // copy data from original source to new locations
             std::vector<const uint8_t*> tab((size_t)NE, nullptr);
+            std::vector<int> hi_idx((size_t)NE, -1);   // index of expert e inside the packed host block (-1 = VRAM)
             size_t di = 0, hi = 0;
             for (int e = 0; e < NE; ++e) {
                 const uint8_t* src = D.exp_src[k] + (size_t)e * per_expert;
@@ -696,6 +701,7 @@ void GpuForward::rebalance_experts(const ExpertList& elist, const std::vector<st
                 } else {
                     memcpy(host_devptr + hi * per_expert, src, (size_t)per_expert);
                     tab[e] = host_devptr + hi * per_expert;
+                    hi_idx[e] = (int)hi;
                     ++hi;
                 }
             }
@@ -706,6 +712,7 @@ void GpuForward::rebalance_experts(const ExpertList& elist, const std::vector<st
             D.exp_dev[k] = dev;
             D.exp_host[k] = hp;
             D.exp_slot[k] = std::move(new_slot);
+            D.exp_hi[k] = std::move(hi_idx);
             if (k == 0) { n_dev_layer = (int)n_dev; n_host_layer = NE - (int)n_dev; }
             I.exp_dev_bytes += n_dev * (size_t)per_expert;
             I.exp_host_bytes += n_host * (size_t)per_expert;

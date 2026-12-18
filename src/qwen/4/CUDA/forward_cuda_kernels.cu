@@ -412,6 +412,23 @@ __global__ void k_matvec(int type, const uint8_t* w, int64_t row_bytes, int K, i
     if (sub == 0 && r < rows) y[r] = s;
 }
 
+// Come k_matvec ma con offset di riga letto da device (graph mode): y[*dpos * row_stride + r].
+// Usato da qsa_indexer per scrivere idx_raw[pos*D .. pos*D+D) senza dipendere da pos host.
+__global__ void k_matvec_pos(int type, const uint8_t* w, int64_t row_bytes, int K, int rows,
+                             const float* x, float* y, int nl, const int* dpos, int64_t row_stride) {
+    Q4_DYN_SMEM(float, xs);
+    xload(xs, x, K);
+    __syncthreads();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, rpw = 32 / nl, rpb = (blockDim.x >> 5) * rpw;
+    const int r0 = blockIdx.x * rpb + warp * rpw;
+    if (r0 >= rows) return;
+    const int r = r0 + lane / nl, sub = lane & (nl - 1);
+    float s = 0.0f;
+    if (r < rows) s = row_dot(type, w + (int64_t)r * row_bytes, K, xs, sub, nl);
+    for (int off = nl >> 1; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+    if (sub == 0 && r < rows) y[(int64_t)(*dpos) * row_stride + r] = s;
+}
+
 // Matvec FUSA (Q4_FUSE=1): fino a 4 matvec indipendenti con lo stesso x e lo stesso K in un solo lancio. Ogni segmento ha
 // tipo, puntatore, righe e nl propri; i blocchi della griglia sono assegnati ai segmenti in sequenza (b0 = primo blocco).
 // Per ogni riga la somma e' identica a k_matvec (stesso row_dot, stesso nl): risultati bit-identici.
@@ -1813,14 +1830,23 @@ __global__ void k_idx_q(const float* qraw, const float* qn, float* q, int pos_ar
 // build one pooled key: grid = number of pools to (re)build this step (0 or 1 for decode). blockIdx = pool index p.
 // mean of the kpool raw keys in raw_cache[p*kpool .. p*kpool+kpool), RMS-norm (kn), rope at pos = p*kpool.
 // smem: D + D + 32 float (acc, tmp, red).
+// dpos: if non-null, pos = *dpos (graph mode); pool is built only if (pos+1) % kpool == 0, else early-exit.
 __global__ void k_idx_pool(const float* raw_cache, const float* kn, float* pooled, int p0,
-                           float base, float eps, int D, int rd, int kpool) {
+                           float base, float eps, int D, int rd, int kpool, const int* dpos) {
     Q4_DYN_SMEM(float, sm);
     float* acc = sm;
     float* tmp = sm + D;
     float* red = sm + 2 * D;
-    const int p = p0 + blockIdx.x;
-    const int pos = p * kpool;   // position of the first member
+    int p = p0 + blockIdx.x;
+    int pos;
+    if (dpos) {
+        pos = *dpos;
+        // graph mode: only build pool if this token completes a block
+        if ((pos + 1) % kpool != 0) return;
+        p = pos / kpool;
+    } else {
+        pos = p * kpool;   // position of the first member
+    }
     for (int d = threadIdx.x; d < D; d += blockDim.x) acc[d] = 0.0f;
     __syncthreads();
     for (int m = 0; m < kpool; ++m) {
@@ -2962,11 +2988,19 @@ Q4_FLASH_TC_WRAP(k_attn_flash_tc_f32_128, 128, false)
 // Writes sel[] = the pool indices selected (unordered, but deterministic: index order) and
 // sel_n = how many. smem: 1024 float (histogram) + 32 float (reductions) = ~4.1 KB.
 // smem layout: hist[1024] | red[32] (block reductions) | bcast[1] (threshold bin) | slot (int counter)
-__global__ void k_idx_topk(const float* score, int n_pool, int n_top, int* sel, int* sel_n) {
+// dpos: if non-null, n_pool is computed device-side as min(n_pool_cap, (*dpos + kpool) / kpool).
+__global__ void k_idx_topk(const float* score, int n_pool, int n_top, int* sel, int* sel_n,
+                           const int* dpos, int kpool, int n_pool_cap) {
     Q4_DYN_SMEM(float, sm);
     float* red = sm;              // 32 float: block reductions + warp scan partials
     float* bcast = sm + 32;       // [1]: lo threshold, broadcast
     const int tid = threadIdx.x, bd = blockDim.x;
+    // graph mode: compute n_pool from device pos (ternary, not min(): l'emulatore C++ non ha min(int,int))
+    if (dpos) {
+        const int pos = *dpos;
+        const int live = (pos + kpool) / kpool;
+        n_pool = live < n_pool_cap ? live : n_pool_cap;
+    }
     if (n_pool <= n_top) {   // everything is selected: the dense path is already optimal
         if (tid == 0) {
             for (int i = 0; i < n_pool; ++i) sel[i] = i;
@@ -2978,6 +3012,10 @@ __global__ void k_idx_topk(const float* score, int n_pool, int n_top, int* sel, 
     for (int i = tid; i < n_pool; i += bd) { const float v = score[i]; mx = fmaxf(mx, v); mn = fminf(mn, v); }
     mx = block_max(mx, red);
     mn = -block_max(-mn, red);
+    // clamp: con grid fissa (graph mode) i pool oltre la posizione live sono -INFINITY;
+    // mn = -inf romperebbe la binary search (lo = -inf, mid = NaN).
+    mn = fmaxf(mn, -1e30f);
+    mx = fminf(mx, 1e30f);
     // Binary search on the value domain for thr = the n_top-th largest score. No atomics, no
     // histogram: the emulator (tests/emu_build.sh) has only block reductions, and a 1024-bin
     // histogram would need atomicAdd. 40 iterations = ~1e-12 relative precision, way past what
@@ -3118,9 +3156,11 @@ __global__ void k_attn_sparse_q8(const float* q, const uint8_t* kq, const uint8_
 // Cells of distinct pools are disjoint by construction; the INCOMPLETE tail block is always kept
 // (ref/qwen4exp.cpp indexer_kpool_select_tail = true), skipped if its pool was already picked.
 // sel_pool = the pool indices from k_idx_topk (n_top of them). cells/n_cells: the output list.
-__global__ void k_sel_expand(const int* sel_pool, const int* n_top_i, int kpool, int pos,
-                             int* cells, int* n_cells) {
+// dpos: if non-null, pos = *dpos (graph mode).
+__global__ void k_sel_expand(const int* sel_pool, const int* n_top_i, int kpool, int pos_arg,
+                             const int* dpos, int* cells, int* n_cells) {
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    const int pos = dpos ? *dpos : pos_arg;
     const int n_top = *n_top_i;
     int cnt = 0;
     for (int i = 0; i < n_top; ++i) {

@@ -28,6 +28,9 @@ constexpr int kAttnChunk = 512;   // token per blocco nello split-K
 constexpr int kMaxG = 8;
 
 __global__ void k_matvec(int type, const uint8_t* w, int64_t row_bytes, int K, int rows, const float* x, float* y, int nl);
+// k_matvec con offset di riga da device (graph mode): y[*dpos * row_stride + r]
+__global__ void k_matvec_pos(int type, const uint8_t* w, int64_t row_bytes, int K, int rows,
+                             const float* x, float* y, int nl, const int* dpos, int64_t row_stride);
 __global__ void k_matvec_multi(MvMulti m, int K, const float* x);
 __global__ void k_matvec_batch(int type, const uint8_t* w, int64_t row_bytes, int K, int rows,
                                const float* x, float* y, int batch, int nl);
@@ -128,16 +131,17 @@ __global__ void k_attn_decode_q8(const float* q, const uint8_t* kq, const uint8_
 __global__ void k_idx_q(const float* qraw, const float* qn, float* q, int pos_arg, const int* dpos,
                         float base, float eps, int D, int rd);
 __global__ void k_idx_pool(const float* raw_cache, const float* kn, float* pooled, int p0,
-                           float base, float eps, int D, int rd, int kpool);
-__global__ void k_idx_topk(const float* score, int n_pool, int n_top, int* sel, int* sel_n);
+                           float base, float eps, int D, int rd, int kpool, const int* dpos);
+__global__ void k_idx_topk(const float* score, int n_pool, int n_top, int* sel, int* sel_n,
+                           const int* dpos, int kpool, int n_pool_cap);
 __global__ void k_attn_sparse(const float* q, const float* kcache, const float* vcache,
                               const int* sel_cell, const int* sel_n, float* pm, float* pl, float* pacc,
                               int nh, int nkv, int Dh, int kvd, int ns, float scale);
 __global__ void k_attn_sparse_q8(const float* q, const uint8_t* kq, const uint8_t* vq,
                                  const int* sel_cell, const int* sel_n, float* pm, float* pl, float* pacc,
                                  int nh, int nkv, int Dh, int seg, int ns, float scale);
-__global__ void k_sel_expand(const int* sel_pool, const int* n_top_i, int kpool, int pos,
-                             int* cells, int* n_cells);
+__global__ void k_sel_expand(const int* sel_pool, const int* n_top_i, int kpool, int pos_arg,
+                             const int* dpos, int* cells, int* n_cells);
 __global__ void k_idx_score(const float* q, const float* pooled, float* score, int pos_arg, const int* dpos,
                             int n_idx_h, int D, int kpool, float scale);
 __global__ void k_ple_gate(const float* key, const float* value, const float* res, const float* nk, const float* nq,
