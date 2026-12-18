@@ -770,7 +770,10 @@ void GpuForward::Impl::stg_ton_begin_(int T) {
     // never entered the selective path and kept the 15.3 GB bulk DMA). Selective staging per
     // layer costs ~T*K*unique*(per_g+per_u+per_d); bulk costs the whole host block. If the
     // selective upper bound is cheaper, the prefill uses it (and stg_issue_/stg_wait_ no-op).
+    // Q4_PF_STAGE_BULK=1: force the bulk path (bisect: isolate staging selettivo vs garbage).
+    static const int stage_bulk = [] { const char* e = getenv("Q4_PF_STAGE_BULK"); return e ? atoi(e) : 0; }();
     ton_T = T;
+    if (stage_bulk) { ton_pending = false; ton_pending_layer = -1; return; }
     const int K = h.n_expert_used > 0 ? h.n_expert_used : 1;
     size_t bulk_min = (size_t)-1, sel_max = 0;
     for (int il = 0; il < h.n_layer; ++il) {

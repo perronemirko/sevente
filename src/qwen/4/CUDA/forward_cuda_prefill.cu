@@ -696,10 +696,17 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                     ++sel_stamp;
                     std::vector<int> ids_h((size_t)T * K);
 #ifndef Q4_CUDA_EMU
-                    // ids del layer il per tutti i T token: layout [T][NL*K] (stride NL*K) -> cudaMemcpy2D
-                    ck(cudaMemcpy2D(ids_h.data(), (size_t)K * sizeof(int), ids_base,
-                                    (size_t)ids_stride * sizeof(int), (size_t)K * sizeof(int), T,
-                                    cudaMemcpyDeviceToHost), "stg sel ids");
+                    // ids del layer il per tutti i T token: layout [T][NL*K] (stride NL*K) -> cudaMemcpy2D.
+                    // Serve asincrono sullo STREAM DI CALCURO (cur_stream, es. lane del spec) + event:
+                    // la synchronous cudaMemcpy2D usava lo default stream -> race contra lo router
+                    // su quest stream non-default (garbage ids -> text ￿f￿f).
+                    static cudaEvent_t ids_ev = nullptr;
+                    if (!ids_ev) ck(cudaEventCreateWithFlags(&ids_ev, cudaEventBlockingSync), "ids event");
+                    ck(cudaMemcpy2DAsync(ids_h.data(), (size_t)K * sizeof(int), ids_base,
+                                         (size_t)ids_stride * sizeof(int), (size_t)K * sizeof(int), T,
+                                         cudaMemcpyDeviceToHost, cur_stream()), "stg sel ids");
+                    ck(cudaEventRecord(ids_ev, cur_stream()), "ids record");
+                    ck(cudaEventSynchronize(ids_ev), "ids sync");
 #else
                     for (int t = 0; t < T; ++t)
                         memcpy(ids_h.data() + (size_t)t * K, ids_base + (size_t)t * ids_stride, (size_t)K * sizeof(int));
