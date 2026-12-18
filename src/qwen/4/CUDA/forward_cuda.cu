@@ -98,6 +98,7 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_pct, cons
             const char* ed2 = getenv("Q4_DECODE_STAGE");
             I.dec_stage = ed2 && atoi(ed2) != 0;   // default off: at T=1 the DMA of ALL host experts
                                                    // costs more than the zero-copy read of the K selected
+            { const char* ef = getenv("Q4_EXPERT_FILL"); I.expert_fill = ef ? atoi(ef) : 1; }
             if (I.fuse || I.graph_on || I.qsa_on || I.dense_on_ram)
                 fprintf(stderr, "[gpu] Q4_FUSE=%d Q4_GRAPH=%d Q4_QSA=%d Q4_DENSE_ON_RAM=%d\n",
                         (int)I.fuse, (int)I.graph_on, (int)I.qsa_on, (int)I.dense_on_ram);
@@ -454,10 +455,20 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_pct, cons
                     I.exp_dev_bytes += tt[k]->nbytes;
                 } else {
                     // Decide which experts of THIS tensor fit the VRAM budget (greedy by id).
+                    // Q4_EXPERT_FILL=1 (default): after the listed experts, fill the REMAINING
+                    // budget with unlisted ones. Q4_EXPERT_VRAM_PCT is the share reserved for
+                    // experts: leaving it unused (list caps promotion) wastes ~16 GB of VRAM and
+                    // keeps 16 GB of weights on the PCIe path (the 8 tok/s regression).
+                    const bool expert_fill = I.expert_fill != 0;
                     std::vector<uint8_t> dev_slot((size_t)NE, 0);
                     size_t n_dev = 0;
                     for (int e = 0; e < NE; ++e) {
                         if (want[e] && used + per_expert <= budget) { dev_slot[e] = 1; ++n_dev; used += per_expert; }
+                    }
+                    if (expert_fill) {
+                        for (int e = 0; e < NE; ++e) {
+                            if (!want[e] && used + per_expert <= budget) { dev_slot[e] = 1; ++n_dev; used += per_expert; }
+                        }
                     }
                     // Count this layer by the ACTUAL placement of the gate tensor (k==0).
                     if (k == 0) { n_dev_layer = (int)n_dev; n_host_layer = NE - (int)n_dev; }
@@ -644,8 +655,11 @@ void GpuForward::rebalance_experts(const ExpertList& elist, const std::vector<st
                     if (pa != pb) return pa > pb;
                     return a < b;
                 });
+                // Same fill rule as the ctor: listed first (sort priority), then unlisted if
+                // Q4_EXPERT_FILL=1 (default) and the budget still has room.
+                const bool fill = I.expert_fill != 0;
                 for (int e : order) {
-                    if (want[e] && used + (size_t)per_expert <= budget) {
+                    if ((want[e] || fill) && used + (size_t)per_expert <= budget) {
                         new_slot[e] = 1;
                         ++n_dev;
                         used += (size_t)per_expert;
