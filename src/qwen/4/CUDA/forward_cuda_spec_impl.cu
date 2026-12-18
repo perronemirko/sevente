@@ -55,6 +55,7 @@ struct GpuForwardSpec::Impl {
         float *d_qf, *d_q, *d_gattn, *d_kraw, *d_vraw, *d_att;
         float *d_pm, *d_pl, *d_pacc;
         int* d_ids;
+        float* d_wts;   // pesi del router (K float per layer MTP)
         float* d_emb;
     };
     std::vector<LaneScratch> scratch;
@@ -155,6 +156,7 @@ GpuForwardSpec::GpuForwardSpec(const Model& m, int max_ctx, int n_lanes, double 
         L.d_pl = S.dalloc_f((size_t)h.n_head * I.attn_ns);
         L.d_pacc = S.dalloc_f((size_t)h.n_head * I.attn_ns * h.head_dim);
         L.d_ids = (int*)S.dalloc_f(K);
+        L.d_wts = S.dalloc_f(K);
         L.d_emb = S.dalloc_f(E);
     }
 
@@ -189,46 +191,255 @@ int GpuForwardSpec::spec_draft_parallel(int first_token, int* out) {
     if (first_token < 0 || first_token >= h.n_vocab) throw std::runtime_error("spec: token fuori vocabolario");
     if (I.mtp_pos + n > I.max_ctx) throw std::runtime_error("spec: draft oltre max_ctx");
 
-    // Copia il residuo del tronco in tutti i lane (stesso d_tres0).
-    d2d(S.d_tres_all, I.d_tres, (size_t)I.HC * sizeof(float));
-    // NB: d_tres_all[j*HC .. (j+1)*HC) = residuo del tronco per il lane j.
+    const int mtp_il = S.mtp_il;
+    const GpuForward::Impl::LayerDev& L = I.ld[mtp_il];
+    const int E = I.E, HC = I.HC;
+    const int pos0 = I.mtp_pos;
 
-    // Dequant dell'embedding per ogni lane (host -> device).
-    for (int j = 0; j < n; ++j) {
-        const int tok = (j == 0) ? first_token : out[j - 1];   // catena: il lane j usa il token del lane j-1
-        dequant_tensor_row(*I.m.tok_embd, tok, S.h_emb_all.data() + (size_t)j * I.E);
-    }
-    // H2D di tutti gli embedding in un colpo (host pinned -> device).
-    // NB: h_emb_all non e' pinned; per semplicita' si usa h2d per lane (sincrono).
-    for (int j = 0; j < n; ++j) {
-        h2d(S.scratch[j].d_emb, S.h_emb_all.data() + (size_t)j * I.E, (size_t)I.E * sizeof(float));
+    // ---- Versioni LANE dei blocchi hc (usano lo scratch del lane, NON quelli del tronco) ----
+    // hc_mix del tronco legge d_res/d_xn/d_li/d_lo/d_gate del tronco: tra N lane paralleli sarebbe
+    // una race. Queste varianti sono bit-identiche ma puntano allo scratch del lane e al suo residuo
+    // accumulatore (d_res del lane). Stessi kernel, stesse grid/block.
+    auto hc_mix_lane = [&](Impl::LaneScratch& sc, float* d_res, const float* wn,
+                           const Dev* wdi, const Dev* wdown, const Dev& wup, float* cur, float* inj) {
+        const int n_inj = wdi ? h.hc : 0;
+        Q4_LAUNCH(gk::k_rmsnorm_g, h.hc, kSmBlock, gk::kRed, d_res, wn, sc.d_xn, E, E, h.rms_eps);
+        I.mv(wdi ? *wdi : *wdown, sc.d_xn, sc.d_li, h.hc_low_rank + n_inj);
+        Q4_LAUNCH(gk::k_hc_lo, 1, kSmBlock, 0, sc.d_li, sc.d_lo, inj, h.hc_low_rank, n_inj, 1.0f / (float)h.hc);
+        I.mv(wup, sc.d_lo, sc.d_gate, HC);
+        Q4_LAUNCH(gk::k_hc_mix, cdiv(E, kSmBlock), kSmBlock, 0, sc.d_xn, sc.d_gate, cur, E, h.hc);
+    };
+    auto hc_combine_lane = [&](Impl::LaneScratch& sc, float* d_res, float* blk, float* inj) {
+        Q4_LAUNCH(gk::k_hc_combine, cdiv(E, kSmBlock), kSmBlock, 0, d_res, blk, inj, E, h.hc);
+    };
+
+    // ---- KV di draft del lane ----
+    // La KV di draft del lane parte FREDDA: il prefisso (prompt + token accettati) vive nella KV di
+    // draft del TRONCO (kcache/vcache o kq8/vq8 di mtp_il), scaldata da spec_warm_chunk/mtp_warm.
+    // copy_prefix porta il prefisso [0..prefix_len) nella KV del lane j (async sullo stream del lane).
+    auto copy_prefix = [&](int j, int prefix_len) {
+        if (prefix_len <= 0) return;
+#ifndef Q4_CUDA_EMU
+        cudaStream_t stream = S.streams[j];
+        if (S.kv_q8) {
+            const size_t nb = (size_t)prefix_len * h.n_head_kv * S.kv_seg;
+            ck(cudaMemcpyAsync(S.draft_kq8[j], I.kq8[mtp_il], nb, cudaMemcpyDefault, stream), "spec kv prefix k");
+            ck(cudaMemcpyAsync(S.draft_vq8[j], I.vq8[mtp_il], nb, cudaMemcpyDefault, stream), "spec kv prefix v");
+        } else {
+            const size_t nb = (size_t)prefix_len * I.kvd * sizeof(float);
+            ck(cudaMemcpyAsync(S.draft_k[j], I.kcache[mtp_il], nb, cudaMemcpyDefault, stream), "spec kv prefix k");
+            ck(cudaMemcpyAsync(S.draft_v[j], I.vcache[mtp_il], nb, cudaMemcpyDefault, stream), "spec kv prefix v");
+        }
+#else
+        if (S.kv_q8) {
+            const size_t nb = (size_t)prefix_len * h.n_head_kv * S.kv_seg;
+            memcpy(S.draft_kq8[j], I.kq8[mtp_il], nb);
+            memcpy(S.draft_vq8[j], I.vq8[mtp_il], nb);
+        } else {
+            const size_t nb = (size_t)prefix_len * I.kvd * sizeof(float);
+            memcpy(S.draft_k[j], I.kcache[mtp_il], nb);
+            memcpy(S.draft_v[j], I.vcache[mtp_il], nb);
+        }
+#endif
+    };
+    // La catena del draft: il lane j alla posizione pos legge la K/V del token draftato dal lane
+    // i<j alla stessa posizione pos. Ogni lane i, dopo aver scritto la sua K/V, la propaga (async,
+    // sullo stream del lane i) verso i lane dst>i. L'evento del lane i e' registrato DOPO queste
+    // copie, quindi il lane j (che aspetta l'evento j-1, transitivamente dopo i<j) le vede tutte.
+    auto copy_kv_pos = [&](int src, int dst, int pos) {
+#ifndef Q4_CUDA_EMU
+        cudaStream_t stream = S.streams[src];
+        if (S.kv_q8) {
+            const size_t off = (size_t)pos * h.n_head_kv * S.kv_seg;
+            const size_t nb = (size_t)h.n_head_kv * S.kv_seg;
+            ck(cudaMemcpyAsync(S.draft_kq8[dst] + off, S.draft_kq8[src] + off, nb, cudaMemcpyDeviceToDevice, stream), "spec kv prop k");
+            ck(cudaMemcpyAsync(S.draft_vq8[dst] + off, S.draft_vq8[src] + off, nb, cudaMemcpyDeviceToDevice, stream), "spec kv prop v");
+        } else {
+            const size_t off = (size_t)pos * I.kvd;
+            const size_t nb = (size_t)I.kvd * sizeof(float);
+            ck(cudaMemcpyAsync(S.draft_k[dst] + off, S.draft_k[src] + off, nb, cudaMemcpyDeviceToDevice, stream), "spec kv prop k");
+            ck(cudaMemcpyAsync(S.draft_v[dst] + off, S.draft_v[src] + off, nb, cudaMemcpyDeviceToDevice, stream), "spec kv prop v");
+        }
+#else
+        if (S.kv_q8) {
+            const size_t off = (size_t)pos * h.n_head_kv * S.kv_seg;
+            const size_t nb = (size_t)h.n_head_kv * S.kv_seg;
+            memcpy(S.draft_kq8[dst] + off, S.draft_kq8[src] + off, nb);
+            memcpy(S.draft_vq8[dst] + off, S.draft_vq8[src] + off, nb);
+        } else {
+            const size_t off = (size_t)pos * I.kvd;
+            const size_t nb = (size_t)I.kvd * sizeof(float);
+            memcpy(S.draft_k[dst] + off, S.draft_k[src] + off, nb);
+            memcpy(S.draft_v[dst] + off, S.draft_v[src] + off, nb);
+        }
+#endif
+    };
+
+    // ---- Una corsa di draft per il lane j ----
+    // TUTTI i lanci usano lo scratch del lane, la KV di draft del lane e lo stream del lane (niente
+    // scratch/KV del tronco). Il d2h dei logits e' asincrono sullo stream del lane; la K/V scritta
+    // alla posizione del lane viene propagata ai lane successivi (catena) sempre sullo stream del
+    // lane; alla fine registra l'evento del lane. L'argmax lo fa il chiamante dopo
+    // cudaEventSynchronize (i logits sono in h_logits_all, host pinned).
+    auto mtp_run_lane = [&](int j, int token) {
+        const int pos = pos0 + j;
+        auto& sc = S.scratch[j];
+
+        // Stream del lane (in EMU non esiste q4::cur_stream: i lanci sono sincroni e sequenziali).
+#ifndef Q4_CUDA_EMU
+        cudaStream_t stream = S.streams[j];
+        q4::cur_stream() = stream;
+#endif
+
+        float* d_tres = S.d_tres_all + (size_t)j * HC;
+        float* kcache_lane = S.draft_k[j];
+        float* vcache_lane = S.draft_v[j];
+        uint8_t* kq8_lane = S.draft_kq8[j];
+        uint8_t* vq8_lane = S.draft_vq8[j];
+
+        // 1. k_mtp_norm_cat (embedding del lane + residuo del tronco del lane).
+        const int smem_size = 2 * kSmBlock * sizeof(float);
+        Q4_LAUNCH(gk::k_mtp_norm_cat, 3, kSmBlock, smem_size, sc.d_emb, L.enorm, d_tres, L.hnorm, sc.d_men, sc.d_mhn, sc.d_meh, E, HC, h.hc, h.rms_eps);
+
+        // 2. mv(eh_proj): res[s] = eh_proj @ [e ; h_s].
+        for (int s = 0; s < h.hc; ++s) I.mv(L.eh_proj, sc.d_meh + (size_t)s * 2 * E, sc.d_res + (size_t)s * E, E);
+
+        // 3. hc_mix (attn) - versione lane.
+        hc_mix_lane(sc, sc.d_res, L.hc_attn_norm, &L.hc_attn_di, nullptr, L.hc_attn_up, sc.d_cur, sc.d_inj);
+
+        // 4. full_attn (con la KV di draft del lane).
+        {
+            const int Dh = h.head_dim, nh = h.n_head, nkv = h.n_head_kv;
+            const GpuForward::Impl::Seg sg[3] = {{&L.attn_q, sc.d_qf, 2 * I.qh}, {&L.attn_k, sc.d_kraw, I.kvd}, {&L.attn_v, sc.d_vraw, I.kvd}};
+            I.mv_group(sg, 3, sc.d_cur);
+            if (S.kv_q8) {
+                Q4_LAUNCH(gk::k_attn_prep_q8, nh + nkv, kSmBlock, (size_t)(2 * Dh + 32) * sizeof(float), sc.d_qf, sc.d_kraw, sc.d_vraw, L.qn, L.kn,
+                          sc.d_q, sc.d_gattn, kq8_lane, vq8_lane, nh, Dh, I.kvd, h.rope_dim, pos, nullptr, h.rope_base, h.rms_eps, nkv, S.kv_seg);
+                Q4_LAUNCH(gk::k_attn_part_q8, dim3(nh, I.attn_ns), kSmBlock, (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float), sc.d_q, kq8_lane, vq8_lane,
+                          sc.d_pm, sc.d_pl, sc.d_pacc, nh, nkv, Dh, pos, (const int*)nullptr, I.attn_ns, 1.0f / sqrtf((float)Dh), S.kv_seg);
+                Q4_LAUNCH(gk::k_attn_comb, nh, kSmBlock, (size_t)(I.attn_ns + 32) * sizeof(float), sc.d_pm, sc.d_pl, sc.d_pacc, sc.d_gattn, sc.d_att, Dh, I.attn_ns);
+            } else {
+                Q4_LAUNCH(gk::k_attn_prep, nh + nkv, kSmBlock, (size_t)(Dh + 32) * sizeof(float), sc.d_qf, sc.d_kraw, sc.d_vraw, L.qn, L.kn,
+                          sc.d_q, sc.d_gattn, kcache_lane, vcache_lane, nh, Dh, I.kvd, h.rope_dim, pos, nullptr, h.rope_base, h.rms_eps);
+                Q4_LAUNCH(gk::k_attn_part, dim3(nh, I.attn_ns), kSmBlock, (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float), sc.d_q, kcache_lane, vcache_lane,
+                          sc.d_pm, sc.d_pl, sc.d_pacc, nh, nkv, Dh, I.kvd, pos, (const int*)nullptr, I.attn_ns, 1.0f / sqrtf((float)Dh));
+                Q4_LAUNCH(gk::k_attn_comb, nh, kSmBlock, (size_t)(I.attn_ns + 32) * sizeof(float), sc.d_pm, sc.d_pl, sc.d_pacc, sc.d_gattn, sc.d_att, Dh, I.attn_ns);
+            }
+            I.mv(L.attn_o, sc.d_att, sc.d_blk, E);
+        }
+        // Propaga la K/V scritta alla posizione del lane verso i lane successivi (catena del draft).
+        for (int t = j + 1; t < n; ++t) copy_kv_pos(j, t, pos);
+        hc_combine_lane(sc, sc.d_res, sc.d_blk, sc.d_inj);
+
+        // 5. hc_mix (ffn) - versione lane.
+        hc_mix_lane(sc, sc.d_res, L.hc_ffn_norm, &L.hc_ffn_di, nullptr, L.hc_ffn_up, sc.d_cur, sc.d_inj);
+
+        // 6. moe (scratch del lane).
+        {
+            const int NE = h.n_expert, K = h.n_expert_used, FF = h.n_ff_exp, FS = h.n_ff_shexp;
+            const GpuForward::Impl::Seg sg[4] = {{&L.gate_inp, sc.d_rl, NE}, {&L.gate_shexp, sc.d_gs, FS}, {&L.up_shexp, sc.d_us, FS},
+                                                   {&L.gate_inp_shexp, sc.d_sg, 1}};
+            I.mv_group(sg, 4, sc.d_cur);
+            Q4_LAUNCH(gk::k_router_topk, 1, kSmBlock, (size_t)(NE + 96) * sizeof(float), sc.d_rl, NE, K, sc.d_ids, sc.d_wts);
+            const int nlg = std::min(pick_nl(L.tg, E), pick_nl(L.tu, E)), nld = pick_nl(L.td, FF);
+            const int rpbg = (kMvBlock / 32) * (32 / nlg), rpbd = (kMvBlock / 32) * (32 / nld);
+            Q4_LAUNCH(gk::k_moe_gate_up, dim3(cdiv(FF, rpbg), K), kMvBlock, xs_bytes(E), L.tg, L.tu, L.gtab, L.utab,
+                      sc.d_ids, E, FF, L.rbg, L.rbu, sc.d_cur, sc.d_hgu, nlg);
+            Q4_LAUNCH(gk::k_moe_down, dim3(cdiv(E, rpbd), K), kMvBlock, xs_bytes(FF), L.td, L.dtab, sc.d_ids, FF, E,
+                      L.rbd, sc.d_hgu, sc.d_oexp, nld);
+            Q4_LAUNCH(gk::k_silu_mul, cdiv(FS, kSmBlock), kSmBlock, 0, sc.d_gs, sc.d_us, FS);
+            I.mv(L.down_shexp, sc.d_gs, sc.d_osh, E);
+            Q4_LAUNCH(gk::k_moe_combine, cdiv(E, kSmBlock), kSmBlock, 0, sc.d_oexp, sc.d_wts, sc.d_osh, sc.d_sg, sc.d_blk, E, K);
+        }
+        hc_combine_lane(sc, sc.d_res, sc.d_blk, sc.d_inj);
+
+        // 7. testa LM + logits (d2h asincrono sullo stream del lane + evento).
+        hc_mix_lane(sc, sc.d_res, L.hh_norm, nullptr, &L.hh_down, L.hh_up, sc.d_cur, nullptr);
+        I.mv(I.out_w, sc.d_cur, sc.d_mlogits, h.n_vocab);
+#ifndef Q4_CUDA_EMU
+        ck(cudaMemcpyAsync(S.h_logits_all + (size_t)j * h.n_vocab, sc.d_mlogits,
+                           (size_t)h.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream), "spec logits d2h");
+        ck(cudaEventRecord(S.events[j], stream), "spec event record");
+        q4::cur_stream() = nullptr;
+#else
+        d2h(S.h_logits_all + (size_t)j * h.n_vocab, sc.d_mlogits, (size_t)h.n_vocab * sizeof(float));
+#endif
+    };
+
+    // Copia il residuo del tronco in ogni slot del lane (d_tres_all[j*HC..]): tutti i lane draftano
+    // dallo STESSO residuo del tronco (d_tres0), approssimazione documentata in forward_cuda_spec.h.
+    for (int j = 0; j < n; ++j)
+        d2d(S.d_tres_all + (size_t)j * HC, I.d_tres, (size_t)HC * sizeof(float));
+
+#ifndef Q4_CUDA_EMU
+    // ---- N stream paralleli: pipeline asincrona della catena ----
+    // Lane 0: embedding noto (first_token). Prefisso KV + h2d + corsa sul suo stream.
+    dequant_tensor_row(*I.m.tok_embd, first_token, S.h_emb_all.data());
+    copy_prefix(0, pos0);
+    ck(cudaMemcpyAsync(S.scratch[0].d_emb, S.h_emb_all.data(), (size_t)I.E * sizeof(float),
+                       cudaMemcpyHostToDevice, S.streams[0]), "spec emb h2d");
+    mtp_run_lane(0, first_token);
+
+    // Lane j (j>0): aspetta l'evento del lane j-1 (logits d2h + propagazione KV completi), fa
+    // argmax, dequant dell'embedding del token draftato, prefisso KV + h2d + corsa sul suo stream.
+    // L'host non fa MAI un device-sync per lane: solo cudaEventSynchronize sull'evento del lane
+    // precedente, quindi il d2h e' l'unico punto di attesa della catena.
+    for (int j = 1; j < n; ++j) {
+        ck(cudaEventSynchronize(S.events[j - 1]), "spec wait lane");
+        const float* lprev = S.h_logits_all + (size_t)(j - 1) * h.n_vocab;
+        out[j - 1] = (int)(std::max_element(lprev, lprev + h.n_vocab) - lprev);
+        dequant_tensor_row(*I.m.tok_embd, out[j - 1], S.h_emb_all.data() + (size_t)j * I.E);
+        copy_prefix(j, pos0);
+        ck(cudaMemcpyAsync(S.scratch[j].d_emb, S.h_emb_all.data() + (size_t)j * I.E, (size_t)I.E * sizeof(float),
+                           cudaMemcpyHostToDevice, S.streams[j]), "spec emb h2d");
+        mtp_run_lane(j, out[j - 1]);
     }
 
-    // Lancio delle N corse di draft su N stream separati.
-    // Ogni lane: k_mtp_norm_cat + mv(eh_proj) + hc_mix + full_attn + hc_combine + hc_mix + moe + hc_combine + mv(out_w) + d2h(logits).
-    // NB: full_attn/moe usano gli scratch del lane (non quelli del tronco) e la KV di draft del lane.
-    // Per ora: sequenziale su stream di default (TODO: stream paralleli).
-    const int save_pos = I.pos, save_scap = I.scap;
-    const bool save_graph = I.graph_on;
-    I.graph_on = false;
+    // Ultimo lane: argmax dei suoi logits.
+    ck(cudaEventSynchronize(S.events[n - 1]), "spec wait last");
+    {
+        const float* llast = S.h_logits_all + (size_t)(n - 1) * h.n_vocab;
+        out[n - 1] = (int)(std::max_element(llast, llast + h.n_vocab) - llast);
+    }
+    dsync();   // tutto fermo prima di restituire (il verify riusa lo stato del device).
+#else
+    // ---- Emulatore CPU: sequenziale, copie sincrone, nessun stream ----
     for (int j = 0; j < n; ++j) {
         const int tok = (j == 0) ? first_token : out[j - 1];
-        I.pos = I.mtp_pos + j;
-        I.scap = I.pos + 1;
-        // Scratch del lane j.
-        float* d_emb = S.scratch[j].d_emb;
-        float* d_men = S.scratch[j].d_men;
-        float* d_mhn = S.scratch[j].d_mhn;
-        float* d_meh = S.scratch[j].d_meh;
-        float* d_mlogits = S.scratch[j].d_mlogits;
-        float* d_cur = S.scratch[j].d_cur;
-        float* d_res = S.scratch[j].d_res;
-        // TODO: sostituire i lanci di mtp_run con versioni che usano gli scratch del lane.
-        // Per ora: mtp_run del tronco (sbagliato, ma compila).
-        const float* l = I.mtp_run(tok, true);
+        dequant_tensor_row(*I.m.tok_embd, tok, S.h_emb_all.data() + (size_t)j * I.E);
+        d2d(S.scratch[j].d_emb, S.h_emb_all.data() + (size_t)j * I.E, (size_t)I.E * sizeof(float));
+        copy_prefix(j, pos0);
+        mtp_run_lane(j, tok);
+        const float* l = S.h_logits_all + (size_t)j * h.n_vocab;
         out[j] = (int)(std::max_element(l, l + h.n_vocab) - l);
     }
-    I.pos = save_pos; I.scap = save_scap; I.graph_on = save_graph;
+#endif
+
+    // ---- Copy-back della catena nella KV di draft del TRONCO ----
+    // La catena (K/V dei token [t0..d_{n-1}] alle posizioni [pos0..pos0+n-1]) vive nella KV del lane
+    // n-1 (che la ha tutta per propagazione). Nello spec SEQUENZIALE (mtp_run) la catena accumula
+    // gia' direttamente nella KV del tronco; qui la replico, cosi':
+    //   - la KV del tronco resta la sorgente canonica del prefisso per il copy_prefix della prossima
+    //     corsa e per mtp_warm/spec_warm_chunk;
+    //   - nel percorso "tutti accettati" (mtp_warm su un solo token) il prefisso della prossima corsa
+    //     resta corretto (altrimenti [pos0..pos0+n-1] sarebbe stantio e verrebbe riletto).
+    // Nel percorso rifiuto la refeed (spec_warm_chunk) riscrive [pos0..pos0+k] e le posizioni > mtp_pos
+    // non si leggono (invariante), quindi lo stantio residuo non interferisce.
+    {
+        const int last = n - 1;
+        if (S.kv_q8) {
+            const size_t off = (size_t)pos0 * h.n_head_kv * S.kv_seg;
+            const size_t nb = (size_t)n * h.n_head_kv * S.kv_seg;
+            d2d(I.kq8[mtp_il] + off, S.draft_kq8[last] + off, nb);
+            d2d(I.vq8[mtp_il] + off, S.draft_vq8[last] + off, nb);
+        } else {
+            const size_t off = (size_t)pos0 * I.kvd;
+            const size_t nb = (size_t)n * I.kvd * sizeof(float);
+            d2d(I.kcache[mtp_il] + off, S.draft_k[last] + off, nb);
+            d2d(I.vcache[mtp_il] + off, S.draft_v[last] + off, nb);
+        }
+    }
+
     I.mtp_pos += n;
     return n;
 }
