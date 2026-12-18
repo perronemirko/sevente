@@ -109,6 +109,9 @@ struct GpuForward::Impl {
         size_t stg_off[3] = {0, 0, 0};   // offset di ogni tensore dentro il buffer di staging
         size_t stg_nb[3] = {0, 0, 0};    // byte host da copiare per tensore
         bool stg_ok = false;             // layer con expert in host che entrano nel buffer
+        // Bytes da copiare per token via staging selettivo (T*K expert x (gate+up+down)):
+        // compareggiato col bulk (stg_nb[0]+stg_nb[1]+stg_nb[2]) para decidire path per layer.
+        int64_t stg_sel_est_bytes = 0;   // K * (per[0]+per[1]+per[2]) (upper bound del selettivo)
         // MTP (solo blocco n_layer)
         Dev eh_proj, hh_down, hh_up;
         float *enorm = nullptr, *hnorm = nullptr, *hh_norm = nullptr;

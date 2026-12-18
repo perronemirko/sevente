@@ -766,11 +766,26 @@ void GpuForward::Impl::stg_build_() {
 }
 
 void GpuForward::Impl::stg_ton_begin_(int T) {
-    // Chunk TON: T < Q4_PF_STREAM_MIN (floor del ring expert, default 1024). Il prefetch per-layer
-    // non copre la DMA su chunk piccoli, quindi si carica tutto il chunk in una volta.
-    static const int64_t ton_floor = [] { const char* e = getenv("Q4_PF_STREAM_MIN"); return e ? atoll(e) : 0; }();
+    // Chunk TON: decide by BYTES, not by env floor (Q4_PF_STREAM_MIN often unset -> old code
+    // never entered the selective path and kept the 15.3 GB bulk DMA). Selective staging per
+    // layer costs ~T*K*unique*(per_g+per_u+per_d); bulk costs the whole host block. If the
+    // selective upper bound is cheaper, the prefill uses it (and stg_issue_/stg_wait_ no-op).
     ton_T = T;
-    ton_pending = (ton_floor > 0 && T < ton_floor);
+    const int K = h.n_expert_used > 0 ? h.n_expert_used : 1;
+    size_t bulk_min = (size_t)-1, sel_max = 0;
+    for (int il = 0; il < h.n_layer; ++il) {
+        const LayerDev& D = ld[il];
+        if (!D.stg_ok) continue;
+        const size_t bulk = D.stg_nb[0] + D.stg_nb[1] + D.stg_nb[2];
+        if (bulk < bulk_min) bulk_min = bulk;
+        const int64_t per_all = D.exp_per[0] + D.exp_per[1] + D.exp_per[2];
+        if (per_all > 0) {
+            const int64_t s = (int64_t)T * K * per_all;
+            if (s > (int64_t)sel_max) sel_max = (int64_t)s;
+        }
+    }
+    // sel_max = 0 => no layer with valid per: keep bulk path
+    ton_pending = (sel_max > 0 && sel_max < bulk_min);
     ton_pending_layer = -1;
 }
 
