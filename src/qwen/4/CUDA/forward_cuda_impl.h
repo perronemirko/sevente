@@ -196,8 +196,10 @@ struct GpuForward::Impl {
     void stg_release_(int il);      // segna il buffer del layer il come riutilizzabile
     void stg_sync_();               // aspetta che tutto sia fermo (prima di un rebalance)
     // Chunk TON (T < Q4_PF_STREAM_MIN, es. verifica spec con N piccolo): il prefetch per-layer non
-    // copre la DMA, quindi si carica tutto il chunk in una volta (stg_issue_ fast-path) e la prima
-    // stg_wait_ del chunk sincronizza lo stream di copia. Evita 40 riscariche PCIe per chunk.
+    // copre la DMA. stg_issue_/stg_wait_ sono no-op: il prefill fa staging SELECTIVO per layer dopo
+    // il router (solo gli expert selezionati dal router, come il percorso decode). La copia bulk
+    // dell'intero host block (15.3 GB) costava ~830ms per chunk: la verifica spec (T=2-3) crollava
+    // a 2 tok/s. Con il selettivo il traffico scende a T*K expert unici (~26-45 MB/layer).
     bool ton_pending = false;
     int ton_pending_layer = -1;
     int ton_T = 0;                  // T del chunk corrente (0 = non ancora settato)

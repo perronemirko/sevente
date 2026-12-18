@@ -373,8 +373,8 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
         // done inside the layer loop below (at ple_layer)
 
         // 4. per-layer forward
-        if (I.stg_on) I.stg_ton_begin_(T);   // chunk TON (T < Q4_PF_STREAM_MIN): staging a chunk, non per-layer
-        if (I.stg_on) I.stg_issue_(0);   // staging: la copia del layer 0 parte subito, quella del layer il+1 a inizio di il
+        if (I.stg_on) I.stg_ton_begin_(T);   // chunk TON (T < Q4_PF_STREAM_MIN): staging SELETTIVO per layer dopo il router (stg_issue_ no-op)
+        if (I.stg_on) I.stg_issue_(0);   // staging: la copia del layer 0 parte subito, quella del layer il+1 a inizio di il (no-op se chunk TON)
         for (int il = 0; il < NL; ++il) {
             const Impl::LayerDev& L = I.ld[il];
             if (I.stg_on && il + 1 < NL) I.stg_issue_(il + 1);
@@ -675,18 +675,96 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                     ring_dtab = ring_dtab_buf.data();
                 }
                 const bool staged = !use_ring && I.stg_on && L.stg_ok;
-                if (staged) {
-                    // staging DMA: gli expert host sono gia' (o stanno arrivando) in VRAM nel buffer del layer
+                // Chunk TON (T < stream_floor, es. verifica spec con N piccolo): staging SELECTIVO.
+                // La copia bulk dell'intero host block del layer (15.3 GB) costa ~830ms per chunk e la
+                // verifica spec (T=2-3) crolla a 2 tok/s. Si copiano SOLO gli expert selezionati dal
+                // router (T*K unici, ~26-45 MB/layer), come nel percorso decode (see moe() in orchestration).
+                bool ton_sel = staged && I.ton_pending && K <= 64;
+                if (ton_sel) {
+                    for (int k = 0; k < 3; ++k)
+                        if (L.exp_per[k] == 0 || !L.exp_host[k] || L.exp_hi[k].size() != (size_t)NE) { ton_sel = false; break; }
+                }
+                if (ton_sel) {
                     prof_begin();
 #ifndef Q4_CUDA_EMU
                     if (stg_log) cudaEventRecord(sev[2 * (size_t)il], cur_stream());
 #endif
-                    I.stg_wait_(il);
+                    const int b = il & 1;
+                    static std::vector<int> sel_seen;   // [NE] stamp per dedup tra i token del chunk
+                    static int sel_stamp = 0;
+                    if ((int)sel_seen.size() != NE) sel_seen.assign(NE, -1);
+                    ++sel_stamp;
+                    std::vector<int> ids_h((size_t)T * K);
+#ifndef Q4_CUDA_EMU
+                    // ids del layer il per tutti i T token: layout [T][NL*K] (stride NL*K) -> cudaMemcpy2D
+                    ck(cudaMemcpy2D(ids_h.data(), (size_t)K * sizeof(int), ids_base,
+                                    (size_t)ids_stride * sizeof(int), (size_t)K * sizeof(int), T,
+                                    cudaMemcpyDeviceToHost), "stg sel ids");
+#else
+                    for (int t = 0; t < T; ++t)
+                        memcpy(ids_h.data() + (size_t)t * K, ids_base + (size_t)t * ids_stride, (size_t)K * sizeof(int));
+#endif
+                    double sel_mb = 0.0;
+#ifndef Q4_CUDA_EMU
+                    ck(cudaStreamWaitEvent(I.stg_stream, I.stg_freed[b], 0), "stg sel wait freed");
+#endif
+                    for (int t = 0; t < T; ++t) {
+                        for (int j = 0; j < K; ++j) {
+                            const int e = ids_h[(size_t)t * K + j];
+                            if (e < 0 || e >= NE || sel_seen[e] == sel_stamp) continue;
+                            sel_seen[e] = sel_stamp;
+                            for (int k = 0; k < 3; ++k) {
+                                const int hi = L.exp_hi[k][e];
+                                if (hi < 0) continue;   // expert residente in VRAM: niente da copiare
+                                const int64_t per = L.exp_per[k];
+#ifndef Q4_CUDA_EMU
+                                ck(cudaMemcpyAsync(I.stg_buf[b] + L.stg_off[k] + (size_t)hi * per,
+                                                  L.exp_host[k] + (size_t)hi * per, (size_t)per,
+                                                  cudaMemcpyHostToDevice, I.stg_stream), "stg sel copy");
+#else
+                                memcpy(I.stg_buf[b] + L.stg_off[k] + (size_t)hi * per,
+                                       L.exp_host[k] + (size_t)hi * per, (size_t)per);
+#endif
+                                sel_mb += (double)per / 1048576.0;
+                            }
+                        }
+                    }
+#ifndef Q4_CUDA_EMU
+                    ck(cudaEventRecord(I.stg_done[b], I.stg_stream), "stg sel record");
+                    ck(cudaStreamWaitEvent(cur_stream(), I.stg_done[b], 0), "stg sel wait");
+#endif
+                    stg_mb += sel_mb;
 #ifndef Q4_CUDA_EMU
                     if (stg_log) cudaEventRecord(sev[2 * (size_t)il + 1], cur_stream());
 #endif
-                    stg_mb += (L.stg_nb[0] + L.stg_nb[1] + L.stg_nb[2]) / 1048576.0;
-                    prof_end("stage_attesa");   // con Q4_PF_PROF i dsync serializzano: l'overlap vero si vede dai tok/s del prefill
+                    prof_end("stage_attesa");
+                    prof_begin();
+                    ring_gtab = L.gtab_s;
+                    ring_utab = L.utab_s;
+                    ring_dtab = L.dtab_s;
+                } else if (staged) {
+                    if (I.ton_pending) {
+                        // Fallback TON (K > 64 o tabelle non valide): copia bulk sincrona del layer sul
+                        // stream di calcolo. stg_issue_ non ha copiato (ton_pending): l'ordine su
+                        // cur_stream garantisce che il MoE del layer il-2 (stesso buffer) sia finito.
+                        for (int k = 0; k < 3; ++k) {
+                            if (L.stg_nb[k] == 0 || !L.exp_host[k]) continue;
+                            h2d(I.stg_buf[il & 1] + L.stg_off[k], L.exp_host[k], L.stg_nb[k]);
+                        }
+                        stg_mb += (L.stg_nb[0] + L.stg_nb[1] + L.stg_nb[2]) / 1048576.0;
+                    } else {
+                        // staging DMA: gli expert host sono gia' (o stanno arrivando) in VRAM nel buffer del layer
+                        prof_begin();
+#ifndef Q4_CUDA_EMU
+                        if (stg_log) cudaEventRecord(sev[2 * (size_t)il], cur_stream());
+#endif
+                        I.stg_wait_(il);
+#ifndef Q4_CUDA_EMU
+                        if (stg_log) cudaEventRecord(sev[2 * (size_t)il + 1], cur_stream());
+#endif
+                        stg_mb += (L.stg_nb[0] + L.stg_nb[1] + L.stg_nb[2]) / 1048576.0;
+                        prof_end("stage_attesa");   // con Q4_PF_PROF i dsync serializzano: l'overlap vero si vede dai tok/s del prefill
+                    }
                     prof_begin();
                     ring_gtab = L.gtab_s;
                     ring_utab = L.utab_s;

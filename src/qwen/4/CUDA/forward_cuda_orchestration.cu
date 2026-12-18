@@ -779,23 +779,10 @@ void GpuForward::Impl::stg_issue_(int il) {
     const LayerDev& D = ld[il];
     if (!D.stg_ok) return;
     const int b = il & 1;
-    // Chunk TON: stg_ton_begin_ ha gia' marcato il chunk; qui si copia tutto il layer in una volta
-    // (niente eventi freed: stg_release_ sara' no-op finche' ton_pending).
-    if (ton_pending) {
-        if (ton_pending_layer < 0) ton_pending_layer = il;   // prima issue del chunk
-#ifndef Q4_CUDA_EMU
-        ck(cudaStreamWaitEvent(stg_stream, stg_freed[b], 0), "stg wait freed");
-#endif
-        for (int k = 0; k < 3; ++k) {
-            if (D.stg_nb[k] == 0 || !D.exp_host[k]) continue;
-#ifndef Q4_CUDA_EMU
-            ck(cudaMemcpyAsync(stg_buf[b] + D.stg_off[k], D.exp_host[k], D.stg_nb[k], cudaMemcpyHostToDevice, stg_stream), "stg copy");
-#else
-            memcpy(stg_buf[b] + D.stg_off[k], D.exp_host[k], D.stg_nb[k]);
-#endif
-        }
-        return;   // niente stg_done: la sincronizzazione e' in stg_wait_ (dsync del chunk)
-    }
+    // Chunk TON (T < stream_floor): NESSUNA copia bulk. Il prefill fa staging SELECTIVO per layer
+    // dopo il router (solo gli expert selezionati, come il decode): la copia bulk dell'intero host
+    // block (15.3 GB) costa ~830ms per chunk e la verifica spec (T=2-3) crolla a 2 tok/s.
+    if (ton_pending) return;
 #ifndef Q4_CUDA_EMU
     ck(cudaStreamWaitEvent(stg_stream, stg_freed[b], 0), "stg wait freed");   // il MoE che usava questo buffer e' finito
 #endif
@@ -814,15 +801,9 @@ void GpuForward::Impl::stg_issue_(int il) {
 
 void GpuForward::Impl::stg_wait_(int il) {
     if (!stg_on || il < 0 || il >= h.n_layer || !ld[il].stg_ok) return;
-    // Chunk TON: la prima wait del chunk sincronizza lo stream di copia (tutti i layer gia' caricati
-    // da stg_issue_ con il fast-path TON) e azzera la pending flag per il chunk successivo.
-    if (ton_pending && il == ton_pending_layer) {
-        ton_pending = false;
-#ifndef Q4_CUDA_EMU
-        dsync();   // ferma lo stream di copia: i buffer staging contengono gia' gli expert del chunk
-#endif
-        return;
-    }
+    // Chunk TON: la wait selettiva e' fatta inline nel moe() del prefill (dopo il router),
+    // per layer, con gli eventi stg_done/stg_freed (come il percorso decode).
+    if (ton_pending) return;
 #ifndef Q4_CUDA_EMU
     ck(cudaStreamWaitEvent(cur_stream(), stg_done[il & 1], 0), "stg wait done");
 #endif
@@ -830,7 +811,6 @@ void GpuForward::Impl::stg_wait_(int il) {
 
 void GpuForward::Impl::stg_release_(int il) {
     if (!stg_on || il < 0 || il >= h.n_layer || !ld[il].stg_ok) return;
-    if (ton_pending) return;   // chunk TON: niente eventi freed (stg_issue_ non ha copiato per-layer)
 #ifndef Q4_CUDA_EMU
     ck(cudaEventRecord(stg_freed[il & 1], cur_stream()), "stg record freed");
 #endif
