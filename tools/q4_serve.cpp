@@ -627,6 +627,39 @@ int main(int argc, char** argv) {
             const char* e = getenv("Q4_PROMOTE_PATH");
             return e ? std::string(e) : std::string("used.q4exp");
         }();
+        // Cap per layer: quanti esperti sono marcati nella lista di calibrazione INIZIALE (quella
+        // caricata all'avvio). Il promote runtime NON deve mai superare questo cap per layer:
+        // se la lista iniziale aveva 100 esperti, al massimo 100 restano in VRAM.
+        // Q4_PROMOTE_SHRINK=1 (default): in piu' stringe al set realmente HOT (count>0 nell'ultimo
+        // window) cosi' se sono sempre gli stessi 8, restano 8 e non 100. =0: comportamento legacy
+        // (top-n_keep da budget VRAM, ma sempre cappato dalla lista).
+        std::vector<int> list_cap((size_t)NL, NE);
+        const int promote_shrink = [] {
+            const char* e = getenv("Q4_PROMOTE_SHRINK");
+            return e ? atoi(e) : 1;
+        }();
+        {
+            std::string init_path = expert_list;
+            if (init_path.empty()) {
+                const char* e = getenv("Q4_EXPERT_LIST");
+                if (e && *e) init_path = e;
+            }
+            ExpertList init_el;
+            if (!init_path.empty() && expert_list_load(init_path, init_el)
+                && init_el.n_layer == NL && init_el.n_expert == NE) {
+                int tot = 0;
+                for (int il = 0; il < NL; ++il) {
+                    int c = 0;
+                    for (int e = 0; e < NE; ++e) if (init_el.used[il][e]) ++c;
+                    list_cap[(size_t)il] = c > 0 ? c : NE;
+                    tot += list_cap[(size_t)il];
+                }
+                fprintf(stderr, "[promote] cap dalla lista iniziale %s: %d/%d esperti marcati (media %.1f/layer, shrink=%d)\n",
+                        init_path.c_str(), tot, NL * NE, NL ? (double)tot / NL : 0.0, promote_shrink);
+            } else {
+                fprintf(stderr, "[promote] nessuna lista iniziale valida: cap = %d esperti/layer (shrink=%d)\n", NE, promote_shrink);
+            }
+        }
         std::vector<std::vector<int>> exp_counts((size_t)NL, std::vector<int>((size_t)NE, 0));
         long long routed_tokens = 0;   // token visti davvero da on_route dall'ultimo rebalance (prefill + decode)
         if (promote_every > 0 && gpu_full) {
@@ -1128,15 +1161,20 @@ int main(int argc, char** argv) {
                 double frac = tot_exp > 0.0 ? st.expert_vram_gb / tot_exp : 0.5;
                 if (frac < 0.0) frac = 0.0;
                 if (frac > 1.0) frac = 1.0;
-                int n_keep = (int)((double)NE * frac);
-                if (n_keep < 1) n_keep = 1;
-                if (n_keep > NE) n_keep = NE;
-                fprintf(stderr, "[promote] keep top-%d/%d experts per layer (VRAM frac=%.2f)\n", n_keep, NE, frac);
+                int n_keep_vram = (int)((double)NE * frac);
+                if (n_keep_vram < 1) n_keep_vram = 1;
+                if (n_keep_vram > NE) n_keep_vram = NE;
 
+                // Keep per layer:
+                //   cap = esperti marcati nella lista iniziale (tetto assoluto, mai superato)
+                //   hot = esperti con count>0 nell'ultimo window (il set realmente caldo)
+                //   shrink=1: keep = min(cap, hot)  -> se sono sempre gli stessi 8, tieni 8
+                //   shrink=0: keep = min(cap, max(hot, n_keep_vram))  -> legacy, ma cappato dalla lista
                 ExpertList elist;
                 elist.n_layer = NL;
                 elist.n_expert = NE;
                 elist.used.assign((size_t)NL, std::vector<uint8_t>((size_t)NE, 0));
+                int tot_keep = 0;
                 for (int il = 0; il < NL; ++il) {
                     std::vector<int> order((size_t)NE);
                     for (int e = 0; e < NE; ++e) order[(size_t)e] = e;
@@ -1145,8 +1183,18 @@ int main(int argc, char** argv) {
                         if (cnt[a] != cnt[b]) return cnt[a] > cnt[b];
                         return a < b;
                     });
-                    for (int j = 0; j < n_keep; ++j) elist.used[il][(size_t)order[(size_t)j]] = 1;
+                    int hot = 0;
+                    for (int e = 0; e < NE; ++e) if (cnt[e] > 0) ++hot;
+                    const int cap = list_cap[(size_t)il];
+                    int keep = promote_shrink
+                        ? std::min(cap, std::max(hot, 1))
+                        : std::min(cap, std::max(hot, n_keep_vram));
+                    if (keep < 1) keep = 1;
+                    if (keep > NE) keep = NE;
+                    tot_keep += keep;
+                    for (int j = 0; j < keep; ++j) elist.used[il][(size_t)order[(size_t)j]] = 1;
                 }
+                fprintf(stderr, "[promote] keep %d/%d experts (shrink=%d, VRAM frac=%.2f)\n", tot_keep, NL * NE, promote_shrink, frac);
                 // Write updated used.q4exp
                 if (!expert_list_save(promote_path, elist))
                     fprintf(stderr, "[promote] WARN: cannot write %s\n", promote_path.c_str());
