@@ -32,7 +32,6 @@ set -u
 cd "$(dirname "$0")"
 
 
-rm build_cuda/ -r
 # ---- parse args ----
 CONF="serve_89.conf"
 HOST=""
@@ -66,6 +65,7 @@ export CUDAVER
 # ---- [1/2] BUILD optimized sm_89 ----
 if [ "$NO_BUILD" != "1" ]; then
   echo "== [1/2] BUILD sm_89 (nvcc -O3 --ptxas-options=-O3) =="
+  rm build_cuda/ -r
   if [ -n "$CUDA_HOME" ]; then
     cmake -S . -B build_cuda \
       -DQ4_CUDA=ON \
@@ -105,7 +105,7 @@ done < "$CONF"
 
 # ---- calibrate experts list (reuse the conf's model/ctx/list) ----
 MODEL="${Q4_MODEL:-}"
-LIST="${Q4_EXPERT_LIST:-used.q4exp}"
+LIST="${Q4_EXPERT_LIST:-hot.q4exp}"
 CTX="${Q4_CTX:-2048}"
 PROMPT="The capital of France is"
 PROMPTS=""
@@ -130,9 +130,9 @@ else
   CAL="calib.txt"
   [ -n "$PROMPTS" ] && CAL="--prompts $PROMPTS" || CAL="--stdin"
   if [ "$HAVE_GPU" = "1" ] && [ -f build_cuda/q4_experts_cuda ]; then
-    printf '%s\n' "$PROMPT" | ./build_cuda/q4_experts_cuda "$MODEL" "$LIST" --ctx "$CTX" --gpu --prompts $CAL
+    printf '%s\n' "$PROMPT" | ./build_cuda/q4_experts_cuda "$MODEL" "$LIST" --ctx "$CTX" --topk 16  --gpu --prompts $CAL
   else
-    printf '%s\n' "$PROMPT" | ./build/q4_experts "$MODEL" "$LIST" --ctx "$CTX" --prompts $CAL
+    printf '%s\n' "$PROMPT" | ./build/q4_experts "$MODEL" "$LIST" --ctx "$CTX" --topk 16 --prompts $CAL
   fi
   [ -f "$LIST" ] || { echo "ERRORE: experts list not produced"; exit 1; }
 fi
