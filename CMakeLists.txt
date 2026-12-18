@@ -95,6 +95,7 @@ if(Q4_CUDA)
     src/qwen/4/CUDA/forward_cuda_kernels.cu
     src/qwen/4/CUDA/forward_cuda_orchestration.cu
     src/qwen/4/CUDA/forward_cuda_prefill.cu
+    src/qwen/4/CUDA/forward_cuda_spec.cu
     src/qwen/4/CUDA/forward_cuda.cu
     src/qwen/3.6/CUDA/forward_cuda.cu
   )
@@ -113,6 +114,17 @@ if(Q4_CUDA)
   add_executable(q4_serve_q36 tools/q4_serve_q36.cpp)
   target_compile_definitions(q4_serve_q36 PRIVATE Q4_GPU_FULL)
   target_link_libraries(q4_serve_q36 q4gpu)
+
+  # Speculative multi-token decode standalone (MTP chain + verifica batchata + rollback stato).
+  # Non tocca q4_serve.cpp: binario separato, greedy only, flag --spec-n N.
+  add_executable(q4_serve_spec tools/q4_serve_spec.cpp)
+  target_compile_definitions(q4_serve_spec PRIVATE Q4_GPU_FULL)
+  target_link_libraries(q4_serve_spec q4gpu)
+
+  # Daemon JSON-lines per app.py: stesso protocollo di q4_serve_cuda ma con spec decode.
+  add_executable(q4_serve_spec_cuda tools/q4_serve_spec_daemon.cpp)
+  target_compile_definitions(q4_serve_spec_cuda PRIVATE Q4_GPU_FULL)
+  target_link_libraries(q4_serve_spec_cuda q4gpu)
 
   # GPU forward (Q36GpuForward) vs numpy reference su mini.gguf: isolate bug dei kernel GPU qwen35moe.
   add_executable(test_gpu_q36 tests/test_gpu_q36.cpp)

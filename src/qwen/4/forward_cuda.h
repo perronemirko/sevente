@@ -80,6 +80,33 @@ struct StateBlob {
     void mtp_reset();
     int mtp_pos() const;
 
+    // ---- Speculative multi-token (ADDITIVO: i metodi esistenti non cambiano; richiede Q4_MTP_GPU=1) ----
+    // Checkpoint per il speculative decode: stato ricorrente (StateBlob: pos, mtp_pos, prev1/2, QSA)
+    // + residuo del tronco d_tres [HC] al momento del checkpoint. Serve per il rollback dopo una
+    // verifica batchata che ha consumato piu' token di quanti ne siano stati accettati.
+    struct SpecCkpt {
+        StateBlob blob;
+        std::vector<float> tres;
+    };
+    bool spec_available() const;
+    // Draft a catena di n token col blocco MTP: la prima corsa consuma first_token con d_tres (residuo
+    // del tronco), le successive incatenano il residuo del draft (d2d d_tres <- d_res). mtp_pos avanza di n.
+    // Richiede mtp_pos == pos e d_tres valido (residuo del tronco dopo l'ultimo token consumato).
+    int spec_draft_chain(int first_token, int n, int* out);
+    // Prefill batchato SENZA logits + sync di d_tres (residuo dopo l'ultimo token). n deve stare in un chunk.
+    void spec_prefill_chunk(const int* tokens, int n);
+    // Prefill batchato + testa LM per TUTTE le posizioni: out [n * n_vocab] (logits dopo ogni token).
+    // Sync anche di d_tres. n deve stare in un chunk (il decode spec usa n piccolo).
+    const float* prefill_logits_all(const int* tokens, int n, std::vector<float>& out);
+    // Warm della K/V di draft su un chunk gia' prefattato: per ogni token j, d_tres := pb_res[j]
+    // (residuo del tronco dopo il token j) e mtp_run(token_j, senza logits). mtp_pos avanza di n.
+    void spec_warm_chunk(const int* tokens, int n);
+    // d_tres := pb_res[row] (residuo della riga `row` dell'ultimo chunk di prefill).
+    void spec_set_tres_pb(int row);
+    // Checkpoint con residuo (state_get + d2h di d_tres) / ripristino (state_put + h2d di d_tres).
+    bool spec_ckpt_get(SpecCkpt& s);
+    bool spec_ckpt_put(const SpecCkpt& s);
+
     // Chiamati DOPO lo step (i dati vengono dal device a fine token).
     std::function<void(int il, const int32_t* ids, const float* w, int k)> on_route;
     // Debug: se impostato, ogni layer fa un sync e copia la residua (lento).

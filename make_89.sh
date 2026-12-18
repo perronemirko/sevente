@@ -7,12 +7,14 @@
 # make_89.sh - build optimized for the RTX 4090 (sm_89 / Ada) and then launch the server
 # (server/app.py) with the Q4_* environment variables read from a .conf file.
 #
-#   uso: ./make_89.sh [--conf serve_89.conf] [--host 127.0.0.1] [--port 4332] [--no-build]
+#   uso: ./make_89.sh [--conf serve_89.conf] [--host 127.0.0.1] [--port 4332] [--no-build] [--spec]
 #
 #   --conf FILE   .conf di env var (default: serve_89.conf, next to this script).
 #   --host H      host for uvicorn (default: from conf, else 127.0.0.1).
 #   --port P      port for uvicorn (default: from conf, else 4332).
 #   --no-build    skip the build, only launch (reuse an existing build_cuda).
+#   --spec        usa il daemon speculative multi-token (q4_serve_spec_cuda) invece di q4_serve_cuda.
+#                 Imposta Q4_SERVE_BIN + Q4_MTP_GPU=1; N draft per iterazione da Q4_SPEC_N (conf, default 4).
 #
 # The build uses the REAL nvcc (the /usr/bin/nvcc wrapper needs CUDAVER set) and targets
 # sm_89 with -O3 + --ptxas-options=-O3 (max SASS optimization for the 4090).
@@ -37,6 +39,7 @@ CONF="serve_89.conf"
 HOST=""
 PORT=""
 NO_BUILD=0
+SPEC=0
 args=("$@")
 i=0
 while [ $i -lt ${#args[@]} ]; do
@@ -45,6 +48,7 @@ while [ $i -lt ${#args[@]} ]; do
     --host)     HOST="${args[$((i+1))]}"; i=$((i+2)) ;;
     --port)     PORT="${args[$((i+1))]}"; i=$((i+2)) ;;
     --no-build) NO_BUILD=1; i=$((i+1)) ;;
+    --spec)     SPEC=1; i=$((i+1)) ;;
     --*)        i=$((i+1)) ;;
     *)          i=$((i+1)) ;;
   esac
@@ -143,6 +147,14 @@ echo
 [ -n "$PORT" ] && export PORT
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-4332}"
+
+# --spec: daemon speculative multi-token (gestione separata dal daemon standard).
+if [ "$SPEC" = "1" ]; then
+  export Q4_SERVE_BIN=./build_cuda/q4_serve_spec_cuda
+  export Q4_MTP_GPU=1
+  [ -f "$Q4_SERVE_BIN" ] || { echo "ERRORE: $Q4_SERVE_BIN non trovato (build fallita?)"; exit 2; }
+  echo "spec: daemon=$Q4_SERVE_BIN Q4_SPEC_N=${Q4_SPEC_N:-4}"
+fi
 
 echo "env: $(env | grep -oE '^Q4_[A-Z_]+' | sort | tr '\n' ' ')"
 echo "prefill/ring env:"

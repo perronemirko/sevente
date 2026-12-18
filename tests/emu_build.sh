@@ -9,7 +9,7 @@ R=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p /tmp/q4emu
 # Compile each CUDA TU as C++ (the emulator turns __global__/__device__ into plain functions).
 CU=""
-for f in forward_cuda_kernels forward_cuda_orchestration forward_cuda_prefill forward_cuda; do
+for f in forward_cuda_kernels forward_cuda_orchestration forward_cuda_prefill forward_cuda_spec forward_cuda; do
   o="/tmp/q4emu/${f}.o"
   g++ -std=c++14 -O2 -pthread -DQ4_CUDA_EMU -x c++ -I"$R/src" -I"$R/src/qwen/4/CUDA" -c "src/qwen/4/CUDA/${f}.cu" -o "$o"
   CU="$CU $o"

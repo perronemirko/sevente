@@ -373,6 +373,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
         // done inside the layer loop below (at ple_layer)
 
         // 4. per-layer forward
+        if (I.stg_on) I.stg_ton_begin_(T);   // chunk TON (T < Q4_PF_STREAM_MIN): staging a chunk, non per-layer
         if (I.stg_on) I.stg_issue_(0);   // staging: la copia del layer 0 parte subito, quella del layer il+1 a inizio di il
         for (int il = 0; il < NL; ++il) {
             const Impl::LayerDev& L = I.ld[il];

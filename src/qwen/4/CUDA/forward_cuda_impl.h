@@ -193,6 +193,13 @@ struct GpuForward::Impl {
     void stg_wait_(int il);         // lo stream di calcolo aspetta la copia del layer il
     void stg_release_(int il);      // segna il buffer del layer il come riutilizzabile
     void stg_sync_();               // aspetta che tutto sia fermo (prima di un rebalance)
+    // Chunk TON (T < Q4_PF_STREAM_MIN, es. verifica spec con N piccolo): il prefetch per-layer non
+    // copre la DMA, quindi si carica tutto il chunk in una volta (stg_issue_ fast-path) e la prima
+    // stg_wait_ del chunk sincronizza lo stream di copia. Evita 40 riscariche PCIe per chunk.
+    bool ton_pending = false;
+    int ton_pending_layer = -1;
+    int ton_T = 0;                  // T del chunk corrente (0 = non ancora settato)
+    void stg_ton_begin_(int T);     // chiamato a inizio chunk dal prefill: marca il chunk TON se T < floor
 
     // MTP (Q4_MTP_GPU=1): il blocco di draft e' il layer di indice n_layer (ld/kcache/vcache/kq8/vq8/d_ids hanno n_layer+1 voci).
     // Usa gli stessi scratch del tronco (d_res ecc.): il residuo del tronco va copiato in d_tres a fine step().
