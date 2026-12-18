@@ -19,7 +19,9 @@
 #include "forward_cuda_launch.h"
 #include "forward_cuda_kernels.h"
 namespace q4 {
+class GpuForwardSpec;   // friend: accesso a Impl per i draft paralleli (forward_cuda_spec.h)
 struct GpuForward::Impl {
+    friend class GpuForwardSpec;
     const Model& m;
     const Hparams& h;
     int max_ctx, pos = 0;

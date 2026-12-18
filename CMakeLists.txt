@@ -96,6 +96,7 @@ if(Q4_CUDA)
     src/qwen/4/CUDA/forward_cuda_orchestration.cu
     src/qwen/4/CUDA/forward_cuda_prefill.cu
     src/qwen/4/CUDA/forward_cuda_spec.cu
+    src/qwen/4/CUDA/forward_cuda_spec_impl.cu
     src/qwen/4/CUDA/forward_cuda.cu
     src/qwen/3.6/CUDA/forward_cuda.cu
   )

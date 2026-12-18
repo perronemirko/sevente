@@ -133,6 +133,7 @@ struct StateBlob {
 private:
     struct Impl;
     Impl* p_;
+    friend class GpuForwardSpec;   // accesso a Impl per i draft paralleli (forward_cuda_spec.h)
 };
 
 }  // namespace q4

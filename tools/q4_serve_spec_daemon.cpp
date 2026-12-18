@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "../src/qwen/4/forward_cuda.h"
+#include "../src/qwen/4/forward_cuda_spec.h"
 #include "../src/tokenizer.h"
 #include "../src/safetensors.h"
 
@@ -121,8 +122,10 @@ int main(int argc, char** argv) {
 
         fprintf(stderr, "[spec-daemon] model arch=%s layers=%d vocab=%d ctx=%d eos=%d spec_n=%d\n",
                 h.arch_name.c_str(), h.n_layer, h.n_vocab, ctx, h.eos_id, spec_n);
-        GpuForward fw(m, ctx, evram, expert_list, kv_host, kv_q8, false);
+        GpuForwardSpec fw(m, ctx, spec_n, evram, expert_list, kv_host, kv_q8);
         if (!fw.mtp_available()) { fprintf(stderr, "ERRORE: blocco MTP assente (serve Q4_MTP_GPU=1 e un modello col blocco nextn)\n"); return 1; }
+        fprintf(stderr, "[spec-daemon] n_lanes=%d draft_kv=%.1f MB scratch=%.1f MB\n",
+                fw.n_lanes(), fw.stats().draft_kv_bytes / 1048576.0, fw.stats().draft_scratch_bytes / 1048576.0);
 
         fprintf(stdout, "READY model=%s vocab=%d ctx=%d cancel=1\n", path.c_str(), h.n_vocab, ctx);
         fflush(stdout);
@@ -164,17 +167,18 @@ int main(int argc, char** argv) {
                 const int n = std::min(CS, (int)seq.size() - i);
                 const bool last = (i + n == (int)seq.size());
                 if (last) {
-                    lg = fw.prefill(seq.data() + i, n, true);
-                    fw.spec_set_tres_pb(n - 1);
+                    lg = fw.trunk().prefill(seq.data() + i, n, true);
                 } else {
-                    fw.spec_prefill_chunk(seq.data() + i, n);
+                    fw.trunk().prefill(seq.data() + i, n, false);
                 }
-                fw.spec_warm_chunk(seq.data() + i, n);
                 i += n;
             }
+            // Warm della K/V di draft: il tronco ha gia' visto tutto il prompt; il draft deve
+            // vedere lo stesso prefisso. spec_warm_chunk del trunk (GpuForward) va bene.
+            fw.trunk().spec_warm_chunk(seq.data(), (int)seq.size());
             const double prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_all).count();
-            fprintf(stderr, "[spec-daemon] prefill %zu tok in %.2fs (%.0f tok/s) | mtp_pos=%d pos=%d\n",
-                    seq.size(), prefill_s, seq.size() / std::max(prefill_s, 1e-9), fw.mtp_pos(), fw.pos());
+            fprintf(stderr, "[spec-daemon] prefill %zu tok in %.2fs (%.0f tok/s) | pos=%d\n",
+                    seq.size(), prefill_s, seq.size() / std::max(prefill_s, 1e-9), fw.pos());
 
             // Decode spec (greedy)
             const int eos = h.eos_id;
@@ -222,14 +226,14 @@ int main(int argc, char** argv) {
 
                 const int room = ctx - fw.pos() - 2;
                 const int Neff = std::min(N, room);
-                if (Neff < 1) { lg = fw.step(t0); continue; }
+                if (Neff < 1) { lg = fw.trunk().step(t0); continue; }
 
-                GpuForward::SpecCkpt ck;
+                GpuForwardSpec::SpecCkpt ck;
                 if (!fw.spec_ckpt_get(ck)) throw std::runtime_error("spec_ckpt_get fallito");
-                fw.spec_draft_chain(t0, Neff, drafts.data());
+                fw.spec_draft_parallel(t0, drafts.data());
                 feed[0] = t0;
                 for (int j = 0; j < Neff; ++j) feed[1 + j] = drafts[j];
-                fw.prefill_logits_all(feed.data(), Neff + 1, L);
+                fw.spec_verify(feed.data(), Neff + 1, L);
                 int k = 0;
                 bool eos_hit = false;
                 while (k < Neff) {
@@ -250,14 +254,14 @@ int main(int argc, char** argv) {
 
                 if (k == Neff) {
                     lg = L.data() + (size_t)Neff * h.n_vocab;
-                    fw.mtp_warm(drafts[Neff - 1]);
+                    fw.trunk().mtp_warm(drafts[Neff - 1]);
                 } else {
                     fw.spec_ckpt_put(ck);
                     refeed.clear();
                     refeed.push_back(t0);
                     for (int j = 0; j < k; ++j) refeed.push_back(drafts[j]);
-                    fw.prefill(refeed.data(), (int)refeed.size(), false);
-                    fw.spec_warm_chunk(refeed.data(), (int)refeed.size());
+                    fw.trunk().prefill(refeed.data(), (int)refeed.size(), false);
+                    fw.trunk().spec_warm_chunk(refeed.data(), (int)refeed.size());
                     lg = L.data() + (size_t)k * h.n_vocab;
                 }
             }
