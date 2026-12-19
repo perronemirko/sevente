@@ -493,18 +493,18 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                             // Selection: top-k pools -> cells (stesso sel_cell per tutti i T token).
                             const int n_pool = (I.pos + T + I.idx_kpool - 1) / I.idx_kpool;
                             const int n_top = std::min(n_pool, I.idx_top_k / I.idx_kpool);
-                            // k_idx_score: score di ogni pool contro la query (causal self-mask dentro il kernel).
-                            // d_iqraw e' gia' popolato da mvb(L.idx_k, ...) nel QSA indexer sopra.
-                            // k_idx_q: query per head (RMS-norm + rope).
+                            // Project last token's query for pool selection (d_iqraw was NOT populated by mvb(L.idx_k,...) above).
+                            mvb(L.idx_q, I.pb_cur + (size_t)(T - 1) * E, I.d_iqraw, E, I.idx_n_head * I.idx_dim, 1);
+                            // k_idx_q: query per head (RMS-norm + rope) at last token position.
                             Q4_LAUNCH(gk::k_idx_q, I.idx_n_head, kSmBlock, (size_t)(I.idx_dim + 32) * sizeof(float),
-                                      I.d_iqraw, L.iqn, I.d_iq, I.pos, nullptr, h.rope_base, h.rms_eps, I.idx_dim, h.rope_dim);
+                                      I.d_iqraw, L.iqn, I.d_iq, I.pos + T - 1, nullptr, h.rope_base, h.rms_eps, I.idx_dim, h.rope_dim);
                             Q4_LAUNCH(gk::k_idx_score, n_pool, kSmBlock, (size_t)(I.idx_dim + 32) * sizeof(float),
-                                      I.d_iq, I.idx_pool[il], I.d_iscore, I.pos, nullptr, I.idx_n_head, I.idx_dim, I.idx_kpool, 1.0f / sqrtf((float)I.idx_dim));
+                                      I.d_iq, I.idx_pool[il], I.d_iscore, I.pos + T - 1, nullptr, I.idx_n_head, I.idx_dim, I.idx_kpool, 1.0f / sqrtf((float)I.idx_dim));
                             Q4_LAUNCH(gk::k_idx_topk, 1, kSmBlock, gk::kIdxTopkSmem,
                                       I.d_iscore, n_pool, n_top,
                                       I.d_sel_pool, I.d_sel_n + 1, nullptr, I.idx_kpool, n_pool);
                             Q4_LAUNCH(gk::k_sel_expand, 1, kSmBlock, 0,
-                                      I.d_sel_pool, I.d_sel_n + 1, h.idx_kpool, I.pos,
+                                      I.d_sel_pool, I.d_sel_n + 1, h.idx_kpool, I.pos + T - 1,
                                       nullptr, I.d_sel_cells, I.d_sel_n + 2);
                             // Sparse attention: grid = (nh, ns_sparse, T)
                             Q4_LAUNCH(gk::k_attn_sparse_batch_q8,
@@ -547,16 +547,18 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                             // QSA stage 4/5: selection + sparse attention (prefill batched).
                             const int n_pool = (I.pos + T + I.idx_kpool - 1) / I.idx_kpool;
                             const int n_top = std::min(n_pool, I.idx_top_k / I.idx_kpool);
-                            // k_idx_q: query per head (RMS-norm + rope).
+                            // Project last token's query for pool selection.
+                            mvb(L.idx_q, I.pb_cur + (size_t)(T - 1) * E, I.d_iqraw, E, I.idx_n_head * I.idx_dim, 1);
+                            // k_idx_q: query per head (RMS-norm + rope) at last token position.
                             Q4_LAUNCH(gk::k_idx_q, I.idx_n_head, kSmBlock, (size_t)(I.idx_dim + 32) * sizeof(float),
-                                      I.d_iqraw, L.iqn, I.d_iq, I.pos, nullptr, h.rope_base, h.rms_eps, I.idx_dim, h.rope_dim);
+                                      I.d_iqraw, L.iqn, I.d_iq, I.pos + T - 1, nullptr, h.rope_base, h.rms_eps, I.idx_dim, h.rope_dim);
                             Q4_LAUNCH(gk::k_idx_score, n_pool, kSmBlock, (size_t)(I.idx_dim + 32) * sizeof(float),
-                                      I.d_iq, I.idx_pool[il], I.d_iscore, I.pos, nullptr, I.idx_n_head, I.idx_dim, I.idx_kpool, 1.0f / sqrtf((float)I.idx_dim));
+                                      I.d_iq, I.idx_pool[il], I.d_iscore, I.pos + T - 1, nullptr, I.idx_n_head, I.idx_dim, I.idx_kpool, 1.0f / sqrtf((float)I.idx_dim));
                             Q4_LAUNCH(gk::k_idx_topk, 1, kSmBlock, gk::kIdxTopkSmem,
                                       I.d_iscore, n_pool, n_top,
                                       I.d_sel_pool, I.d_sel_n + 1, nullptr, I.idx_kpool, n_pool);
                             Q4_LAUNCH(gk::k_sel_expand, 1, kSmBlock, 0,
-                                      I.d_sel_pool, I.d_sel_n + 1, h.idx_kpool, I.pos,
+                                      I.d_sel_pool, I.d_sel_n + 1, h.idx_kpool, I.pos + T - 1,
                                       nullptr, I.d_sel_cells, I.d_sel_n + 2);
                             // Sparse attention: grid = (nh, ns_sparse, T)
                             Q4_LAUNCH(gk::k_attn_sparse_batch,
