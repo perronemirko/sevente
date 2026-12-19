@@ -147,7 +147,8 @@ __device__ __forceinline__ void ldw(const uint8_t* p, uint32_t* out) {
 
 // ------------------------------------------------------------------ dot di una riga quantizzata con x (in shared)
 // Un gruppo di nl lane (nl = 1,2,4,..,32) per riga; ogni lane copre unita' di lavoro a passo nl. Ritorna la somma PARZIALE.
-// type: id GGUF (0 F32, 1 F16, 30 BF16, 8 Q8_0, 12 Q4_K, 13 Q5_K, 14 Q6_K, 20 IQ4_NL). Layout = dequant.cpp.
+// type: id GGUF (0 F32, 1 F16, 30 BF16, 2 Q4_0, 3 Q4_1, 6 Q5_0, 7 Q5_1, 8 Q8_0, 9 Q8_1, 12 Q4_K, 13 Q5_K,
+// 14 Q6_K, 20 IQ4_NL). Layout = dequant.cpp.
 __device__ float row_dot(int type, const uint8_t* row, int K, const float* xs, int lane, int nl) {
     float s = 0.0f;
     switch (type) {
@@ -169,6 +170,122 @@ __device__ float row_dot(int type, const uint8_t* row, int K, const float* xs, i
                 const float d = h2f(ld16(p));
                 uint32_t w[8];
                 ldw<8>(p + 2, w);
+                const F4* xb = xrow4(xs, b * 32);
+                float a = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const F4 xv = xb[i];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) a += (float)(int8_t)(w[i] >> (8 * k)) * xv.v[k];
+                }
+                s += d * a;
+            }
+            break;
+        }
+        case 2: {   // Q4_0: half d; uint8 qs[16] (18 B) -> unita' = bloque
+            const int nb = K / 32;
+            for (int b = lane; b < nb; b += nl) {
+                const uint8_t* p = row + (size_t)b * 18;
+                const float d = h2f(ld16(p));
+                uint32_t w[4];
+                ldw<4>(p + 2, w);
+                const F4* xb = xrow4(xs, b * 32);
+                float a = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const F4 xl = xb[i], xh = xb[i + 4];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t q = (w[i] >> (8 * k)) & 0xFFu;
+                        a += (float)((int)(q & 0xF) - 8) * xl.v[k] + (float)((int)(q >> 4) - 8) * xh.v[k];
+                    }
+                }
+                s += d * a;
+            }
+            break;
+        }
+        case 3: {   // Q4_1: half d; half m; uint8 qs[16] (20 B)
+            const int nb = K / 32;
+            for (int b = lane; b < nb; b += nl) {
+                const uint8_t* p = row + (size_t)b * 20;
+                const float d = h2f(ld16(p)), m = h2f(ld16(p + 2));
+                uint32_t w[4];
+                ldw<4>(p + 4, w);
+                const F4* xb = xrow4(xs, b * 32);
+                float a = 0.0f, sx = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const F4 xl = xb[i], xh = xb[i + 4];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t q = (w[i] >> (8 * k)) & 0xFFu;
+                        a += (float)(q & 0xF) * xl.v[k] + (float)(q >> 4) * xh.v[k];
+                        sx += xl.v[k] + xh.v[k];
+                    }
+                }
+                s += d * a + m * sx;
+            }
+            break;
+        }
+        case 6: {   // Q5_0: half d; uint32 qh (bit j = 5a bit di lo j, bit j+16 di hi j); uint8 qs[16]
+            const int nb = K / 32;
+            for (int b = lane; b < nb; b += nl) {
+                const uint8_t* p = row + (size_t)b * 22;
+                const float d = h2f(ld16(p));
+                uint32_t hq, w[4];
+                ldw<1>(p + 2, &hq);
+                ldw<4>(p + 6, w);
+                const F4* xb = xrow4(xs, b * 32);
+                float a = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const F4 xl = xb[i], xh = xb[i + 4];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const int j = i * 4 + k;   // byte di qs: bit j -> lo, bit j+16 -> hi
+                        const uint32_t q = (w[i] >> (8 * k)) & 0xFFu;
+                        const int lo = (int)(q & 0xF) + (((hq >> j) & 1u) ? 16 : 0) - 16;
+                        const int hi = (int)(q >> 4) + ((((hq >> 16) >> j) & 1u) ? 16 : 0) - 16;
+                        a += (float)lo * xl.v[k] + (float)hi * xh.v[k];
+                    }
+                }
+                s += d * a;
+            }
+            break;
+        }
+        case 7: {   // Q5_1: half d; half m; uint32 qh; uint8 qs[16]
+            const int nb = K / 32;
+            for (int b = lane; b < nb; b += nl) {
+                const uint8_t* p = row + (size_t)b * 24;
+                const float d = h2f(ld16(p)), m = h2f(ld16(p + 2));
+                uint32_t hq, w[4];
+                ldw<1>(p + 4, &hq);
+                ldw<4>(p + 8, w);
+                const F4* xb = xrow4(xs, b * 32);
+                float a = 0.0f, sx = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const F4 xl = xb[i], xh = xb[i + 4];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const int j = i * 4 + k;
+                        const uint32_t q = (w[i] >> (8 * k)) & 0xFFu;
+                        a += ((float)(q & 0xF) + (((hq >> j) & 1u) ? 16.0f : 0.0f)) * xl.v[k] +
+                             ((float)(q >> 4) + ((((hq >> 16) >> j) & 1u) ? 16.0f : 0.0f)) * xh.v[k];
+                        sx += xl.v[k] + xh.v[k];
+                    }
+                }
+                s += d * a + m * sx;
+            }
+            break;
+        }
+        case 9: {   // Q8_1: half d; half s; int8 qs[32] (36 B)
+            const int nb = K / 32;
+            for (int b = lane; b < nb; b += nl) {
+                const uint8_t* p = row + (size_t)b * 36;
+                const float d = h2f(ld16(p));
+                uint32_t w[8];
+                ldw<8>(p + 4, w);
                 const F4* xb = xrow4(xs, b * 32);
                 float a = 0.0f;
 #pragma unroll
@@ -501,6 +618,76 @@ __device__ __forceinline__ void dq8(int type, const uint8_t* row, int k0, int pa
             const int8_t* q = (const int8_t*)(p + 2) + 8 * part;
 #pragma unroll
             for (int i = 0; i < 8; ++i) o[i] = d * (float)q[i];
+            break;
+        }
+        case 2: {   // Q4_0
+            const uint8_t* p = row + (size_t)(k0 >> 5) * 18;
+            const float d = h2f(ld16(p));
+            uint32_t w[2];
+            ldw<2>(p + 2 + 8 * (part & 1), w);
+            const int sh = (part >> 1) * 4;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t q = (w[i >> 2] >> (8 * (i & 3) + sh)) & 0xFu;
+                o[i] = d * (float)((int)q - 8);
+            }
+            break;
+        }
+        case 3: {   // Q4_1
+            const uint8_t* p = row + (size_t)(k0 >> 5) * 20;
+            const float d = h2f(ld16(p)), m = h2f(ld16(p + 2));
+            uint32_t w[2];
+            ldw<2>(p + 4 + 8 * (part & 1), w);
+            const int sh = (part >> 1) * 4;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t q = (w[i >> 2] >> (8 * (i & 3) + sh)) & 0xFu;
+                o[i] = d * (float)q + m;
+            }
+            break;
+        }
+        case 6: {   // Q5_0
+            const uint8_t* p = row + (size_t)(k0 >> 5) * 22;
+            const float d = h2f(ld16(p));
+            uint32_t hq, w[2];
+            ldw<1>(p + 2, &hq);
+            ldw<2>(p + 6 + 8 * (part & 1), w);
+            const int sh = (part >> 1) * 4;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int e = 8 * part + i;   // element in block: qh bit e = 5a bit
+                const uint32_t q = (w[i >> 2] >> (8 * (i & 3) + sh)) & 0xFu;
+                const int hi = (int)((hq >> e) & 1u) << 4;
+                o[i] = d * (float)((int)q + hi - 16);
+            }
+            break;
+        }
+        case 7: {   // Q5_1
+            const uint8_t* p = row + (size_t)(k0 >> 5) * 24;
+            const float d = h2f(ld16(p)), m = h2f(ld16(p + 2));
+            uint32_t hq, w[2];
+            ldw<1>(p + 4, &hq);
+            ldw<2>(p + 8 + 8 * (part & 1), w);
+            const int sh = (part >> 1) * 4;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int e = 8 * part + i;
+                const uint32_t q = (w[i >> 2] >> (8 * (i & 3) + sh)) & 0xFu;
+                const int hi = (int)((hq >> e) & 1u) << 4;
+                o[i] = d * (float)((int)q + hi) + m;
+            }
+            break;
+        }
+        case 9: {   // Q8_1: half d; half s; int8 qs[32]
+            const uint8_t* p = row + (size_t)(k0 >> 5) * 36;
+            const float d = h2f(ld16(p));
+            uint32_t w[2];
+            ldw<2>(p + 4 + 8 * part, w);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int8_t q = (int8_t)(w[i >> 2] >> (8 * (i & 3)));
+                o[i] = d * (float)q;
+            }
             break;
         }
         case 20: {  // IQ4_NL: elementi 0..15 = nibble basso dei byte 0..15, 16..31 = nibble alto

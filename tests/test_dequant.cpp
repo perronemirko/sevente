@@ -24,7 +24,8 @@ int main(int argc, char** argv) {
     if (argc < 2) return 2;
     const struct { const char* n; DType t; } T[] = {{"Q8_0", DType::Q8_0}, {"Q4_K", DType::Q4_K}, {"Q5_K", DType::Q5_K},
         {"Q6_K", DType::Q6_K}, {"IQ4_NL", DType::IQ4_NL}, {"Q2_K", DType::Q2_K}, {"Q3_K", DType::Q3_K},
-        {"IQ4_XS", DType::IQ4_XS}, {"F16", DType::F16}, {"BF16", DType::BF16}};
+        {"IQ4_XS", DType::IQ4_XS}, {"Q4_0", DType::Q4_0}, {"Q4_1", DType::Q4_1},
+        {"Q5_0", DType::Q5_0}, {"Q5_1", DType::Q5_1}, {"Q8_1", DType::Q8_1}, {"F16", DType::F16}, {"BF16", DType::BF16}};
     int bad = 0;
     for (auto& e : T) {
         auto raw = slurp(std::string(argv[1]) + "/" + e.n + ".bin");

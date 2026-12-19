@@ -21,7 +21,7 @@ inline size_t xs_bytes(int K) { return (size_t)(K + ((K >> 5) << 2) + 16) * size
 // unita' di lavoro per riga (stessa suddivisione di row_dot) e lane per riga: potenza di 2 <= unita', max 32
 inline int work_units(int type, int K) {
     switch (type) {
-        case 8: case 20: return K / 32;
+        case 2: case 3: case 6: case 7: case 8: case 9: case 20: return K / 32;
         case 12: case 13: return (K / 256) * 4;
         case 14: return (K / 256) * 2;
         case 11: case 21: case 23: return (K / 256) * 8;

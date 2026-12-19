@@ -51,6 +51,71 @@ inline void scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
     }
 }
 
+// block_q4_0: half d; uint8 qs[16]                                       (18 B)
+void deq_q4_0(const uint8_t* x, float* y, int64_t n) {
+    for (int64_t b = 0; b < n / 32; ++b, x += 18, y += 32) {
+        const float d = fp16_to_fp32(ld16(x));
+        const uint8_t* qs = x + 2;
+        for (int j = 0; j < 16; ++j) {
+            y[j] = d * (float)((qs[j] & 0xF) - 8);
+            y[j + 16] = d * (float)((qs[j] >> 4) - 8);
+        }
+    }
+}
+
+// block_q4_1: half d; half m; uint8 qs[16]                              (20 B)
+void deq_q4_1(const uint8_t* x, float* y, int64_t n) {
+    for (int64_t b = 0; b < n / 32; ++b, x += 20, y += 32) {
+        const float d = fp16_to_fp32(ld16(x)), m = fp16_to_fp32(ld16(x + 2));
+        const uint8_t* qs = x + 4;
+        for (int j = 0; j < 16; ++j) {
+            y[j] = d * (float)(qs[j] & 0xF) + m;
+            y[j + 16] = d * (float)(qs[j] >> 4) + m;
+        }
+    }
+}
+
+// block_q5_0: half d; uint32 qh (bit j = 5a bit di j-esimo lo, bit j+16 di hi); uint8 qs[16]  (22 B)
+void deq_q5_0(const uint8_t* x, float* y, int64_t n) {
+    for (int64_t b = 0; b < n / 32; ++b, x += 22, y += 32) {
+        const float d = fp16_to_fp32(ld16(x));
+        uint32_t qh;
+        memcpy(&qh, x + 2, 4);
+        const uint8_t* qs = x + 6;
+        for (int j = 0; j < 16; ++j) {
+            const int hi0 = (int)((qh >> j) & 1u) << 4;
+            const int hi1 = (int)((qh >> (j + 16)) & 1u) << 4;
+            y[j] = d * (float)((qs[j] & 0xF) | hi0) - d * 16.0f;
+            y[j + 16] = d * (float)((qs[j] >> 4) | hi1) - d * 16.0f;
+        }
+    }
+}
+
+// block_q5_1: half d; half m; uint32 qh; uint8 qs[16]                  (24 B)
+void deq_q5_1(const uint8_t* x, float* y, int64_t n) {
+    for (int64_t b = 0; b < n / 32; ++b, x += 24, y += 32) {
+        const float d = fp16_to_fp32(ld16(x)), m = fp16_to_fp32(ld16(x + 2));
+        uint32_t qh;
+        memcpy(&qh, x + 4, 4);
+        const uint8_t* qs = x + 8;
+        for (int j = 0; j < 16; ++j) {
+            const int hi0 = (int)((qh >> j) & 1u) << 4;
+            const int hi1 = (int)((qh >> (j + 16)) & 1u) << 4;
+            y[j] = d * (float)((qs[j] & 0xF) | hi0) + m;
+            y[j + 16] = d * (float)((qs[j] >> 4) | hi1) + m;
+        }
+    }
+}
+
+// block_q8_1: half d; half s; int8 qs[32]                              (36 B)
+void deq_q8_1(const uint8_t* x, float* y, int64_t n) {
+    for (int64_t b = 0; b < n / 32; ++b, x += 36, y += 32) {
+        const float d = fp16_to_fp32(ld16(x));
+        const int8_t* qs = (const int8_t*)(x + 4);
+        for (int j = 0; j < 32; ++j) y[j] = d * (float)qs[j];
+    }
+}
+
 // block_q8_0: half d; int8 qs[32]                                         (34 B)
 void deq_q8_0(const uint8_t* x, float* y, int64_t n) {
     for (int64_t b = 0; b < n / 32; ++b, x += 34, y += 32) {
@@ -257,6 +322,11 @@ void dequant_row(DType t, const void* src, float* dst, int64_t n) {
         case DType::F16: for (int64_t i = 0; i < n; ++i) dst[i] = fp16_to_fp32(ld16(x + 2 * i)); break;
         case DType::BF16: for (int64_t i = 0; i < n; ++i) dst[i] = bf16_to_fp32(ld16(x + 2 * i)); break;
         case DType::Q8_0: deq_q8_0(x, dst, n); break;
+        case DType::Q8_1: deq_q8_1(x, dst, n); break;
+        case DType::Q4_0: deq_q4_0(x, dst, n); break;
+        case DType::Q4_1: deq_q4_1(x, dst, n); break;
+        case DType::Q5_0: deq_q5_0(x, dst, n); break;
+        case DType::Q5_1: deq_q5_1(x, dst, n); break;
         case DType::Q4_K: deq_q4_k(x, dst, n); break;
         case DType::Q5_K: deq_q5_k(x, dst, n); break;
         case DType::Q6_K: deq_q6_k(x, dst, n); break;

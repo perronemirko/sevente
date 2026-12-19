@@ -17,6 +17,9 @@ namespace q4 {
 const char* dtype_name(DType t) {
     switch (t) {
         case DType::F32: return "F32";    case DType::F16: return "F16";
+        case DType::Q4_0: return "Q4_0";  case DType::Q4_1: return "Q4_1";
+        case DType::Q5_0: return "Q5_0";  case DType::Q5_1: return "Q5_1";
+        case DType::Q8_1: return "Q8_1";
         case DType::BF16: return "BF16";  case DType::Q8_0: return "Q8_0";
         case DType::Q2_K: return "Q2_K";  case DType::Q3_K: return "Q3_K";
         case DType::Q4_K: return "Q4_K";  case DType::Q5_K: return "Q5_K";
@@ -29,7 +32,8 @@ const char* dtype_name(DType t) {
 int64_t dtype_block_elems(DType t) {
     switch (t) {
         case DType::F32: case DType::F16: case DType::BF16: return 1;
-        case DType::Q8_0: case DType::IQ4_NL: return 32;
+        case DType::Q8_0: case DType::IQ4_NL:
+        case DType::Q4_0: case DType::Q4_1: case DType::Q5_0: case DType::Q5_1: case DType::Q8_1: return 32;
         case DType::Q2_K: case DType::Q3_K: case DType::Q4_K: case DType::Q5_K:
         case DType::Q6_K: case DType::IQ4_XS: case DType::IQ3_S: case DType::IQ2_S: return 256;
         default: return 0;
@@ -41,6 +45,11 @@ int64_t dtype_block_bytes(DType t) {
         case DType::F16: case DType::BF16: return 2;
         case DType::Q8_0: return 34;
         case DType::IQ4_NL: return 18;
+        case DType::Q4_0: return 18;
+        case DType::Q4_1: return 20;
+        case DType::Q5_0: return 22;
+        case DType::Q5_1: return 24;
+        case DType::Q8_1: return 36;
         case DType::Q2_K: return 84;
         case DType::Q3_K: case DType::IQ3_S: return 110;
         case DType::IQ2_S: return 98;

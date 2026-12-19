@@ -89,6 +89,50 @@ __host__ __device__ float deq_elem(int type, const uint8_t* row, int64_t i) {
             const uint8_t* x = row + b * 34;
             return fp16d(*(const unsigned short*)x) * (float)((int8_t)x[2 + j]);
         }
+        case 2: {                                                   // Q4_0
+            int64_t b = i / 32; int j = (int)(i % 32);
+            const uint8_t* x = row + b * 18;
+            const float d = fp16d(*(const unsigned short*)x);
+            const uint8_t* qs = x + 2;
+            int nib = (j < 16) ? (qs[j] & 0xF) : (qs[j - 16] >> 4);
+            return d * (float)(nib - 8);
+        }
+        case 3: {                                                   // Q4_1
+            int64_t b = i / 32; int j = (int)(i % 32);
+            const uint8_t* x = row + b * 20;
+            const float d = fp16d(*(const unsigned short*)x), m = fp16d(*(const unsigned short*)(x + 2));
+            const uint8_t* qs = x + 4;
+            int nib = (j < 16) ? (qs[j] & 0xF) : (qs[j - 16] >> 4);
+            return d * (float)nib + m;
+        }
+        case 6: {                                                   // Q5_0
+            int64_t b = i / 32; int j = (int)(i % 32);
+            const uint8_t* x = row + b * 22;
+            const float d = fp16d(*(const unsigned short*)x);
+            uint32_t qh; memcpy(&qh, x + 2, 4);
+            const uint8_t* qs = x + 6;
+            const int jj = (j < 16) ? j : (j - 16);
+            const int nib = (j < 16) ? (qs[jj] & 0xF) : (qs[jj] >> 4);
+            const int hi = (int)((qh >> (j < 16 ? jj : jj + 16)) & 1u) << 4;
+            return d * (float)((nib | hi) - 16);
+        }
+        case 7: {                                                   // Q5_1
+            int64_t b = i / 32; int j = (int)(i % 32);
+            const uint8_t* x = row + b * 24;
+            const float d = fp16d(*(const unsigned short*)x), m = fp16d(*(const unsigned short*)(x + 2));
+            uint32_t qh; memcpy(&qh, x + 4, 4);
+            const uint8_t* qs = x + 8;
+            const int jj = (j < 16) ? j : (j - 16);
+            const int nib = (j < 16) ? (qs[jj] & 0xF) : (qs[jj] >> 4);
+            const int hi = (int)((qh >> (j < 16 ? jj : jj + 16)) & 1u) << 4;
+            return d * (float)(nib | hi) + m;
+        }
+        case 9: {                                                   // Q8_1
+            int64_t b = i / 32; int j = (int)(i % 32);
+            const uint8_t* x = row + b * 36;
+            const float d = fp16d(*(const unsigned short*)x);
+            return d * (float)((int8_t)x[4 + j]);
+        }
         case 20: {                                                   // IQ4_NL
             int64_t b = i / 32; int j = (int)(i % 32);
             const uint8_t* x = row + b * 18;
@@ -297,7 +341,8 @@ void matvec_gpu(const TensorInfo& w, int64_t row0, int64_t nrows, const float* x
     if (row0 < 0 || nrows < 0 || row0 + nrows > total) throw std::runtime_error("matvec_gpu out of range: " + w.name);
     const int64_t rb = dtype_row_bytes(w.type, K);
     const int type = (int)w.type;
-    if (type != 0 && type != 1 && type != 30 && type != 8 && type != 12 && type != 13 && type != 14 && type != 20 && type != 21)
+    if (type != 0 && type != 1 && type != 30 && type != 2 && type != 3 && type != 6 && type != 7 &&
+        type != 8 && type != 9 && type != 12 && type != 13 && type != 14 && type != 20 && type != 21)
         throw std::runtime_error("matvec_gpu: unsupported dtype " + std::to_string(type));
 
     // x + y stay in grow-only scratch buffers (small).

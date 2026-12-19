@@ -187,6 +187,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
         bool use_gemm = pf_gemm_env && T >= 16 && rows >= 16 && (Kd % 32) == 0 && (((uintptr_t)x & 15) == 0);
         switch (w.type) {
             case 0: case 1: case 30: case 8: case 20: break;
+            case 2: case 3: case 6: case 7: case 9: break;
             case 12: case 13: case 14: if (Kd % 256 != 0) use_gemm = false; break;
             case 11: case 21: case 23: if (Kd % 256 != 0) use_gemm = false; break;
             default: use_gemm = false; break;
@@ -780,7 +781,8 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                 
                 auto moe_ty_ok = [](int ty, int Kd) {
                     switch (ty) {
-                        case 0: case 1: case 30: case 8: case 20: return Kd % 32 == 0;
+                        case 0: case 1: case 30: case 8: case 20:
+                        case 2: case 3: case 6: case 7: case 9: return Kd % 32 == 0;
                         case 12: case 13: case 14: return Kd % 256 == 0;
                         case 11: case 21: case 23: return Kd % 256 == 0;
                         default: return false;
