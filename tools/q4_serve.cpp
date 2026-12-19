@@ -408,7 +408,7 @@ static void dump_q4_env() {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "uso: %s <shard1.gguf> [--ctx 2048] [--gpu | --gpu-full [--expert-vram-pct P | --expert-vram-gb G] [--expert-list FILE] [--kv-host] [--kv-q8] [--dense-on-ram] | --mmap] [--mtp] [--graph] [--fuse] [--adaptive-conf FILE]\n", argv[0]); return 2; }
+    if (argc < 2) { fprintf(stderr, "uso: %s <shard1.gguf> [--ctx 2048] [--gpu | --gpu-full [--expert-vram-pct P | --expert-vram-gb G] [--expert-list FILE] [--kv-host] [--kv-q8|--kv-q4] [--dense-on-ram] | --mmap] [--mtp] [--graph] [--fuse] [--adaptive-conf FILE]\n", argv[0]); return 2; }
     std::string path = argv[1];
     int ctx = 2048;
     bool gpu = false;
@@ -416,6 +416,7 @@ int main(int argc, char** argv) {
     bool gpu_full = false;
     bool kv_host = false;
     bool kv_q8 = false;
+    bool kv_q4 = false;
     bool mmap = false;
     double evram = -1.0;
     std::string expert_list;
@@ -432,6 +433,7 @@ int main(int argc, char** argv) {
         else if (a == "--gpu-full") gpu_full = true;
         else if (a == "--kv-host") kv_host = true;
         else if (a == "--kv-q8") kv_q8 = true;
+        else if (a == "--kv-q4") kv_q4 = true;   // Q4 ha la precedence su Q8
         else if (a == "--dense-on-ram") setenv("Q4_DENSE_ON_RAM", "1", 1); // lae lae pesi densi in host pinned RAM (zero-copy via PCIe) statt VRAM: free VRAM, pay PCIe per access
         else if (a == "--mmap") mmap = true;
         else if (a == "--expert-vram-pct" && i + 1 < argc) evram = atof(argv[++i]);
@@ -502,6 +504,7 @@ int main(int argc, char** argv) {
         if (!adaptive_cfg.promote_path.empty()) setenv_if_unset("Q4_PROMOTE_PATH", adaptive_cfg.promote_path);
         Q4_SETENV_BOOL("Q4_KV_HOST", adaptive_cfg.kv_host);
         Q4_SETENV_BOOL("Q4_KV_Q8", adaptive_cfg.kv_q8);
+        Q4_SETENV_BOOL("Q4_KV_Q4", adaptive_cfg.kv_q4);
         Q4_SETENV_BOOL("Q4_DENSE_ON_RAM", adaptive_cfg.dense_on_ram);
         Q4_SETENV_BOOL("Q4_FUSE", adaptive_cfg.fuse);
         Q4_SETENV_BOOL("Q4_GRAPH", adaptive_cfg.graph);
@@ -542,6 +545,7 @@ int main(int argc, char** argv) {
         // already exported above from the conf; keep it on that channel only.
         if (adaptive_cfg.kv_host) kv_host = true;
         if (adaptive_cfg.kv_q8) kv_q8 = true;
+        if (adaptive_cfg.kv_q4) kv_q4 = true;
         if (adaptive_cfg.mtp_gpu) mtp = true;
     }
 
@@ -581,7 +585,7 @@ int main(int argc, char** argv) {
         catch (const std::exception& e) { fprintf(stderr, "WARN vocab absent: %s\n", e.what()); }
         if (gpu_full) gpu = false;   // il forward residente non usa la matvec offload
         if (gpu) { register_gpu_matvec(); }
-        Engine fw(m, ctx, gpu_full, evram, expert_list, kv_host, kv_q8, mmap);
+        Engine fw(m, ctx, gpu_full, evram, expert_list, kv_host, kv_q8, mmap, kv_q4);
         if (gpu_full) fw.print_gpu_stats(stderr);
 
         // --- Adaptive memory planning (GPU only) ---

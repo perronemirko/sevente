@@ -31,12 +31,15 @@ public:
     // kv_q8: if true, the KV cache of the full-attention layers is stored quantized Q8 per segment (head_dim):
     // one float scale + int8 per element (head_dim+4 bytes vs 4*head_dim). ~3.7x less VRAM, negligible error.
     // Se anche kv_host e' attivo, il KV quantizzato Q8 sta in host pinned RAM (zero-copy via PCIe) invece che in VRAM.
+    // kv_q4 (Q4_KV_Q4): same but Q4 per segment (head_dim): one float scale + one nibble per element
+    // (head_dim/2+4 bytes vs 4*head_dim, ~6.5x less VRAM). HA LA PRECEDENCE su kv_q8: si kv_q4 e' true la
+    // cache e' Q4 anche si kv_q8 e' true. Error maior (step = amax/7) but still tiny on attention scores.
     // bulk_vram (--mmap): push the WHOLE model in VRAM with ONE bulk transfer. cudaHostRegister the
     // mmap'd GGUF data region, cudaMemcpyAsync the entire block into a single device buffer, then repoint
     // every quantized tensor to it. This is the fastest load path (no per-tensor H2D). token_embd and
     // per_layer_token_embd stay on host (dequantized on host); F32 norms stay on host. When true, the
     // expert budget/list/spill logic is bypassed: all experts are device-resident.
-    GpuForward(const Model& m, int max_ctx = 2048, double expert_vram_pct = -1.0, const std::string& expert_list = std::string(), bool kv_host = false, bool kv_q8 = false, bool bulk_vram = false);
+    GpuForward(const Model& m, int max_ctx = 2048, double expert_vram_pct = -1.0, const std::string& expert_list = std::string(), bool kv_host = false, bool kv_q8 = false, bool bulk_vram = false, bool kv_q4 = false);
     ~GpuForward();
     GpuForward(const GpuForward&) = delete;
     GpuForward& operator=(const GpuForward&) = delete;
@@ -112,7 +115,7 @@ struct StateBlob {
     // Debug: se impostato, ogni layer fa un sync e copia la residua (lento).
     std::function<void(int il, const float* res_hc)> on_layer;
 
-    struct Stats { int layers_resident = 0, layers_spilled = 0; int n_layer = 0, n_expert = 0; double expert_vram_gb = 0, expert_pinned_gb = 0, dense_vram_gb = 0, kv_host_gb = 0, kv_q8_gb = 0; bool kv_q8 = false; };
+    struct Stats { int layers_resident = 0, layers_spilled = 0; int n_layer = 0, n_expert = 0; double expert_vram_gb = 0, expert_pinned_gb = 0, dense_vram_gb = 0, kv_host_gb = 0, kv_q8_gb = 0; bool kv_q8 = false; bool kv_q4 = false; };
     Stats stats() const;
 
     // Runtime expert promotion: given a new ExpertList (most-used experts) and usage priority

@@ -19,7 +19,8 @@
 
 namespace q4 {
 
-Q36Forward::Q36Forward(const Model& m, int max_ctx, bool kv_q8) : m_(m), h_(m.hp), max_ctx_(max_ctx), kv_q8_(kv_q8) {
+Q36Forward::Q36Forward(const Model& m, int max_ctx, bool kv_q8, bool kv_q4) : m_(m), h_(m.hp), max_ctx_(max_ctx),
+    kv_q8_(kv_q8 || kv_q4), kv_q4_(kv_q4) {
     E_ = h_.n_embd;
     kc_ = h_.ssm_conv;
     key_dim_ = h_.ssm_state * h_.ssm_n_group;
@@ -27,7 +28,8 @@ Q36Forward::Q36Forward(const Model& m, int max_ctx, bool kv_q8) : m_(m), h_(m.hp
     conv_dim_ = 2 * key_dim_ + val_dim_;
     qh_ = h_.head_dim * h_.n_head;
     kvd_ = h_.head_dim * h_.n_head_kv;
-    kv_seg_ = h_.head_dim + 4;   // byte di un Q8 segment: float scale + int8[head_dim]
+    // Q4_KV_Q4 ha la precedence su Q4_KV_Q8: lae lae e' Q4 si both are requested.
+    kv_seg_ = kv_q4_ ? h_.head_dim / 2 + 4 : h_.head_dim + 4;   // byte di un segment: Q4/Q8
     if (h_.ssm_dt_rank % h_.ssm_n_group != 0) throw std::runtime_error("v heads non multiple of k heads");
     if (h_.hc != 0) throw std::runtime_error("qwen35moe forward: hyper_connection.count must be 0");
 
@@ -189,7 +191,9 @@ void Q36Forward::deltanet(int il, const float* cur, float* out) {
     matvec(*L.ssm_out, 0, E_, fin.data(), out);
 }
 
-// ------------------------------------------------------------------ KV quantizzato Q8 per segment
+// ------------------------------------------------------------------ KV quantizzato per segment (Q8 o Q4)
+// Nibble d-sima de la payload pb (= segment + 4): byte d/2, meta la d%2.
+static inline int q4_nib_host(const uint8_t* pb, int d) { return (pb[d >> 1] >> ((d & 1) << 2)) & 15; }
 void Q36Forward::quant_seg(const float* src, uint8_t* dst, int SEG) {
     float amax = 0.0f;
     for (int i = 0; i < SEG; ++i) amax = std::max(amax, std::fabs(src[i]));
@@ -208,11 +212,43 @@ void Q36Forward::quant_seg(const float* src, uint8_t* dst, int SEG) {
         for (int i = 0; i < SEG; ++i) qs[i] = 0;
     }
 }
+// Q4 dst layout: [float scale][nibble (SEG+1)/2 byte] = SEG/2+4 byte. scale = amax/7, value = (n-8)*scale.
+void Q36Forward::quant_seg_q4(const float* src, uint8_t* dst, int SEG) {
+    float amax = 0.0f;
+    for (int i = 0; i < SEG; ++i) amax = std::max(amax, std::fabs(src[i]));
+    const float scale = amax > 0.0f ? amax / 7.0f : 0.0f;
+    std::memcpy(dst, &scale, sizeof(float));
+    uint8_t* qs = dst + 4;
+    const int nb = (SEG + 1) / 2;
+    if (scale > 0.0f) {
+        const float inv = 1.0f / scale;
+        for (int i = 0; i < nb; ++i) {
+            uint8_t byte = 0x88u;   // nibble 8 => value 0
+            for (int k = 0; k < 2; ++k) {
+                const int d = 2 * i + k;
+                if (d < SEG) {
+                    float v = src[d] * inv;
+                    int q = (int)std::nearbyintf(v) + 8;
+                    if (q > 15) q = 15; else if (q < 0) q = 0;
+                    byte = (uint8_t)(byte | (uint8_t)((uint8_t)q << (k * 4)));
+                }
+            }
+            qs[i] = byte;
+        }
+    } else {
+        for (int i = 0; i < nb; ++i) qs[i] = 0x88u;
+    }
+}
 void Q36Forward::dequant_seg(const uint8_t* src, float* dst, int SEG) {
     float scale;
     std::memcpy(&scale, src, sizeof(float));
-    const int8_t* qs = (const int8_t*)(src + 4);
-    for (int i = 0; i < SEG; ++i) dst[i] = (float)qs[i] * scale;
+    if (kv_q4_) {
+        const uint8_t* pb = src + 4;
+        for (int i = 0; i < SEG; ++i) dst[i] = (float)(q4_nib_host(pb, i) - 8) * scale;
+    } else {
+        const int8_t* qs = (const int8_t*)(src + 4);
+        for (int i = 0; i < SEG; ++i) dst[i] = (float)qs[i] * scale;
+    }
 }
 
 // ------------------------------------------------------------------ QSA indexer ORACLE (stage 1)
@@ -288,8 +324,13 @@ void Q36Forward::full_attn(int il, const float* cur, float* out) {
         }
         std::copy(vraw.begin(), vraw.end(), vtmp_.begin());
         for (int hh = 0; hh < nkv; ++hh) {
-            quant_seg(ktmp_.data() + (size_t)hh * D, kq8_[il].data() + (size_t)(pos_ * nkv + hh) * kv_seg_, D);
-            quant_seg(vtmp_.data() + (size_t)hh * D, vq8_[il].data() + (size_t)(pos_ * nkv + hh) * kv_seg_, D);
+            if (kv_q4_) {
+                quant_seg_q4(ktmp_.data() + (size_t)hh * D, kq8_[il].data() + (size_t)(pos_ * nkv + hh) * kv_seg_, D);
+                quant_seg_q4(vtmp_.data() + (size_t)hh * D, vq8_[il].data() + (size_t)(pos_ * nkv + hh) * kv_seg_, D);
+            } else {
+                quant_seg(ktmp_.data() + (size_t)hh * D, kq8_[il].data() + (size_t)(pos_ * nkv + hh) * kv_seg_, D);
+                quant_seg(vtmp_.data() + (size_t)hh * D, vq8_[il].data() + (size_t)(pos_ * nkv + hh) * kv_seg_, D);
+            }
         }
     } else {
         float* kcache = kc_cache_[il].data() + (size_t)pos_ * kvd_;
@@ -312,8 +353,13 @@ void Q36Forward::full_attn(int il, const float* cur, float* out) {
             if (kv_q8_) {
                 const uint8_t* kseg = kq8_[il].data() + (size_t)(t * nkv + kh) * kv_seg_;
                 const float ks = *(const float*)kseg;
-                const int8_t* kq8 = (const int8_t*)(kseg + 4);
-                for (int d = 0; d < D; ++d) a += qv[d] * ((float)kq8[d] * ks);
+                if (kv_q4_) {
+                    const uint8_t* pb = kseg + 4;
+                    for (int d = 0; d < D; ++d) a += qv[d] * ((float)(q4_nib_host(pb, d) - 8) * ks);
+                } else {
+                    const int8_t* kq8 = (const int8_t*)(kseg + 4);
+                    for (int d = 0; d < D; ++d) a += qv[d] * ((float)kq8[d] * ks);
+                }
             } else {
                 const float* kt = kc_cache_[il].data() + (size_t)t * kvd_ + (size_t)kh * D;
                 for (int d = 0; d < D; ++d) a += qv[d] * kt[d];
@@ -327,8 +373,13 @@ void Q36Forward::full_attn(int il, const float* cur, float* out) {
             if (kv_q8_) {
                 const uint8_t* vseg = vq8_[il].data() + (size_t)(t * nkv + kh) * kv_seg_;
                 const float vs = *(const float*)vseg;
-                const int8_t* vq8 = (const int8_t*)(vseg + 4);
-                for (int d = 0; d < D; ++d) o[d] += sc[t] * ((float)vq8[d] * vs);
+                if (kv_q4_) {
+                    const uint8_t* pb = vseg + 4;
+                    for (int d = 0; d < D; ++d) o[d] += sc[t] * ((float)(q4_nib_host(pb, d) - 8) * vs);
+                } else {
+                    const int8_t* vq8 = (const int8_t*)(vseg + 4);
+                    for (int d = 0; d < D; ++d) o[d] += sc[t] * ((float)vq8[d] * vs);
+                }
             } else {
                 const float* vt = vc_cache_[il].data() + (size_t)t * kvd_ + (size_t)kh * D;
                 for (int d = 0; d < D; ++d) o[d] += sc[t] * vt[d];

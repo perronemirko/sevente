@@ -43,10 +43,10 @@ static void dump_pf_env() {
 using namespace q4;
 
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "uso: %s <model.gguf> [--ctx N] [--max N] [--temp T] [--top-k K] [--top-p P] [--expert-vram-pct P] [--expert-list FILE] [--kv-host] [--kv-q8] [--debug] \"prompt\"\n", argv[0]); return 2; }
+    if (argc < 2) { fprintf(stderr, "uso: %s <model.gguf> [--ctx N] [--max N] [--temp T] [--top-k K] [--top-p P] [--expert-vram-pct P] [--expert-list FILE] [--kv-host] [--kv-q8|--kv-q4] [--debug] \"prompt\"\n", argv[0]); return 2; }
     std::string path = argv[1];
     int ctx = 2048, max_tokens = 128, chunk_size = 0; double temp = 0.7; int top_k = 0; double top_p = 1.0; bool dbg = false;
-    bool kv_host = false, kv_q8 = false;
+    bool kv_host = false, kv_q8 = false, kv_q4 = false;
     double evram = -1.0;
     std::string expert_list;
     std::vector<std::string> words;
@@ -62,6 +62,7 @@ int main(int argc, char** argv) {
         else if (a == "--debug") dbg = true;
         else if (a == "--kv-host") kv_host = true;
         else if (a == "--kv-q8") kv_q8 = true;
+        else if (a == "--kv-q4") kv_q4 = true;
         else if (a == "--expert-vram-pct" && i + 1 < argc) evram = atof(argv[++i]);
         else if (a == "--expert-list" && i + 1 < argc) expert_list = argv[++i];
         else if (a == "--ids" && i + 1 < argc) {
@@ -84,7 +85,7 @@ int main(int argc, char** argv) {
         try { voc = Vocab::load(*g); has_vocab = true; } catch (const std::exception&) {}
         fprintf(stderr, "model arch=%s layers=%d vocab=%d ctx=%d eos=%d\n", h.arch_name.c_str(), h.n_layer, h.n_vocab, ctx, h.eos_id);
 
-        Engine fw(m, ctx, /*gpu_full=*/true, evram, expert_list, kv_host, kv_q8);
+        Engine fw(m, ctx, /*gpu_full=*/true, evram, expert_list, kv_host, kv_q8, /*bulk_vram=*/false, kv_q4);
         fw.print_gpu_stats(stderr);
         std::vector<int> seq;
         if (!ids_in.empty()) seq = ids_in;

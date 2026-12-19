@@ -23,6 +23,9 @@
 #   Env:  Q4_KV_Q8=1  (any path: store the KV cache quantized Q8 per segment (head_dim): one float
 #         scale + int8 per element, ~3.7x less memory, negligible error. Works on the CPU forward and
 #         the GPU-resident forward alike.)
+#   Env:  Q4_KV_Q4=1  (any path: store the KV cache quantized Q4 per segment (head_dim): one float
+#         scale + one nibble per element, ~6.5x less memory. HA LA PRECEDENCE su Q4_KV_Q8: si both
+#         are set the cache e' Q4.)
 #   Env:  Q4_MMAP=1  (push the WHOLE model in VRAM with ONE bulk cudaMemcpyAsync after cudaHostRegister
 #         of the mmap'd GGUF: fastest load, bypasses the expert-list/budget logic; implies --gpu-full,
 #         so MTP is disabled. Use when the model takes too long to load per-tensor.)
@@ -77,6 +80,7 @@ _PROMOTE_EVERY = os.environ.get("Q4_PROMOTE_EVERY", "0")
 _PROMOTE_PATH = os.environ.get("Q4_PROMOTE_PATH", "used.q4exp")
 _KV_HOST = os.environ.get("Q4_KV_HOST", "0") == "1"
 _KV_Q8 = os.environ.get("Q4_KV_Q8", "0") == "1"
+_KV_Q4 = os.environ.get("Q4_KV_Q4", "0") == "1"
 _DENSE_ON_RAM = os.environ.get("Q4_DENSE_ON_RAM", "0") == "1"
 _FWD = os.environ.get("Q4_FORWARD_PARAMS", "1") == "1"
 _CORS = [o.strip() for o in os.environ.get("Q4_CORS", "*").split(",") if o.strip()]
@@ -133,10 +137,12 @@ def _start():
                 args.append("--kv-host")
             if _DENSE_ON_RAM:
                 args.append("--dense-on-ram")
-        # --kv-q8 applies to BOTH the CPU forward and the GPU-resident forward: quantize the KV
-        # cache (Q8 per head-segment) to save memory, on any path.
+        # --kv-q8/--kv-q4 apply to BOTH the CPU forward and the GPU-resident forward: quantize the KV
+        # cache (Q8 or Q4 per head-segment) to save memory, on any path. Q4 wins if both are set.
         if _KV_Q8:
             args.append("--kv-q8")
+        if _KV_Q4:
+            args.append("--kv-q4")
         if _MTP:
             args.append("--mtp")
         # Prefill throughput: graph + fuse collapse the per-token launch overhead. Skip when

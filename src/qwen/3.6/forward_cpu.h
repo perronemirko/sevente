@@ -18,7 +18,9 @@ namespace q4 {
 
 class Q36Forward {
 public:
-    explicit Q36Forward(const Model& m, int max_ctx = 2048, bool kv_q8 = false);
+    // kv_q8: KV cache Q8 per segment. kv_q4 (Q4_KV_Q4): KV cache Q4 per segment (head_dim/2+4 byte).
+    // HA LA PRECEDENCE su kv_q8: si kv_q4 e' true la cache e' Q4.
+    explicit Q36Forward(const Model& m, int max_ctx = 2048, bool kv_q8 = false, bool kv_q4 = false);
 
     void reset();                       // azzera stati ricorrenti, KV cache
     const float* step(int token);       // elabora un token alla position pos(); ritorna i logits [n_vocab]
@@ -43,8 +45,9 @@ private:
     // QSA indexer oracle (stage 1): raw key + pooled key + score, side path (attention stays dense).
     // Mirrors the GPU kernels k_idx_q/k_idx_pool/k_idx_score in forward_cuda.cu. Always computed.
     void qsa_indexer(int il, const float* cur);
-    // KV quantizzato Q8 per segment (head_dim): [float scale][int8 qs[head_dim]] = head_dim+4 byte.
+    // KV quantizzato per segment (head_dim): Q8 = [float scale][int8] = head_dim+4 byte; Q4 = nibble.
     void quant_seg(const float* src, uint8_t* dst, int SEG);
+    void quant_seg_q4(const float* src, uint8_t* dst, int SEG);
     void dequant_seg(const uint8_t* src, float* dst, int SEG);
 
     const Model& m_;
@@ -62,8 +65,9 @@ private:
     std::vector<std::vector<float>> idx_raw_, idx_pool_;
     std::vector<float> iqraw_, iq_, iscore_;   // scratch: raw query, roped query, score
     int idx_dim_ = 0, idx_n_head_ = 0, idx_kpool_ = 0;
-    bool kv_q8_ = false;
-    int kv_seg_ = 0;                          // byte di un Q8 segment = head_dim + 4
+    bool kv_q8_ = false;                      // KV cache quantizzata (Q8 o Q4) e' on
+    bool kv_q4_ = false;                      // format Q4 (ha la precedence su Q8)
+    int kv_seg_ = 0;                          // byte di un segment: Q8 = head_dim + 4, Q4 = head_dim/2 + 4
     std::vector<float> ktmp_, vtmp_;          // scratch [kvd] for quantized K/V write
     std::vector<float> kdec_, vdec_;          // scratch [kvd] for dequantized K/V read
 

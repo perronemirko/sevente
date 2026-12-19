@@ -1705,9 +1705,14 @@ __global__ void k_attn_part(const float* q, const float* kcache, const float* vc
     if (threadIdx.x == 0) { pm[o] = mx; pl[o] = sum; }
 }
 
-// come k_attn_part ma con la cache quantizzata Q8
+// Nibble d-sima de la payload pb (= segment + 4): byte d/2, meta la d%2. Used by the Q4 KV path.
+__device__ __forceinline__ int q4_nib(const uint8_t* pb, int d) {
+    return (pb[d >> 1] >> ((d & 1) << 2)) & 15;
+}
+// come k_attn_part ma con la cache quantizzata Q8 o Q4 (seg < Dh => Q4)
 __global__ void k_attn_part_q8(const float* q, const uint8_t* kq, const uint8_t* vq, float* pm, float* pl, float* pacc,
                                int nh, int nkv, int Dh, int pos_arg, const int* dpos, int ns, float scale, int seg) {
+    const bool q4 = seg < Dh;
     Q4_DYN_SMEM(float, sm);
     const int pos = dpos ? *dpos : pos_arg;
     float* sc = sm;
@@ -1730,7 +1735,8 @@ __global__ void k_attn_part_q8(const float* q, const uint8_t* kq, const uint8_t*
         const float ks = *(const float*)kseg;
         const int8_t* k8 = (const int8_t*)(kseg + 4);
         float a = 0.0f;
-        for (int d = 0; d < Dh; ++d) a += qs[d] * ((float)k8[d] * ks);
+        if (q4) { for (int d = 0; d < Dh; ++d) a += qs[d] * ((float)(q4_nib(kseg + 4, d) - 8) * ks); }
+        else { for (int d = 0; d < Dh; ++d) a += qs[d] * ((float)k8[d] * ks); }
         sc[i] = a * scale;
         mx = fmaxf(mx, sc[i]);
     }
@@ -1745,7 +1751,7 @@ __global__ void k_attn_part_q8(const float* q, const uint8_t* kq, const uint8_t*
             const uint8_t* vseg = vq + ((size_t)(t0 + t) * nkv + kh) * seg;
             const float vs = *(const float*)vseg;
             const int8_t* v8 = (const int8_t*)(vseg + 4);
-            a += sc[t] * ((float)v8[d] * vs);
+            a += sc[t] * (q4 ? ((float)(q4_nib(vseg + 4, d) - 8) * vs) : ((float)v8[d] * vs));
         }
         pacc[o * Dh + d] = a;
     }
@@ -1820,8 +1826,10 @@ __global__ void k_attn_decode(const float* q, const float* kcache, const float* 
     for (int d = threadIdx.x; d < Dh; d += blockDim.x)
         out[(size_t)h * Dh + d] = acc[d] * inv * sigm(gate[(size_t)h * Dh + d]);
 }
-// ------------------------------------------------------------------ KV quantizzato (Q8 per segment)
-// Format per segment di SEG=Dh float: [float scale][int8 qs[SEG]] -> SEG+4 byte. scale = amax/127.
+// ------------------------------------------------------------------ KV quantizzato (Q8 o Q4 per segment)
+// Q8: [float scale][int8 q[SEG]] -> seg = SEG+4 byte. scale = amax/127, value = q*scale.
+// Q4: [float scale][nibble (SEG+1)/2 byte] -> seg = SEG/2+4 byte (SEG dispari). scale = amax/7,
+//     value = (n-8)*scale, n in [0,15]. Discriminador runtime: seg < SEG => Q4 (SEG >= 128 => SEG/2+4 < SEG < SEG+4).
 // Quantizza SEG floati (src) a dst; red: >=32 float di scratch. ALL the threadi computes the same amax.
 __device__ void quant_seg(const float* src, uint8_t* dst, float* red, int SEG) {
     float amax = 0.0f;
@@ -1840,6 +1848,35 @@ __device__ void quant_seg(const float* src, uint8_t* dst, float* red, int SEG) {
         }
     } else {
         for (int i = threadIdx.x; i < SEG; i += blockDim.x) qs[i] = 0;
+    }
+}
+// Quantizza SEG floati (src) a dst in Q4: [float scale][nibble (SEG+1)/2 byte], scale = amax/7,
+// value = (n-8)*scale. ALL the threadi computes the same amax (block_max broadcast).
+__device__ void quant_seg_q4(const float* src, uint8_t* dst, float* red, int SEG) {
+    float amax = 0.0f;
+    for (int i = threadIdx.x; i < SEG; i += blockDim.x) amax = fmaxf(amax, fabsf(src[i]));
+    amax = block_max(amax, red);
+    const float scale = amax > 0.0f ? amax / 7.0f : 0.0f;
+    if (threadIdx.x == 0) { float* sf = (float*)dst; *sf = scale; }
+    uint8_t* qs = dst + 4;
+    const int nb = (SEG + 1) / 2;
+    if (scale > 0.0f) {
+        const float inv = 1.0f / scale;
+        for (int i = threadIdx.x; i < nb; i += blockDim.x) {
+            uint8_t byte = 0x88u;   // nibble 8 => value 0
+            for (int k = 0; k < 2; ++k) {
+                const int d = 2 * i + k;
+                if (d < SEG) {
+                    float v = src[d] * inv;
+                    int q = (int)rintf(v) + 8;
+                    if (q > 15) q = 15; else if (q < 0) q = 0;
+                    byte = (uint8_t)(byte | (uint8_t)((uint8_t)q << (k * 4)));
+                }
+            }
+            qs[i] = byte;
+        }
+    } else {
+        for (int i = threadIdx.x; i < nb; i += blockDim.x) qs[i] = 0x88u;
     }
 }
 // prep di KV quantizzato: grid = nh + nkv. Blocchi < nh: query (identico a k_attn_prep). Others: key (norm, rope ->
@@ -1913,12 +1950,14 @@ __global__ void k_attn_prep_q8(const float* qf, const float* kraw, const float* 
         }
     }
     __syncthreads();
-    quant_seg(vbuf, kq + (size_t)(pos * nkv + kh) * seg, red, Dh);
+    if (seg < Dh) quant_seg_q4(vbuf, kq + (size_t)(pos * nkv + kh) * seg, red, Dh);
+    else quant_seg(vbuf, kq + (size_t)(pos * nkv + kh) * seg, red, Dh);
     // value: vraw -> vec -> quantize a vq
     const float* vr = vraw + (size_t)kh * Dh;
     for (int d = threadIdx.x; d < Dh; d += blockDim.x) vec[d] = vr[d];
     __syncthreads();
-    quant_seg(vec, vq + (size_t)(pos * nkv + kh) * seg, red, Dh);
+    if (seg < Dh) quant_seg_q4(vec, vq + (size_t)(pos * nkv + kh) * seg, red, Dh);
+    else quant_seg(vec, vq + (size_t)(pos * nkv + kh) * seg, red, Dh);
 }
 // decode di un token against the quantized cache [0..pos]. grid = nh. smem: scap + Dh + 32 float.
 // decode di un token contro la cache quantizzata [0..pos]. grid = nh.
@@ -1926,6 +1965,7 @@ __global__ void k_attn_prep_q8(const float* qf, const float* kraw, const float* 
 __global__ void k_attn_decode_q8(const float* q, const uint8_t* kq, const uint8_t* vq, const float* gate, float* out,
                                  int nh, int nkv, int Dh, int kvd, int pos_arg, const int* dpos, int tile, float scale,
                                  int seg) {
+    const bool q4 = seg < Dh;
     Q4_DYN_SMEM(float, sm);
     const int pos = dpos ? *dpos : pos_arg;
     float* sc  = sm;            // [tile]
@@ -1944,7 +1984,8 @@ __global__ void k_attn_decode_q8(const float* q, const uint8_t* kq, const uint8_
             const float ks = *(const float*)kseg;
             const int8_t* k8 = (const int8_t*)(kseg + 4);
             float a = 0.0f;
-            for (int d = 0; d < Dh; ++d) a += qs[d] * ((float)k8[d] * ks);
+            if (q4) { for (int d = 0; d < Dh; ++d) a += qs[d] * ((float)(q4_nib(kseg + 4, d) - 8) * ks); }
+            else { for (int d = 0; d < Dh; ++d) a += qs[d] * ((float)k8[d] * ks); }
             sc[i] = a * scale;
             mx = fmaxf(mx, sc[i]);
         }
@@ -1961,7 +2002,7 @@ __global__ void k_attn_decode_q8(const float* q, const uint8_t* kq, const uint8_
                 const uint8_t* vseg = vq + ((size_t)(t0 + t) * nkv + kh) * seg;
                 const float vs = *(const float*)vseg;
                 const int8_t* v8 = (const int8_t*)(vseg + 4);
-                a += sc[t] * ((float)v8[d] * vs);
+                a += sc[t] * (q4 ? ((float)(q4_nib(vseg + 4, d) - 8) * vs) : ((float)v8[d] * vs));
             }
             acc[d] = a;
         }
@@ -2519,11 +2560,13 @@ __global__ void k_attn_prep_q8_b(const float* qf, const float* kraw, const float
         }
     }
     __syncthreads();
-    quant_seg(vbuf, kq + ((size_t)pos * nkv + kh) * seg, red, Dh);
+    if (seg < Dh) quant_seg_q4(vbuf, kq + ((size_t)pos * nkv + kh) * seg, red, Dh);
+    else quant_seg(vbuf, kq + ((size_t)pos * nkv + kh) * seg, red, Dh);
     const float* vr = vraw + (size_t)kh * Dh;
     for (int d = threadIdx.x; d < Dh; d += blockDim.x) vec[d] = vr[d];
     __syncthreads();
-    quant_seg(vec, vq + ((size_t)pos * nkv + kh) * seg, red, Dh);
+    if (seg < Dh) quant_seg_q4(vec, vq + ((size_t)pos * nkv + kh) * seg, red, Dh);
+    else quant_seg(vec, vq + ((size_t)pos * nkv + kh) * seg, red, Dh);
 }
 
 // Attention causale di prefill, tutti i token del chunk in un lancio. Un blocco = (kv-head, token): le G = nh/nkv teste
@@ -2627,9 +2670,11 @@ __global__ void k_attn_pf(const float* q, const float* kcache, const float* vcac
         }
     }
 }
-// come k_attn_pf con la cache quantizzata Q8 (seg = Dh + 4 byte: [float scale][int8 q[Dh]]). Richiede seg%4==0.
+// come k_attn_pf con la cache quantizzata Q8 (seg = Dh + 4 byte: [float scale][int8 q[Dh]]) o Q4
+// (seg = Dh/2 + 4 byte: [float scale][nibble q[Dh]]). Richiede seg%4==0. Discriminador: seg < Dh => Q4.
 __global__ void k_attn_pf_q8(const float* q, const uint8_t* kq, const uint8_t* vq, const float* gate, float* out,
                              int nh, int nkv, int Dh, int pos0, int tile, float scale, int seg) {
+    const bool q4 = seg < Dh;
     Q4_DYN_SMEM(float, sm);
     const int G = nh / nkv;
     const int kh = blockIdx.x, t = blockIdx.y;
@@ -2656,6 +2701,18 @@ __global__ void k_attn_pf_q8(const float* q, const uint8_t* kq, const uint8_t* v
             float a[kMaxG];
 #pragma unroll
             for (int g = 0; g < kMaxG; ++g) a[g] = 0.0f;
+            if (q4) {   // Q4: 8 nibble for int word
+                for (int d8 = 0; d8 < (Dh >> 3); ++d8) {
+                    const int wq = k4[d8];
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const float kvv = ((float)((wq >> (4 * k)) & 15) - 8.0f) * ks;
+#pragma unroll
+                        for (int g = 0; g < kMaxG; ++g)
+                            if (g < G) a[g] += qs[g * Dh + 8 * d8 + k] * kvv;
+                    }
+                }
+            } else
             for (int d4 = 0; d4 < (Dh >> 2); ++d4) {
                 const int wq = k4[d4];
 #pragma unroll
@@ -2707,7 +2764,8 @@ __global__ void k_attn_pf_q8(const float* q, const uint8_t* kq, const uint8_t* v
             for (int j = 0; j < n; ++j) {
                 const uint8_t* vseg = vq + ((size_t)(t0 + j) * nkv + kh) * seg;
                 const float vs = *(const float*)vseg;
-                const float v = (float)((const int8_t*)(vseg + 4))[d] * vs;
+                const float v = q4 ? ((float)(q4_nib(vseg + 4, d) - 8)) * vs
+                                   : (float)((const int8_t*)(vseg + 4))[d] * vs;
 #pragma unroll
                 for (int g = 0; g < kMaxG; ++g) if (g < G) a[g] += sc[g * tile + j] * v;
             }
@@ -2789,12 +2847,18 @@ __device__ __forceinline__ void attn_flash_body(float* sm, const float* q, const
                     if (Q8) {
                         const uint8_t* ks = kq + ((size_t)kk * nkv + kh) * seg;
                         const float sc = *(const float*)ks;
-                        const int* w4 = (const int*)(ks + 4) + (dc >> 2) + dp * 2;
+                        if (seg < DH) {   // Q4: element d = dc + dp*8 + u
+                            const uint8_t* pb = ks + 4;
 #pragma unroll
-                        for (int u = 0; u < 2; ++u) {
-                            const int w = w4[u];
+                            for (int u = 0; u < 8; ++u) vk[u] = (float)(q4_nib(pb, dc + dp * 8 + u) - 8) * sc;
+                        } else {
+                            const int* w4 = (const int*)(ks + 4) + (dc >> 2) + dp * 2;
 #pragma unroll
-                            for (int k = 0; k < 4; ++k) vk[u * 4 + k] = (float)(int8_t)(w >> (8 * k)) * sc;
+                            for (int u = 0; u < 2; ++u) {
+                                const int w = w4[u];
+#pragma unroll
+                                for (int k = 0; k < 4; ++k) vk[u * 4 + k] = (float)(int8_t)(w >> (8 * k)) * sc;
+                            }
                         }
                     } else {
                         const float4* p4 = (const float4*)(kf + (size_t)kk * kvd + (size_t)kh * DH + dc + dp * 8);
@@ -2882,12 +2946,18 @@ __device__ __forceinline__ void attn_flash_body(float* sm, const float* q, const
                     if (Q8) {
                         const uint8_t* vs8 = vq + ((size_t)kk * nkv + kh) * seg;
                         const float sc = *(const float*)vs8;
-                        const int* w4 = (const int*)(vs8 + 4) + s16 * (DPT / 4);
+                        if (seg < DH) {   // Q4: element d = s16*DPT + e
+                            const uint8_t* pb = vs8 + 4;
 #pragma unroll
-                        for (int u = 0; u < DPT / 4; ++u) {
-                            const int w = w4[u];
+                            for (int e = 0; e < DPT; ++e) dst[e] = (float)(q4_nib(pb, s16 * DPT + e) - 8) * sc;
+                        } else {
+                            const int* w4 = (const int*)(vs8 + 4) + s16 * (DPT / 4);
 #pragma unroll
-                            for (int k = 0; k < 4; ++k) dst[u * 4 + k] = (float)(int8_t)(w >> (8 * k)) * sc;
+                            for (int u = 0; u < DPT / 4; ++u) {
+                                const int w = w4[u];
+#pragma unroll
+                                for (int k = 0; k < 4; ++k) dst[u * 4 + k] = (float)(int8_t)(w >> (8 * k)) * sc;
+                            }
                         }
                     } else {
                         const float4* p4 = (const float4*)(vf + (size_t)kk * kvd + (size_t)kh * DH + s16 * DPT);
@@ -2983,12 +3053,21 @@ __device__ __forceinline__ void tc_load_tile(uint16_t* dst_base, const uint8_t* 
         if (Q8) {
             const uint8_t* s8 = q8p + ((size_t)kk * nkv + kh) * seg;
             const float sc = *(const float*)s8;
-            const int* w4 = (const int*)(s8 + 4) + part * (DH / 32);
+            if (seg < DH) {   // Q4: 4 nibble for word, element d = part*(DH/8) + 2*u + {0,1}
+                const uint8_t* pb = s8 + 4;
+                const int base = part * (DH / 8);
 #pragma unroll
-            for (int u = 0; u < DH / 32; ++u) {
-                const int w = w4[u];
-                dst[u * 2]     = tc_pack2((float)(int8_t)(w) * sc, (float)(int8_t)(w >> 8) * sc);
-                dst[u * 2 + 1] = tc_pack2((float)(int8_t)(w >> 16) * sc, (float)(int8_t)(w >> 24) * sc);
+                for (int u = 0; u < DH / 16; ++u)
+                    dst[u] = tc_pack2((float)(q4_nib(pb, base + 2 * u) - 8) * sc,
+                                     (float)(q4_nib(pb, base + 2 * u + 1) - 8) * sc);
+            } else {
+                const int* w4 = (const int*)(s8 + 4) + part * (DH / 32);
+#pragma unroll
+                for (int u = 0; u < DH / 32; ++u) {
+                    const int w = w4[u];
+                    dst[u * 2]     = tc_pack2((float)(int8_t)(w) * sc, (float)(int8_t)(w >> 8) * sc);
+                    dst[u * 2 + 1] = tc_pack2((float)(int8_t)(w >> 16) * sc, (float)(int8_t)(w >> 24) * sc);
+                }
             }
         } else {
             const float4* p4 = (const float4*)(f32p + (size_t)kk * kvd + (size_t)kh * DH + part * (DH / 8));
@@ -3289,10 +3368,11 @@ __global__ void k_attn_sparse(const float* q, const float* kcache, const float* 
     if (threadIdx.x == 0) { pm[o] = mx; pl[o] = sum; }
 }
 
-// Same over the Q8 quantized cache.
+// Same over the Q8 (o Q4, seg < Dh) quantized cache.
 __global__ void k_attn_sparse_q8(const float* q, const uint8_t* kq, const uint8_t* vq,
                                  const int* sel_cell, const int* sel_n, float* pm, float* pl, float* pacc,
                                  int nh, int nkv, int Dh, int seg, int ns, float scale) {
+    const bool q4 = seg < Dh;
     Q4_DYN_SMEM(float, sm);
     float* sc = sm;
     float* qs = sm + kAttnChunk;
@@ -3316,7 +3396,8 @@ __global__ void k_attn_sparse_q8(const float* q, const uint8_t* kq, const uint8_
         const float ks = *(const float*)kseg;
         const int8_t* k8 = (const int8_t*)(kseg + 4);
         float a = 0.0f;
-        for (int d = 0; d < Dh; ++d) a += qs[d] * ((float)k8[d] * ks);
+        if (q4) { for (int d = 0; d < Dh; ++d) a += qs[d] * ((float)(q4_nib(kseg + 4, d) - 8) * ks); }
+        else { for (int d = 0; d < Dh; ++d) a += qs[d] * ((float)k8[d] * ks); }
         sc[i] = a * scale;
         mx = fmaxf(mx, sc[i]);
     }
@@ -3332,7 +3413,7 @@ __global__ void k_attn_sparse_q8(const float* q, const uint8_t* kq, const uint8_
             const uint8_t* vseg = vq + ((size_t)c * nkv + kh) * seg;
             const float vs = *(const float*)vseg;
             const int8_t* v8 = (const int8_t*)(vseg + 4);
-            a += sc[t] * ((float)v8[d] * vs);
+            a += sc[t] * (q4 ? ((float)(q4_nib(vseg + 4, d) - 8) * vs) : ((float)v8[d] * vs));
         }
         pacc[o * Dh + d] = a;
     }

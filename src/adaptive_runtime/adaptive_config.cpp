@@ -236,6 +236,9 @@ AdaptiveConfig AdaptiveConfig::load_ini(
             else if (key == "kv_q8") {
                 config.kv_q8 = parse_bool(value, config.kv_q8);
             }
+            else if (key == "kv_q4") {
+                config.kv_q4 = parse_bool(value, config.kv_q4);
+            }
             else if (key == "dense_on_ram") {
                 config.dense_on_ram = parse_bool(value, config.dense_on_ram);
             }

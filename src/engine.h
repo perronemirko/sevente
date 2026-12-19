@@ -35,30 +35,31 @@ public:
     std::function<void(int il, const int32_t* ids, const float* w, int k)> on_route;
     std::function<void(int il, const float* res_hc)> on_layer;
 
-    Engine(const Model& m, int ctx, bool gpu_full, double expert_vram_pct = -1.0, const std::string& expert_list = std::string(), bool kv_host = false, bool kv_q8 = false, bool bulk_vram = false) {
+    // kv_q4 (Q4_KV_Q4): KV cache Q4 per segment; HA LA PRECEDENCE su kv_q8 (Q4_KV_Q8).
+    Engine(const Model& m, int ctx, bool gpu_full, double expert_vram_pct = -1.0, const std::string& expert_list = std::string(), bool kv_host = false, bool kv_q8 = false, bool bulk_vram = false, bool kv_q4 = false) {
         if (m.hp.arch == Arch::QWEN35MOE) {
             if (gpu_full) {
 #ifdef Q4_GPU_FULL
-                q36gpu_.reset(new Q36GpuForward(m, ctx, expert_vram_pct, expert_list, kv_host, kv_q8, bulk_vram));
+                q36gpu_.reset(new Q36GpuForward(m, ctx, expert_vram_pct, expert_list, kv_host, kv_q8, bulk_vram, kv_q4));
 #else
-                (void)expert_vram_pct; (void)expert_list; (void)kv_host; (void)kv_q8; (void)bulk_vram;
+                (void)expert_vram_pct; (void)expert_list; (void)kv_host; (void)kv_q8; (void)bulk_vram; (void)kv_q4;
                 throw std::runtime_error("--gpu-full for Qwen3.6 requires the CUDA build: cmake -DQ4_CUDA=ON (target *_cuda)");
 #endif
             } else {
                 (void)expert_vram_pct; (void)expert_list; (void)kv_host; (void)bulk_vram;
-                q36_.reset(new Q36Forward(m, ctx, kv_q8));
+                q36_.reset(new Q36Forward(m, ctx, kv_q8, kv_q4));
             }
             return;
         }
         if (gpu_full) {
 #ifdef Q4_GPU_FULL
-            gpu_.reset(new GpuForward(m, ctx, expert_vram_pct, expert_list, kv_host, kv_q8, bulk_vram));
+            gpu_.reset(new GpuForward(m, ctx, expert_vram_pct, expert_list, kv_host, kv_q8, bulk_vram, kv_q4));
 #else
-            (void)expert_vram_pct; (void)expert_list; (void)kv_host; (void)kv_q8; (void)bulk_vram;
+            (void)expert_vram_pct; (void)expert_list; (void)kv_host; (void)kv_q8; (void)bulk_vram; (void)kv_q4;
             throw std::runtime_error("--gpu-full/--mmap requires the CUDA build: cmake -DQ4_CUDA=ON (target *_cuda)");
 #endif
         } else {
-            cpu_.reset(new CpuForward(m, ctx, kv_q8));
+            cpu_.reset(new CpuForward(m, ctx, kv_q8, kv_q4));
         }
     }
 
@@ -136,6 +137,7 @@ public:
         int n_layer = 0, n_expert = 0;
         double expert_vram_gb = 0, expert_pinned_gb = 0, dense_vram_gb = 0, kv_host_gb = 0, kv_q8_gb = 0;
         bool kv_q8 = false;
+        bool kv_q4 = false;
     };
     EngineStats stats() const {
         EngineStats s;
@@ -146,14 +148,14 @@ public:
             s.n_layer = g.n_layer; s.n_expert = g.n_expert;
             s.expert_vram_gb = g.expert_vram_gb; s.expert_pinned_gb = g.expert_pinned_gb;
             s.dense_vram_gb = g.dense_vram_gb; s.kv_host_gb = g.kv_host_gb;
-            s.kv_q8_gb = g.kv_q8_gb; s.kv_q8 = g.kv_q8;
+            s.kv_q8_gb = g.kv_q8_gb; s.kv_q8 = g.kv_q8; s.kv_q4 = g.kv_q4;
         } else if (q36gpu_) {
             const Q36GpuForward::Stats g = q36gpu_->stats();
             s.layers_resident = g.layers_resident; s.layers_spilled = g.layers_spilled;
             s.n_layer = g.n_layer; s.n_expert = g.n_expert;
             s.expert_vram_gb = g.expert_vram_gb; s.expert_pinned_gb = g.expert_pinned_gb;
             s.dense_vram_gb = g.dense_vram_gb; s.kv_host_gb = g.kv_host_gb;
-            s.kv_q8_gb = g.kv_q8_gb; s.kv_q8 = g.kv_q8;
+            s.kv_q8_gb = g.kv_q8_gb; s.kv_q8 = g.kv_q8; s.kv_q4 = g.kv_q4;
         }
 #endif
         return s;
@@ -168,15 +170,19 @@ public:
             fprintf(f, "[gpu-full] pesi densi %.2f GB in VRAM | experts: %d/%d layer in VRAM (%.2f GB), %d/%d layer in host pinned (%.2f GB, via PCIe) | KV in host RAM: %.2f GB (via PCIe)\n",
                     s.dense_vram_gb, s.layers_resident, s.n_layer, s.expert_vram_gb, s.layers_spilled, s.n_layer, s.expert_pinned_gb, s.kv_host_gb);
             if (s.kv_q8)
-                fprintf(f, "[gpu-full] KV quantizzato Q8 per segment in %s: %.2f GB (head_dim+4 byte/seg)\n",
-                        s.kv_host_gb > 0 ? "host RAM pinned (via PCIe)" : "VRAM", s.kv_q8_gb);
+                fprintf(f, "[gpu-full] KV quantizzato %s per segment in %s: %.2f GB (%s byte/seg)\n",
+                        s.kv_q4 ? "Q4" : "Q8",
+                        s.kv_host_gb > 0 ? "host RAM pinned (via PCIe)" : "VRAM", s.kv_q8_gb,
+                        s.kv_q4 ? "head_dim/2+4" : "head_dim+4");
         } else if (q36gpu_) {
             const Q36GpuForward::Stats s = q36gpu_->stats();
             fprintf(f, "[gpu-full qwen3.6] pesi densi %.2f GB in VRAM | experts: %d/%d layer in VRAM (%.2f GB), %d/%d layer in host pinned (%.2f GB, via PCIe) | KV in host RAM: %.2f GB (via PCIe)\n",
                     s.dense_vram_gb, s.layers_resident, s.n_layer, s.expert_vram_gb, s.layers_spilled, s.n_layer, s.expert_pinned_gb, s.kv_host_gb);
             if (s.kv_q8)
-                fprintf(f, "[gpu-full qwen3.6] KV quantizzato Q8 per segment in %s: %.2f GB (head_dim+4 byte/seg)\n",
-                        s.kv_host_gb > 0 ? "host RAM pinned (via PCIe)" : "VRAM", s.kv_q8_gb);
+                fprintf(f, "[gpu-full qwen3.6] KV quantizzato %s per segment in %s: %.2f GB (%s byte/seg)\n",
+                        s.kv_q4 ? "Q4" : "Q8",
+                        s.kv_host_gb > 0 ? "host RAM pinned (via PCIe)" : "VRAM", s.kv_q8_gb,
+                        s.kv_q4 ? "head_dim/2+4" : "head_dim+4");
         }
 #else
         (void)f;

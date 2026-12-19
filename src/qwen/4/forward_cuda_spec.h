@@ -33,8 +33,9 @@ public:
     // n_lanes: numero di draft paralleli (1..64). Il costruttore alloca le KV di draft per lane
     // (nel layer MTP) e gli scratch; il costo VRAM e' n_lanes * (KV del layer MTP + scratch MTP).
     // Gli altri parametri sono quelli di GpuForward (tronco).
+    // kv_q4 (Q4_KV_Q4): KV cache Q4 per segment; ha la precedence su kv_q8 (Q4_KV_Q8).
     GpuForwardSpec(const Model& m, int max_ctx, int n_lanes, double expert_vram_pct = -1.0,
-                   const std::string& expert_list = std::string(), bool kv_host = false, bool kv_q8 = false);
+                   const std::string& expert_list = std::string(), bool kv_host = false, bool kv_q8 = false, bool kv_q4 = false);
     ~GpuForwardSpec();
     GpuForwardSpec(const GpuForwardSpec&) = delete;
     GpuForwardSpec& operator=(const GpuForwardSpec&) = delete;

@@ -32,8 +32,10 @@ public:
     // those are promoted to VRAM, the rest stay in host pinned. Empty = greedy fill by budget.
     // kv_host: KV cache of the full-attention layers in host pinned RAM (zero-copy via PCIe) instead of VRAM.
     // kv_q8: KV cache quantized Q8 per segment (head_dim+4 bytes vs 4*head_dim): ~3.7x less VRAM/RAM.
+    // kv_q4 (Q4_KV_Q4): KV cache quantized Q4 per segment (head_dim/2+4 bytes vs 4*head_dim): ~6.5x less
+    // VRAM/RAM. HA LA PRECEDENCE su kv_q8: si kv_q4 e' true la cache e' Q4 anche si kv_q8 e' true.
     // bulk_vram: accepted for interface compatibility, IGNORED (qwen3.6 has no bulk mmap path).
-    Q36GpuForward(const Model& m, int max_ctx = 2048, double expert_vram_pct = -1.0, const std::string& expert_list = std::string(), bool kv_host = false, bool kv_q8 = false, bool bulk_vram = false);
+    Q36GpuForward(const Model& m, int max_ctx = 2048, double expert_vram_pct = -1.0, const std::string& expert_list = std::string(), bool kv_host = false, bool kv_q8 = false, bool bulk_vram = false, bool kv_q4 = false);
     ~Q36GpuForward();
     Q36GpuForward(const Q36GpuForward&) = delete;
     Q36GpuForward& operator=(const Q36GpuForward&) = delete;
@@ -65,7 +67,7 @@ public:
     std::function<void(int il, const float* res)> on_layer;
 
     // Snapshot of the GPU memory layout (expert/KV/dense VRAM split), same shape as GpuForward::Stats.
-    struct Stats { int layers_resident = 0, layers_spilled = 0; int n_layer = 0, n_expert = 0; double expert_vram_gb = 0, expert_pinned_gb = 0, dense_vram_gb = 0, kv_host_gb = 0, kv_q8_gb = 0; bool kv_q8 = false; };
+    struct Stats { int layers_resident = 0, layers_spilled = 0; int n_layer = 0, n_expert = 0; double expert_vram_gb = 0, expert_pinned_gb = 0, dense_vram_gb = 0, kv_host_gb = 0, kv_q8_gb = 0; bool kv_q8 = false; bool kv_q4 = false; };
     Stats stats() const;
 
 private:

@@ -16,7 +16,7 @@
 //        - K <  N: rollback (spec_ckpt_put) + refeed batchato del prefisso accettato + warm del draft
 //
 // Uso: q4_serve_spec <model.gguf> [--ctx N] [--max N] [--spec-n N] [--chunk N] [--ids a,b,c]
-//        [--expert-list FILE] [--expert-vram-pct P] [--kv-host] [--kv-q8] [--stats] "prompt"
+//        [--expert-list FILE] [--expert-vram-pct P] [--kv-host] [--kv-q8|--kv-q4] [--stats] "prompt"
 //   --spec-n N: token di draft per iterazione (default: env Q4_SPEC_N, altrimenti 4).
 //   Richiede Q4_MTP_GPU=1 e un modello col blocco nextn (qwen4exp). Greedy: niente temperatura.
 //   C++14 only. Build CUDA: target q4_serve_spec (Q4_GPU_FULL).
@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         fprintf(stderr,
             "uso: %s <model.gguf> [--ctx N] [--max N] [--spec-n N] [--chunk N] [--ids a,b,c]\n"
-            "        [--expert-list FILE] [--expert-vram-pct P] [--kv-host] [--kv-q8] [--stats] \"prompt\"\n",
+            "        [--expert-list FILE] [--expert-vram-pct P] [--kv-host] [--kv-q8|--kv-q4] [--stats] \"prompt\"\n",
             argv[0]);
         return 2;
     }
@@ -60,6 +60,7 @@ int main(int argc, char** argv) {
     bool stats = false;
     bool kv_host = env_int("Q4_KV_HOST", 0) != 0;
     bool kv_q8 = env_int("Q4_KV_Q8", 0) != 0;
+    bool kv_q4 = env_int("Q4_KV_Q4", 0) != 0;   // Q4 ha la precedence su Q8
     double evram = env_dbl("Q4_EXPERT_VRAM_PCT", -1.0);
     std::string expert_list;
     { const char* e = getenv("Q4_EXPERT_LIST"); if (e && *e) expert_list = e; }
@@ -75,6 +76,7 @@ int main(int argc, char** argv) {
         else if (a == "--expert-vram-pct" && i + 1 < argc) evram = atof(argv[++i]);
         else if (a == "--kv-host") kv_host = true;
         else if (a == "--kv-q8") kv_q8 = true;
+        else if (a == "--kv-q4") kv_q4 = true;
         else if (a == "--stats") stats = true;
         else if (a == "--ids" && i + 1 < argc) {
             std::string s = argv[++i]; std::stringstream ss(s); int v;
@@ -104,7 +106,7 @@ int main(int argc, char** argv) {
 
         fprintf(stderr, "[spec] model arch=%s layers=%d vocab=%d ctx=%d eos=%d spec_n=%d\n",
                 h.arch_name.c_str(), h.n_layer, h.n_vocab, ctx, h.eos_id, spec_n);
-        GpuForward fw(m, ctx, evram, expert_list, kv_host, kv_q8, false);
+        GpuForward fw(m, ctx, evram, expert_list, kv_host, kv_q8, false, kv_q4);
         if (!fw.mtp_available()) { fprintf(stderr, "ERRORE: blocco MTP assente (serve Q4_MTP_GPU=1 e un modello col blocco nextn)\n"); return 1; }
 
         std::vector<int> seq;

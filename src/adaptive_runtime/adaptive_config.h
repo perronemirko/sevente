@@ -43,6 +43,7 @@ struct AdaptiveConfig {
     std::string promote_path = "used.q4exp";    // Q4_PROMOTE_PATH: expert list path
     bool kv_host = false;                       // Q4_KV_HOST: KV cache in host pinned RAM
     bool kv_q8 = false;                         // Q4_KV_Q8: Q8-quantized KV cache
+    bool kv_q4 = false;                         // Q4_KV_Q4: Q4-quantized KV cache (ha la precedence su kv_q8)
     bool dense_on_ram = false;                  // Q4_DENSE_ON_RAM: dense trunk weights in host pinned RAM
     bool fuse = false;                          // Q4_FUSE: fused matvec
     bool graph = false;                         // Q4_GRAPH: CUDA graphs per pos bucket

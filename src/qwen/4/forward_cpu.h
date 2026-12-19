@@ -19,7 +19,9 @@ namespace q4 {
 
 class CpuForward {
 public:
-    explicit CpuForward(const Model& m, int max_ctx = 2048, bool kv_q8 = false);
+    // kv_q8: KV cache Q8 per segment (head_dim+4 byte). kv_q4 (Q4_KV_Q4): KV cache Q4 per segment
+    // (head_dim/2+4 byte, ~6.5x less RAM). HA LA PRECEDENCE su kv_q8: si kv_q4 e' true la cache e' Q4.
+    explicit CpuForward(const Model& m, int max_ctx = 2048, bool kv_q8 = false, bool kv_q4 = false);
 
     void reset();                       // azzera stati ricorrenti, KV cache, storia PLE
     const float* step(int token);       // elabora un token alla posizione pos(); ritorna i logits [n_vocab]
@@ -56,8 +58,10 @@ private:
     void moe(int il, const float* cur, float* out);
     void ple_embed(int token);
     void ple_block(int il);
-    // KV quantizzato Q8 per segment (head_dim): [float scale][int8 qs[head_dim]] = head_dim+4 byte.
+    // KV quantizzato per segment (head_dim): Q8 = [float scale][int8 qs[head_dim]] = head_dim+4 byte;
+    // Q4 = [float scale][nibble (head_dim+1)/2 byte] = head_dim/2+4 byte (scale = amax/7, value = (n-8)*scale).
     void quant_seg(const float* src, uint8_t* dst, int SEG);
+    void quant_seg_q4(const float* src, uint8_t* dst, int SEG);
     void dequant_seg(const uint8_t* src, float* dst, int SEG);
     // QSA indexer ORACLE (stage 1): raw key + pooled key + score, side path (attention stays dense).
     // Mirrors the GPU kernels k_idx_q/k_idx_pool/k_idx_score in forward_cuda.cu. Always computed.
@@ -78,8 +82,9 @@ private:
     std::vector<std::vector<float>> idx_raw_, idx_pool_;
     std::vector<float> iqraw_, iq_, iscore_;   // scratch: raw query, roped query, score
     int idx_dim_ = 0, idx_n_head_ = 0, idx_kpool_ = 0;
-    bool kv_q8_ = false;
-    int kv_seg_ = 0;                          // byte di un Q8 segment = head_dim + 4
+    bool kv_q8_ = false;                      // KV cache quantizzata (Q8 o Q4) e' on
+    bool kv_q4_ = false;                      // format Q4 (ha la precedence su Q8)
+    int kv_seg_ = 0;                          // byte di un segment: Q8 = head_dim + 4, Q4 = head_dim/2 + 4
     std::vector<float> ktmp_, vtmp_;          // scratch [kvd] for quantized K/V write
     std::vector<float> kdec_, vdec_;          // scratch [kvd] for dequantized K/V read
 

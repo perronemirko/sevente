@@ -39,7 +39,8 @@ struct Q36GpuForward::Impl {
     size_t dense_bytes = 0, exp_dev_bytes = 0, exp_host_bytes = 0, kv_host_bytes = 0, kv_q8_bytes = 0;
     int n_res = 0, n_spill = 0;
     bool kv_host = false;   // KV cache (kcache/vcache) in host pinned RAM (zero-copy) invece di VRAM
-    bool kv_q8 = false;     // KV cache quantizzata Q8 per segment (head_dim): 1 float scale + int8 per elemento
+    bool kv_q8 = false;     // KV cache quantizzata per segment (Q8 o Q4): 1 float scale + int/nibble per elemento
+    bool kv_q4 = false;     // Q4_KV_Q4: format Q4 (nibble per element, seg = head_dim/2+4). Ha la precedence su Q4_KV_Q8.
     double expert_vram_pct = -1.0;  // % della VRAM totale per gli expert (<0 = auto: free minus margin)
     std::vector<uint8_t*> kq8, vq8;   // per layer full-attn: [max_ctx * n_head_kv * kv_seg] byte (Q8)
 
@@ -115,8 +116,8 @@ struct Q36GpuForward::Impl {
     std::function<void(int, const int32_t*, const float*, int)>* on_route = nullptr;
     std::function<void(int, const float*)>* on_layer = nullptr;
 
-    Impl(const Model& mm, int ctx, bool kvh, bool kq8, double evp)
-        : m(mm), h(mm.hp), max_ctx(ctx), kv_host(kvh), kv_q8(kq8), expert_vram_pct(evp) {}
+    Impl(const Model& mm, int ctx, bool kvh, bool kq8, bool kq4, double evp)
+        : m(mm), h(mm.hp), max_ctx(ctx), kv_host(kvh), kv_q8(kq8 || kq4), kv_q4(kq4), expert_vram_pct(evp) {}
 
     // ---------------------------------------------------------------- helpers
     float* dalloc_f(size_t n) {
@@ -562,8 +563,8 @@ bool Q36GpuForward::Impl::state_put_(const GpuForward::StateBlob& in) {
 }
 
 // ------------------------------------------------------------------ constructor
-Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct, const std::string& expert_list, bool kv_host, bool kv_q8, bool)
-    : p_(new Impl(m, max_ctx, kv_host, kv_q8, expert_vram_pct)) {
+Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct, const std::string& expert_list, bool kv_host, bool kv_q8, bool, bool kv_q4)
+    : p_(new Impl(m, max_ctx, kv_host, kv_q8, kv_q4, expert_vram_pct)) {
     Impl& I = *p_;
     const Hparams& h = I.h;
     I.on_route = &on_route;
@@ -579,7 +580,9 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct
         I.conv_dim = 2 * I.key_dim + I.val_dim;
         I.qh = h.head_dim * h.n_head;
         I.kvd = h.head_dim * h.n_head_kv;
-        I.kv_seg = h.head_dim + 4;
+        // Q4_KV_Q4 ha la precedence su Q4_KV_Q8: lae lae e' Q4 si both are requested (Impl ctor ya set kv_q4).
+        if (kv_q4 && kv_q8) fprintf(stderr, "[gpu q36] Q4_KV_Q4=1 ha la precedence: KV e' Q4, Q8 ignored\n");
+        I.kv_seg = I.kv_q4 ? h.head_dim / 2 + 4 : h.head_dim + 4;   // byte di un segment: Q4 = head_dim/2+4, Q8 = head_dim+4
         if (h.ssm_dt_rank % h.ssm_n_group != 0) throw std::runtime_error("v heads non multiple of k heads");
         if (h.hc != 0) throw std::runtime_error("qwen35moe GPU forward: hyper_connection.count must be 0");
 
@@ -660,8 +663,8 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct
                 I.st_conv[il] = I.dalloc_f((size_t)(I.kc - 1) * I.conv_dim);
                 I.st_ssm[il] = I.dalloc_f((size_t)NV * S * S);
             } else if (I.kv_q8) {
-                // KV cache quantizzata Q8 per segment (head_dim): 1 float scale + int8[head_dim] = head_dim+4 byte.
-                // Risparmia ~3.7x vs fp32; errore trascurabile sull'attention.
+                // KV cache quantizzata per segment (head_dim): Q8 = 1 float scale + int8[head_dim] = head_dim+4 byte;
+                // Q4 = 1 float scale + nibble[head_dim] = head_dim/2+4 byte (~6.5x less VRAM/RAM than fp32).
                 const size_t nseg = (size_t)max_ctx * h.n_head_kv;
                 const size_t nbytes = nseg * (size_t)I.kv_seg;
                 if (I.kv_host) {
@@ -854,7 +857,7 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct
         }
         fprintf(stderr, "[q36-gpu] experts: %d/%d layer fully in VRAM (%.2f GB), %d/%d layer spilled to host pinned (%.2f GB) | dense %.2f GB",
                 I.n_res, NL, I.exp_dev_bytes / 1e9, I.n_spill, NL, I.exp_host_bytes / 1e9, I.dense_bytes / 1e9);
-        if (I.kv_q8) fprintf(stderr, " | KV Q8 %s: %.2f GB\n", I.kv_host ? "host pinned" : "VRAM", I.kv_q8_bytes / 1e9);
+        if (I.kv_q8) fprintf(stderr, " | KV %s %s: %.2f GB\n", I.kv_q4 ? "Q4" : "Q8", I.kv_host ? "host pinned" : "VRAM", I.kv_q8_bytes / 1e9);
         else if (I.kv_host) fprintf(stderr, " | KV host pinned: %.2f GB\n", I.kv_host_bytes / 1e9);
         else fprintf(stderr, "\n");
 
@@ -878,6 +881,7 @@ Q36GpuForward::Stats Q36GpuForward::stats() const {
     st.kv_host_gb = p_->kv_host_bytes / 1e9;
     st.kv_q8_gb = p_->kv_q8_bytes / 1e9;
     st.kv_q8 = p_->kv_q8;
+    st.kv_q4 = p_->kv_q4;
     return st;
 }
 

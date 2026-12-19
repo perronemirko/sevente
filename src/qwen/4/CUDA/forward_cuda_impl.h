@@ -36,13 +36,15 @@ struct GpuForward::Impl {
         dfree(ptr);
     }
     std::vector<void*> host_allocs;      // da liberare con hostfree
-    size_t dense_bytes = 0, exp_dev_bytes = 0, exp_host_bytes = 0, kv_host_bytes = 0, kv_q8_bytes = 0;
+    size_t dense_bytes = 0, exp_dev_bytes = 0, exp_host_bytes = 0, kv_host_bytes = 0, kv_q8_bytes = 0, kv_q4_bytes = 0;
     int n_res = 0, n_spill = 0;
     bool kv_host = false;   // KV cache (kcache/vcache) in host pinned RAM (zero-copy) statt VRAM
-    bool kv_q8 = false;     // KV cache quantizzato Q8 per segment (head_dim): 1 float scale + int8 per element
+    bool kv_q8 = false;     // KV cache quantizzato per segment (Q8 o Q4): 1 float scale + int/nibble per element
+    bool kv_q4 = false;     // Q4_KV_Q4: format Q4 (1 float scale + nibble per element, seg = head_dim/2+4).
+                            // Ha la precedence su Q4_KV_Q8: si kv_q4 e' activo la cache e Q4 (kv_q8 e' flag "quantizzata on").
     double expert_vram_pct = -1.0;  // % of total VRAM for experts (<0 = auto free-margin); stored for runtime rebalance
     int expert_fill = 1;            // Q4_EXPERT_FILL=0: promote ONLY the listed experts (default 1: fill the remaining budget with unlisted ones)
-    int kv_seg = 0;         // byte di un segment = head_dim + 4
+    int kv_seg = 0;         // byte di un segment: Q8 = head_dim + 4, Q4 = head_dim/2 + 4
     std::vector<uint8_t*> kq8, vq8;   // per layer full: [max_ctx * n_head_kv * kv_seg]
     // QSA indexer caches (only for full-attention layers):
     //   idx_raw[il]: [max_ctx * idx_dim] raw indexer key per token (no norm, no rope).
@@ -218,7 +220,8 @@ struct GpuForward::Impl {
     // Esegue il blocco di draft. Preserva pos/graph_on/scap del tronco.
     const float* mtp_run(int token, bool want_logits = true);
 
-    Impl(const Model& mm, int ctx, bool kvh, bool kq8, bool bulk) : m(mm), h(mm.hp), max_ctx(ctx), kv_host(kvh), kv_q8(kq8), bulk_vram(bulk) {}
+    Impl(const Model& mm, int ctx, bool kvh, bool kq8, bool kq4, bool bulk) : m(mm), h(mm.hp), max_ctx(ctx), kv_host(kvh),
+        kv_q8(kq8 || kq4), kv_q4(kq4), bulk_vram(bulk) {}
 
     // ---------------------------------------------------------------- upload
     float* dalloc_f(size_t n);

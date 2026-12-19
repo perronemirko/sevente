@@ -86,7 +86,7 @@ static bool json_get_bool(const std::string& s, const std::string& key, bool& ou
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        fprintf(stderr, "uso: %s <model.gguf> [--ctx N] [--spec-n N] [--expert-list FILE] [--expert-vram-pct P] [--kv-host] [--kv-q8]\n", argv[0]);
+        fprintf(stderr, "uso: %s <model.gguf> [--ctx N] [--spec-n N] [--expert-list FILE] [--expert-vram-pct P] [--kv-host] [--kv-q8|--kv-q4]\n", argv[0]);
         return 2;
     }
     const std::string path = argv[1];
@@ -94,6 +94,7 @@ int main(int argc, char** argv) {
     int spec_n = env_int("Q4_SPEC_N", 4);
     bool kv_host = env_int("Q4_KV_HOST", 0) != 0;
     bool kv_q8 = env_int("Q4_KV_Q8", 0) != 0;
+    bool kv_q4 = env_int("Q4_KV_Q4", 0) != 0;   // Q4 ha la precedence su Q8
     double evram = env_dbl("Q4_EXPERT_VRAM_PCT", -1.0);
     std::string expert_list;
     { const char* e = getenv("Q4_EXPERT_LIST"); if (e && *e) expert_list = e; }
@@ -105,6 +106,7 @@ int main(int argc, char** argv) {
         else if (a == "--expert-vram-pct" && i + 1 < argc) evram = atof(argv[++i]);
         else if (a == "--kv-host") kv_host = true;
         else if (a == "--kv-q8") kv_q8 = true;
+        else if (a == "--kv-q4") kv_q4 = true;
     }
     if (spec_n < 1) spec_n = 1;
     if (spec_n > 64) spec_n = 64;
@@ -122,7 +124,7 @@ int main(int argc, char** argv) {
 
         fprintf(stderr, "[spec-daemon] model arch=%s layers=%d vocab=%d ctx=%d eos=%d spec_n=%d\n",
                 h.arch_name.c_str(), h.n_layer, h.n_vocab, ctx, h.eos_id, spec_n);
-        GpuForwardSpec fw(m, ctx, spec_n, evram, expert_list, kv_host, kv_q8);
+        GpuForwardSpec fw(m, ctx, spec_n, evram, expert_list, kv_host, kv_q8, kv_q4);
         if (!fw.mtp_available()) { fprintf(stderr, "ERRORE: blocco MTP assente (serve Q4_MTP_GPU=1 e un modello col blocco nextn)\n"); return 1; }
         fprintf(stderr, "[spec-daemon] n_lanes=%d draft_kv=%.1f MB scratch=%.1f MB\n",
                 fw.n_lanes(), fw.stats().draft_kv_bytes / 1048576.0, fw.stats().draft_scratch_bytes / 1048576.0);

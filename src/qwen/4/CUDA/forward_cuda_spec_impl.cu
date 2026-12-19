@@ -85,10 +85,10 @@ struct GpuForwardSpec::Impl {
 };
 
 GpuForwardSpec::GpuForwardSpec(const Model& m, int max_ctx, int n_lanes, double expert_vram_pct,
-                               const std::string& expert_list, bool kv_host, bool kv_q8)
+                               const std::string& expert_list, bool kv_host, bool kv_q8, bool kv_q4)
     : n_lanes_(n_lanes) {
     if (n_lanes < 1 || n_lanes > 64) throw std::runtime_error("spec: n_lanes fuori range (1..64)");
-    fw_ = new GpuForward(m, max_ctx, expert_vram_pct, expert_list, kv_host, kv_q8, false);
+    fw_ = new GpuForward(m, max_ctx, expert_vram_pct, expert_list, kv_host, kv_q8, false, kv_q4);
     if (!fw_->mtp_available()) throw std::runtime_error("spec: MTP non attivo (serve Q4_MTP_GPU=1 e modello col blocco nextn)");
     p_ = new Impl(*fw_, n_lanes);
     Impl& S = *p_;

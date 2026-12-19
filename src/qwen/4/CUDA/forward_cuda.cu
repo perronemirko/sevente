@@ -22,7 +22,7 @@
 #include "forward_cuda_impl.h"
 namespace q4 {
 // ---------------------------------------------------------------------- costruttore
-GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_pct, const std::string& expert_list, bool kv_host, bool kv_q8, bool bulk_vram) : p_(new Impl(m, max_ctx, kv_host, kv_q8, bulk_vram)) {
+GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_pct, const std::string& expert_list, bool kv_host, bool kv_q8, bool bulk_vram, bool kv_q4) : p_(new Impl(m, max_ctx, kv_host, kv_q8, kv_q4, bulk_vram)) {
     Impl& I = *p_;
     I.expert_vram_pct = expert_vram_pct;
     const Hparams& h = I.h;
@@ -78,7 +78,9 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_pct, cons
         I.conv_dim = 2 * I.key_dim + I.val_dim;
         I.qh = h.head_dim * h.n_head;
         I.kvd = h.head_dim * h.n_head_kv;
-        I.kv_seg = h.head_dim + 4;   // byte di un Q8 segment: float scale + int8[head_dim]
+        // Q4_KV_Q4 ha la precedence su Q4_KV_Q8: lae lae e' Q4 si both are requested (Impl ctor ya set kv_q4).
+        if (kv_q4 && kv_q8) fprintf(stderr, "[gpu] Q4_KV_Q4=1 ha la precedence: KV e' Q4, Q8 ignored\n");
+        I.kv_seg = I.kv_q4 ? h.head_dim / 2 + 4 : h.head_dim + 4;   // byte di un segment: Q4 = head_dim/2+4, Q8 = head_dim+4
         I.idx_dim = h.idx_head_size;
         I.idx_n_head = h.idx_n_head;
         I.idx_kpool = h.idx_kpool;
@@ -189,7 +191,7 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_pct, cons
             const size_t ctx_sz = (size_t)max_ctx;
             size_t kv_dev = 0, idx_dev = 0;
             if (I.kv_q8) {
-                kv_dev = (size_t)n_full * 2u * ctx_sz * (size_t)I.kv_seg;   // Q8: head_dim+4 byte/seg
+                kv_dev = (size_t)n_full * 2u * ctx_sz * (size_t)I.kv_seg;   // Q8: head_dim+4 / Q4: head_dim/2+4 byte/seg
             } else if (!I.kv_host) {
                 kv_dev = (size_t)n_full * 2u * ctx_sz * (size_t)I.kvd * sizeof(float);
             }
@@ -248,8 +250,8 @@ GpuForward::GpuForward(const Model& m, int max_ctx, double expert_vram_pct, cons
                 I.st_conv[il] = I.dalloc_f((size_t)(I.kc - 1) * I.conv_dim);
                 I.st_ssm[il] = I.dalloc_f((size_t)NV * S * S);
             } else if (I.kv_q8) {
-                // KV cache quantizzato Q8 per segment (head_dim): 1 float scale + int8[head_dim] = head_dim+4 byte.
-                // Halte la VRAM (~3.7x) vs fp32; negligible error on attention.
+                // KV cache quantizzato per segment (head_dim): Q8 = 1 float scale + int8[head_dim] = head_dim+4 byte;
+                // Q4 = 1 float scale + nibble[head_dim] = head_dim/2+4 byte (~6.5x less VRAM than fp32).
                 const size_t nseg = (size_t)max_ctx * h.n_head_kv;
                 const size_t nbytes = nseg * (size_t)I.kv_seg;
                 if (kv_host) {
@@ -762,6 +764,7 @@ GpuForward::Stats GpuForward::stats() const {
     st.kv_host_gb = p_->kv_host_bytes / 1e9;
     st.kv_q8_gb = p_->kv_q8_bytes / 1e9;
     st.kv_q8 = p_->kv_q8;
+    st.kv_q4 = p_->kv_q4;
     return st;
 }
 
