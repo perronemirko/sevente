@@ -1783,6 +1783,35 @@ __global__ void k_attn_comb(const float* pm, const float* pl, const float* pacc,
     }
 }
 
+// Batched variant of k_attn_comb for prefill sparse attention (T tokens per head).
+// grid = (nh, 1, T). blockIdx.x = head, blockIdx.z = token.
+// pm/pl/pacc: [T][nh][ns], gate/out: [T][nh][Dh]
+__global__ void k_attn_comb_batch(const float* pm, const float* pl, const float* pacc, const float* gate, float* out, int Dh, int ns) {
+    Q4_DYN_SMEM(float, sm);
+    float* w = sm;
+    float* red = sm + ns;
+    const int h = blockIdx.x;
+    const int t = blockIdx.z;
+    const size_t tnh = (size_t)t * gridDim.x;  // t * nh
+    float mx = -1e30f;
+    for (int s = threadIdx.x; s < ns; s += blockDim.x) mx = fmaxf(mx, pm[(tnh + h) * ns + s]);
+    mx = block_max(mx, red);
+    float l = 0.0f;
+    for (int s = threadIdx.x; s < ns; s += blockDim.x) {
+        const size_t o = (tnh + h) * ns + s;
+        const float e = expf(pm[o] - mx);
+        w[s] = e;
+        l += pl[o] * e;
+    }
+    l = block_sum(l, red);
+    __syncthreads();
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+        float a = 0.0f;
+        for (int s = 0; s < ns; ++s) a += pacc[((tnh + h) * ns + s) * Dh + d] * w[s];
+        out[(tnh + h) * Dh + d] = a / l * sigm(gate[(tnh + h) * Dh + d]);
+    }
+}
+
 // grid = nh. smem: tile + 2*Dh + 32 float. Softmax online (running max/sum), nessun limite su pos.
 __global__ void k_attn_decode(const float* q, const float* kcache, const float* vcache, const float* gate, float* out,
                               int nh, int nkv, int Dh, int kvd, int pos_arg, const int* dpos, int tile, float scale) {
