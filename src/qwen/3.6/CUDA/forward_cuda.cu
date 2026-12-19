@@ -157,6 +157,20 @@ struct Q36GpuForward::Impl {
         }
         return false;
     }
+    // Expert ring prefill (port da qwen4, implementazione CORRETTA): gli expert spill (host pinned)
+    // di ogni layer vengono streammati UNA volta in slot VRAM a 3 regioni (gate|up|down) e le tabelle
+    // ring-aware (gtab/utab/dtab) vengono uploadate su device: il MoE di prefill legge da VRAM invece
+    // che via PCIe/UVA. Dietro Q4_PF_RING (default off => path dense bit-identico).
+    // Differenze dallo stub qwen4: (1) slot a 3 regioni distinte (gate/up/down hanno offset propri,
+    // lo stub usava lo stesso ptr per tutti e tre); (2) la tabella ring-aware e' h2d'da su device
+    // (lo stub passava un vector host pageable al kernel); (3) slot fissi, niente event/LRU: o tutti
+    // gli expert spill di un layer ci stanno nel budget, o il ring resta disattivato.
+    bool exp_ring_on = false;
+    bool ring_init_done = false;
+    int ring_slots = 0;
+    size_t ring_slot_bytes = 0;
+    std::vector<void*> ring_dev;                                  // [ring_slots] slot VRAM (slot_bytes ciascuno)
+    std::vector<const uint8_t**> ring_gtab, ring_utab, ring_dtab; // [NL] tabelle puntatori su device
 #ifndef Q4_CUDA_EMU
     cudaStream_t gstream = nullptr;
     std::vector<cudaGraphExec_t> gexec;   // [0] = senza testa LM, [1] = con testa LM
@@ -1319,6 +1333,10 @@ int Q36GpuForward::pos() const { return p_->pos; }
 void Q36GpuForward::rebalance_experts(const ExpertList& elist, const std::vector<std::vector<int>>& priority) {
     Impl& I = *p_;
     if (I.bulk_vram) return;  // tutto in VRAM, niente da ribilanciare
+    // Il ring prefill referencea i puntatori originali delle tabelle gtab/utab/dtab (d2h'di in init):
+    // il rebalance libera/rialloca i blocchi expert, quindi le tabelle ring diventerebbero stale.
+    // Disattivalo (i buffer ring restano in dev_allocs, liberati al dtor); il prefill torna dense.
+    if (I.exp_ring_on) { I.exp_ring_on = false; fprintf(stderr, "[q36] rebalance: expert ring disattivato (tabelle stale)\n"); }
     dsync();   // lavoro pendente deve finire prima di liberare/riallocare i blocchi
     // Diagnostica: GB di esperti in VRAM/host e tipo dei puntatori nelle tabelle gtab/utab/dtab.
     auto rebalance_report_ = [&](const char* when) {
@@ -1593,6 +1611,102 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
     const int qh = I.qh, kvd = I.kvd;
     const int nh = h.n_head, nkv = h.n_head_kv, Dh = h.head_dim;
 
+    // --- expert ring prefill (port da qwen4, implementazione corretta): init lazy al primo prefill ---
+    // Q4_PF_RING = numero di slot VRAM per expert non resident (0 = disattiva, default). Q4_PF_RING_BUDGET
+    // (MB) override del budget. Gli expert spill (host pinned) di OGNI layer vengono streammati una volta
+    // in slot VRAM a 3 regioni (gate|up|down) e le tabelle ring-aware uploadate su device. Se gli expert
+    // spill di un layer superano il budget, o in bulk_vram (tutti resident), il ring resta disattivato.
+    static const int ring_env = [] { const char* e = getenv("Q4_PF_RING"); return e ? atoi(e) : 0; }();
+    static const int ring_budget_ovr = [] { const char* e = getenv("Q4_PF_RING_BUDGET"); return e ? atoi(e) : 0; }();
+    if (!I.exp_ring_on && !I.ring_init_done && ring_env > 0 && !I.bulk_vram) {
+        I.ring_init_done = true;   // tenta una sola volta: niente retry a ogni prefill su OOM
+        const Impl::LayerDev& L0 = I.ld[0];
+        const int64_t per_g = L0.exp_per[0], per_u = L0.exp_per[1], per_d = L0.exp_per[2];
+        const size_t slot_bytes = (size_t)(per_g + per_u + per_d);
+        if (slot_bytes == 0) {
+            fprintf(stderr, "[q36-prefill] expert ring: slot_bytes=0, ring disattivato\n");
+        } else {
+            // quanti expert sono spill (host) per layer? il ring li contiene tutti o resta spento.
+            int max_spill = 0;
+            for (int il = 0; il < NL; ++il) {
+                const Impl::LayerDev& D = I.ld[il];
+                int spill = 0;
+                for (int e = 0; e < NE; ++e) if (D.exp_slot[0][e] == 0) ++spill;
+                if (spill > max_spill) max_spill = spill;
+            }
+            uint64_t budget = (uint64_t)ring_env * (uint64_t)slot_bytes;
+            if (ring_budget_ovr > 0 && ((uint64_t)ring_budget_ovr << 20) < budget) budget = (uint64_t)ring_budget_ovr << 20;
+            int slots = (int)(budget / slot_bytes);
+            if (slots > ring_env) slots = ring_env;
+            // clamp sul VRAM realmente libero (headroom 256 MB per KV/graph/scratch).
+            size_t vfree = 0, vtot = 0;
+            dfree_info(&vfree, &vtot);
+            const size_t headroom = (size_t)256 << 20;
+            if (vfree > headroom && (uint64_t)(vfree - headroom) < budget) {
+                budget = vfree - headroom;
+                slots = (int)(budget / slot_bytes);
+            }
+            if (max_spill == 0) {
+                fprintf(stderr, "[q36-prefill] expert ring: nessun expert spill, ring disattivato\n");
+            } else if (slots < max_spill) {
+                fprintf(stderr, "[q36-prefill] expert ring: %d slot < %d expert spill (slot_bytes=%zu), ring disattivato\n",
+                        slots, max_spill, slot_bytes);
+            } else {
+                I.ring_slot_bytes = slot_bytes;
+                I.ring_slots = slots;
+                I.ring_dev.assign((size_t)slots, nullptr);
+                I.ring_gtab.assign((size_t)NL, nullptr);
+                I.ring_utab.assign((size_t)NL, nullptr);
+                I.ring_dtab.assign((size_t)NL, nullptr);
+                try {
+                    for (int s = 0; s < slots; ++s) {
+                        void* p = dmalloc(slot_bytes);
+                        I.dev_allocs.push_back(p);
+                        I.ring_dev[s] = p;
+                    }
+                    std::vector<const uint8_t*> og((size_t)NE), ou((size_t)NE), od((size_t)NE);
+                    std::vector<const uint8_t*> rg((size_t)NE), ru((size_t)NE), rd((size_t)NE);
+                    for (int il = 0; il < NL; ++il) {
+                        Impl::LayerDev& D = I.ld[il];
+                        d2h(og.data(), (const void*)D.gtab, (size_t)NE * sizeof(void*));
+                        d2h(ou.data(), (const void*)D.utab, (size_t)NE * sizeof(void*));
+                        d2h(od.data(), (const void*)D.dtab, (size_t)NE * sizeof(void*));
+                        int slot_i = 0;
+                        for (int e = 0; e < NE; ++e) {
+                            if (D.exp_slot[0][e] == 1) {   // resident: puntatore originale (VRAM o host UVA)
+                                rg[e] = og[e]; ru[e] = ou[e]; rd[e] = od[e];
+                            } else {                       // spill: slot VRAM a 3 regioni
+                                uint8_t* base = (uint8_t*)I.ring_dev[slot_i];
+                                rg[e] = base;
+                                ru[e] = base + per_g;
+                                rd[e] = base + (size_t)per_g + per_u;
+                                h2d(base,                          D.exp_src[0] + (size_t)e * per_g, (size_t)per_g);
+                                h2d(base + per_g,                 D.exp_src[1] + (size_t)e * per_u, (size_t)per_u);
+                                h2d(base + (size_t)per_g + per_u, D.exp_src[2] + (size_t)e * per_d, (size_t)per_d);
+                                ++slot_i;
+                            }
+                        }
+                        void* pg = dmalloc((size_t)NE * sizeof(void*)); I.dev_allocs.push_back(pg);
+                        void* pu = dmalloc((size_t)NE * sizeof(void*)); I.dev_allocs.push_back(pu);
+                        void* pd = dmalloc((size_t)NE * sizeof(void*)); I.dev_allocs.push_back(pd);
+                        h2d(pg, rg.data(), (size_t)NE * sizeof(void*));
+                        h2d(pu, ru.data(), (size_t)NE * sizeof(void*));
+                        h2d(pd, rd.data(), (size_t)NE * sizeof(void*));
+                        I.ring_gtab[il] = (const uint8_t**)pg;
+                        I.ring_utab[il] = (const uint8_t**)pu;
+                        I.ring_dtab[il] = (const uint8_t**)pd;
+                    }
+                    I.exp_ring_on = true;
+                    fprintf(stderr, "[q36-prefill] expert ring: %d slot, %d MB budget, %d expert spill max, slot_bytes=%zu\n",
+                            slots, (int)(budget >> 20), max_spill, slot_bytes);
+                } catch (...) {
+                    I.exp_ring_on = false;
+                    fprintf(stderr, "[q36-prefill] expert ring: init fallito (OOM?), ring disattivato\n");
+                }
+            }
+        }
+    }
+
     // batched scratch: allocate once, reuse across chunks
     if (I.pb_alloc && I.pb_cs < CS) {
         float* pp_list[] = {I.pb_res,I.pb_cur,I.pb_blk,I.pb_qkv,I.pb_z,I.pb_ba,I.pb_beta,I.pb_g,I.pb_conv,I.pb_o,
@@ -1839,7 +1953,7 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
 
             Q4_LAUNCH(gk::k_rmsnorm_gb, dim3(1, T), kSmBlock, gk::kRed, I.pb_res, L.post_attn_norm, I.pb_cur, E, 0, h.rms_eps);
 
-            // --- MoE: batched router + shared + experts (all in VRAM, no ring) ---
+            // --- MoE: batched router + shared + experts ---
             mvb(L.gate_inp, I.pb_cur, I.pb_rl, E, NE, T);
             mvb(L.gate_shexp, I.pb_cur, I.pb_gs, E, FS, T);
             mvb(L.up_shexp, I.pb_cur, I.pb_us, E, FS, T);
@@ -1847,6 +1961,12 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
             int* ids_base = I.pb_ids + (size_t)il * K;
             float* wts_base = I.pb_wts + (size_t)il * K;
             const int ids_stride = NL * K;
+            // Expert ring prefill: se attivo, le tabelle puntano agli slot VRAM (3 regioni gate|up|down)
+            // invece dei puntatori originali (gli expert spill sono host pinned via UVA). Ring off =>
+            // gtab==L.gtab (path dense bit-identico). Le tabelle ring sono device buffer h2d'di in init.
+            const uint8_t** gtab = I.exp_ring_on ? I.ring_gtab[il] : L.gtab;
+            const uint8_t** utab = I.exp_ring_on ? I.ring_utab[il] : L.utab;
+            const uint8_t** dtab = I.exp_ring_on ? I.ring_dtab[il] : L.dtab;
             Q4_LAUNCH(gk::k_router_topk_batch, T, kSmBlock, (size_t)(NE + 96) * sizeof(float),
                       I.pb_rl, NE, K, ids_base, wts_base, ids_stride, T);
             const int nlg = std::min(pick_nl(L.tg, E), pick_nl(L.tu, E)), nld = pick_nl(L.td, FF);
@@ -1870,11 +1990,11 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
                           ids_base, ids_stride, T, K, NE, btm, moe_eoff, moe_list, moe_tiles, moe_nt);
                 Q4_LAUNCH(gk::k_moe_gate_up_grp, dim3(cdiv(FF, gk::kGemmBR), moe_max_tiles), gk::kGemmThreads,
                           (size_t)(2 * gk::kGemmBR + btm) * gk::kGemmLD * sizeof(float) + (size_t)btm * sizeof(int),
-                          L.tg, L.tu, L.gtab, L.utab, moe_eoff, moe_list, moe_tiles, moe_nt,
+                          L.tg, L.tu, gtab, utab, moe_eoff, moe_list, moe_tiles, moe_nt,
                           K, E, FF, L.rbg, L.rbu, btm, I.pb_cur, I.pb_hgu);
             } else {
                 Q4_LAUNCH(gk::k_moe_gate_up_batch, dim3(cdiv(FF, rpbg), K, T), kMvBlock, xs_bytes(E),
-                          L.tg, L.tu, L.gtab, L.utab, ids_base, ids_stride, E, FF, L.rbg, L.rbu,
+                          L.tg, L.tu, gtab, utab, ids_base, ids_stride, E, FF, L.rbg, L.rbu,
                           I.pb_cur, I.pb_hgu, nlg);
             }
             Q4_LAUNCH(gk::k_silu_mul_batch, dim3(cdiv(FS, kSmBlock), 1, T), kSmBlock, 0, I.pb_gs, I.pb_us, FS);
@@ -1882,13 +2002,13 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
             if (grp) {
                 Q4_LAUNCH(gk::k_moe_down_grp, dim3(cdiv(E, gk::kGemmBR), moe_max_tiles), gk::kGemmThreads,
                           (size_t)(gk::kGemmBR + btm) * gk::kGemmLD * sizeof(float) + (size_t)btm * sizeof(int),
-                          L.td, L.dtab, moe_eoff, moe_list, moe_tiles, moe_nt, FF, E, L.rbd, btm,
+                          L.td, dtab, moe_eoff, moe_list, moe_tiles, moe_nt, FF, E, L.rbd, btm,
                           I.pb_hgu, I.pb_oexp);
                 Q4_LAUNCH(gk::k_moe_combine_batch, dim3(cdiv(E, kSmBlock), 1, T), kSmBlock, 0,
                           I.pb_oexp, wts_base, ids_stride, I.pb_osh, I.pb_sg, I.pb_blk, E, K);
             } else {
                 Q4_LAUNCH(gk::k_moe_down_combine_batch, dim3(cdiv(E, rpbd), 1, T), kMvBlock, xs_bytes(FF),
-                          L.td, L.dtab, ids_base, ids_stride, wts_base, ids_stride,
+                          L.td, dtab, ids_base, ids_stride, wts_base, ids_stride,
                           FF, E, K, L.rbd, I.pb_hgu, I.pb_osh, I.pb_sg, I.pb_blk, nld);
             }
 
