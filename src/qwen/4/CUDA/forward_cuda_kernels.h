@@ -120,6 +120,8 @@ __global__ void k_attn_part(const float* q, const float* kcache, const float* vc
 __global__ void k_attn_part_q8(const float* q, const uint8_t* kq, const uint8_t* vq, float* pm, float* pl, float* pacc,
                                int nh, int nkv, int Dh, int pos_arg, const int* dpos, int ns, float scale, int seg);
 __global__ void k_attn_comb(const float* pm, const float* pl, const float* pacc, const float* gate, float* out, int Dh, int ns);
+// Batched variant: grid = (nh, 1, T), blockIdx.z = token. pm/pl/pacc: [T][nh][ns], gate/out: [T][nh][Dh].
+__global__ void k_attn_comb_batch(const float* pm, const float* pl, const float* pacc, const float* gate, float* out, int Dh, int ns);
 __global__ void k_attn_decode(const float* q, const float* kcache, const float* vcache, const float* gate, float* out,
                               int nh, int nkv, int Dh, int kvd, int pos_arg, const int* dpos, int tile, float scale);
 __global__ void k_attn_prep_q8(const float* qf, const float* kraw, const float* vraw, const float* qnw, const float* knw,

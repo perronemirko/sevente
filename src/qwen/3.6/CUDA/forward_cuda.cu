@@ -1928,7 +1928,7 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
                                   I.d_sel_cells, I.d_sel_n + 2,
                                   I.pb_pm, I.pb_pl, I.pb_pacc,
                                   nh, nkv, Dh, I.kv_seg, T, ns_sparse, 1.0f / sqrtf((float)Dh));
-                        Q4_LAUNCH(gk::k_attn_comb, dim3(nh, T), kSmBlock,
+                        Q4_LAUNCH(gk::k_attn_comb_batch, dim3(nh, 1, T), kSmBlock,
                                   (size_t)(ns_sparse + 32) * sizeof(float),
                                   I.pb_pm, I.pb_pl, I.pb_pacc, I.pb_gattn, I.pb_att,
                                   Dh, ns_sparse);
@@ -1981,7 +1981,7 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
                                   I.d_sel_cells, I.d_sel_n + 2,
                                   I.pb_pm, I.pb_pl, I.pb_pacc,
                                   nh, nkv, Dh, kvd, T, ns_sparse, 1.0f / sqrtf((float)Dh));
-                        Q4_LAUNCH(gk::k_attn_comb, dim3(nh, T), kSmBlock,
+                        Q4_LAUNCH(gk::k_attn_comb_batch, dim3(nh, 1, T), kSmBlock,
                                   (size_t)(ns_sparse + 32) * sizeof(float),
                                   I.pb_pm, I.pb_pl, I.pb_pacc, I.pb_gattn, I.pb_att,
                                   Dh, ns_sparse);
