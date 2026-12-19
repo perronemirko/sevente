@@ -151,15 +151,21 @@ body{display:grid;grid-template-columns:68px minmax(0,1fr);grid-template-rows:au
   .top,main,.dock{grid-column:1}
   .top{padding-top:10px}
 }
+/* dashboard e log: si aprono sopra la chat, che resta viva sotto */
+.view{grid-column:2;grid-row:1/-1;position:relative;z-index:25;min-height:0;background:var(--bg)}
+.view iframe{position:absolute;inset:0;width:100%;height:100%;border:0;background:var(--bg)}
+.rail a{position:relative}
+.rail a.busy:not(.on)::after{content:"";position:absolute;top:9px;right:9px;width:8px;height:8px;border-radius:50%;background:var(--acc);box-shadow:0 0 8px var(--acc);animation:pulse 1.6s ease-in-out infinite}
+@media(max-width:700px){.view{grid-column:1;grid-row:2/-1}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
 </head>
 <body>
 <nav class="rail" aria-label="Navigazione">
   <i class="mk"></i>
-  <a href="/" class="on" title="Chat" aria-label="Chat" aria-current="page"><svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg></a>
-  <a href="/dashboard" id="rh" title="Dashboard hardware" aria-label="Dashboard hardware"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg></a>
-  <a href="/logs" id="rl" title="Log in tempo reale" aria-label="Log in tempo reale"><svg viewBox="0 0 24 24"><path d="M4 17l6-6-6-6M12 19h8"/></svg></a>
+  <a href="/" id="rc" data-v="chat" class="on" title="Chat" aria-label="Chat" aria-current="page"><svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg></a>
+  <a href="/dashboard" id="rh" data-v="dashboard" title="Dashboard hardware" aria-label="Dashboard hardware"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg></a>
+  <a href="/logs" id="rl" data-v="logs" title="Log in tempo reale" aria-label="Log in tempo reale"><svg viewBox="0 0 24 24"><path d="M4 17l6-6-6-6M12 19h8"/></svg></a>
 </nav>
 <header class="top">
   <div class="logo"><i></i><span>sevente</span></div>
@@ -194,6 +200,8 @@ body{display:grid;grid-template-columns:68px minmax(0,1fr);grid-template-rows:au
   </div>
   <div class="hint"><kbd>Invio</kbd> invia, <kbd>Maiusc</kbd>+<kbd>Invio</kbd> va a capo, <kbd>Esc</kbd> ferma, <kbd>Ctrl</kbd>+<kbd>K</kbd> nuova chat</div>
 </footer>
+<section class="view" id="v-dashboard" hidden aria-label="Dashboard hardware"></section>
+<section class="view" id="v-logs" hidden aria-label="Log"></section>
 
 <script>
 "use strict";
@@ -417,6 +425,7 @@ wrap.addEventListener("click",e=>{
 /* STATO */
 function setBusy(v){
   busy=v;
+  $("rc").classList.toggle("busy",v);
   dot.classList.toggle("on",v);
   sendBtn.classList.toggle("stop",v);
   sendBtn.innerHTML=v?I.stop:I.up;
@@ -682,6 +691,38 @@ setInterval(()=>{
   hwConnect();
 },2000);
 hwConnect();
+
+/* SCHEDE: la chat non viene mai scaricata. Dashboard e log stanno in iframe sovrapposti, creati al primo uso e
+   poi tenuti vivi: cambiando scheda la risposta in corso continua e lo stato delle altre schede resta com'e'. */
+const views={dashboard:$("v-dashboard"),logs:$("v-logs")};
+const railLinks={chat:$("rc"),dashboard:$("rh"),logs:$("rl")};
+function show(v){
+  if(v!=="chat"&&!(v in views))v="chat";
+  for(const n in views){
+    const el=views[n];
+    if(n===v){
+      const src=hwBase()+"/"+n+"?embed=1";
+      let f=el.firstElementChild;
+      if(!f){f=document.createElement("iframe");f.title=el.getAttribute("aria-label");el.append(f)}
+      if(f.dataset.src!==src){f.dataset.src=src;f.src=src}
+    }
+    el.hidden=n!==v;
+  }
+  for(const n in railLinks){
+    railLinks[n].classList.toggle("on",n===v);
+    if(n===v)railLinks[n].setAttribute("aria-current","page");else railLinks[n].removeAttribute("aria-current");
+  }
+  toggle(false);
+  try{history.replaceState(null,"",v==="chat"?location.pathname+location.search:"#"+v)}catch{}
+  if(v==="chat"){follow();if(matchMedia("(hover:hover)").matches)inEl.focus()}
+}
+document.querySelectorAll(".rail a[data-v],#hw").forEach(a=>a.addEventListener("click",e=>{
+  if(e.ctrlKey||e.metaKey||e.shiftKey||e.button)return;   // apri in una nuova scheda del browser come un link normale
+  e.preventDefault();
+  show(a.dataset.v||"dashboard");
+}));
+addEventListener("hashchange",()=>show(location.hash.slice(1)));
+show(location.hash.slice(1));
 document.addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"){e.preventDefault();$("bNew").click()}});
 
 /* AVVIO */
