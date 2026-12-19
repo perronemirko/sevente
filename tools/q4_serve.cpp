@@ -8,7 +8,8 @@
 //   Richa riga: {"prompt":"...","max_tokens":64,"temperature":0.0}
 //        opzionali: "stream":true, "top_k":40, "top_p":0.9, "min_p":0.05, "seed":42,
 //                   "frequency_penalty":0.0, "presence_penalty":0.0, "repeat_penalty":1.1
-//   Ritorna riga: {"text":"...","tokens":N,"finish_reason":"eos|max_tokens|stop|cancelled"}
+//   Ritorna riga: {"text":"...","tokens":N,"finish_reason":"eos|max_tokens|stop|cancelled",...,"prompt_tokens":P,"cached_tokens":C}
+//        (P = token del prompt, C = quelli riusati dalla cache: servono alla dashboard per il costo dei token)
 //   Cancel: una riga {"cancel":true} interrompe la generazione in corso (o gia' accodata):
 //           il daemon chiude comunque con la riga finale (finish_reason "cancelled"), quindi il
 //           protocollo richiesta/risposta resta allineato. Annuncia cancel=1 nella riga READY.
@@ -1127,18 +1128,18 @@ int main(int argc, char** argv) {
             if (stream && has_vocab) {
                 // Deltas already flushed per token; send any held-back bytes, then close with the usage line.
                 if (!pending.empty()) send_delta(pending);
-                printf("{\"done\":true,\"finish_reason\":\"%s\",\"tokens\":%d,\"prefill_ms\":%.1f,\"decode_ms\":%.1f}\n",
-                       finish.c_str(), (int)out.size(), prefill_ms, decode_ms);
+                printf("{\"done\":true,\"finish_reason\":\"%s\",\"tokens\":%d,\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"prompt_tokens\":%d,\"cached_tokens\":%d}\n",
+                       finish.c_str(), (int)out.size(), prefill_ms, decode_ms, n_prompt, (int)reuse);
             } else {
                 std::string esc;
                 if (has_vocab) {
                     std::string text = Vocab::decode(voc, out, false);
                     json_escape(text, esc);
-                    printf("{\"text\":\"%s\",\"tokens\":%d,\"finish_reason\":\"%s\",\"prefill_ms\":%.1f,\"decode_ms\":%.1f}\n", esc.c_str(), (int)out.size(), finish.c_str(), prefill_ms, decode_ms);
+                    printf("{\"text\":\"%s\",\"tokens\":%d,\"finish_reason\":\"%s\",\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"prompt_tokens\":%d,\"cached_tokens\":%d}\n", esc.c_str(), (int)out.size(), finish.c_str(), prefill_ms, decode_ms, n_prompt, (int)reuse);
                 } else {
                     std::string ids_s;
                     for (size_t k = 0; k < out.size(); ++k) { if (k) ids_s += ","; ids_s += std::to_string(out[k]); }
-                    printf("{\"ids\":[%s],\"tokens\":%d,\"finish_reason\":\"%s\",\"prefill_ms\":%.1f,\"decode_ms\":%.1f}\n", ids_s.c_str(), (int)out.size(), finish.c_str(), prefill_ms, decode_ms);
+                    printf("{\"ids\":[%s],\"tokens\":%d,\"finish_reason\":\"%s\",\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"prompt_tokens\":%d,\"cached_tokens\":%d}\n", ids_s.c_str(), (int)out.size(), finish.c_str(), prefill_ms, decode_ms, n_prompt, (int)reuse);
                 }
             }
             fflush(stdout);

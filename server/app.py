@@ -829,6 +829,35 @@ def _q(fn, *a):
         return None
 
 
+# Energia assorbita dalle GPU dall'avvio del server: un thread campiona la potenza ogni secondo anche
+# quando nessuna pagina e' aperta, cosi' il costo in euro della dashboard non perde i consumi a pagina chiusa.
+_EN = {"wh": {}, "since": time.time()}
+
+
+def _energy_loop():
+    last_t, last_p = None, {}
+    while True:
+        try:
+            now = time.monotonic()
+            cur = {}
+            for i in range(_q(_nv.nvmlDeviceGetCount) or 0):
+                pw = _q(_nv.nvmlDeviceGetPowerUsage, _nv.nvmlDeviceGetHandleByIndex(i))   # mW
+                if pw is not None:
+                    cur[i] = pw / 1000.0
+            if last_t is not None:
+                dt = now - last_t
+                for i, p in cur.items():
+                    _EN["wh"][i] = _EN["wh"].get(i, 0.0) + (p + last_p.get(i, p)) / 2.0 * dt / 3600.0
+            last_t, last_p = now, cur
+        except Exception:
+            pass
+        time.sleep(1.0)
+
+
+if _nv is not None:
+    threading.Thread(target=_energy_loop, daemon=True, name="q4-energy").start()
+
+
 def _gpu_stats():
     if _nv is None:
         return []
@@ -852,6 +881,7 @@ def _gpu_stats():
             "power_w": pw / 1000 if pw is not None else None,
             "power_limit_w": pl / 1000 if pl is not None else None,
             "clock_sm": _q(_nv.nvmlDeviceGetClockInfo, h, _nv.NVML_CLOCK_SM),
+            "energy_wh": _EN["wh"].get(i),
             "pcie": {"gen": gen, "width": wid, "gen_max": gmax, "width_max": wmax,
                      "rx_gbs": rx / 1e6 if rx is not None else None,
                      "tx_gbs": tx / 1e6 if tx is not None else None,
@@ -883,7 +913,9 @@ def _cpu_stats():
 
 # ---- Metriche di generazione: token/s e prefill (alimentano /api/stats -> "gen") ----
 from collections import deque
-_MET = {"live": None, "reqs": deque(maxlen=120), "tot": {"requests": 0, "tokens": 0, "decode_ms": 0.0, "prefill_ms": 0.0}}
+_MET = {"live": None, "reqs": deque(maxlen=120), "prev": (0, 0),
+        "tot": {"requests": 0, "tokens": 0, "decode_ms": 0.0, "prefill_ms": 0.0,
+                "in": 0, "cin": 0, "cout": 0, "inexact": 0}}
 _MLOCK = threading.Lock()
 _EST_CHARS_PER_TOK = 3.8   # il daemon non comunica i token del prompt: li stimiamo dai caratteri
 
@@ -911,8 +943,17 @@ def _m_end(chars, tokens, prefill_ms, decode_ms, finish, f=None):
     pt = f.get("prompt_tokens") or f.get("prefill_tokens") or f.get("n_prompt")   # se un domani il daemon li invia
     exact = bool(pt)
     pt = pt or max(1, round(chars / _EST_CHARS_PER_TOK))
+    # Cache: "cached_tokens" = prefisso riusato dal daemon. Si divide in cache input (token del prompt
+    # precedente) e cache output (risposta del modello gia' in cache). Senza il dato (motore vecchio) vale 0.
+    ct = f.get("cached_tokens")
+    cache_known = ct is not None
+    ct = max(0, min(int(ct or 0), pt))
     with _MLOCK:
-        _MET["reqs"].append({
+        prev_p, prev_g = _MET["prev"]
+        cout = max(0, min(ct - prev_p, prev_g))
+        cin, fresh = ct - cout, pt - ct
+        _MET["prev"] = (pt, tokens)
+        _MET["reqs"].append({"in": fresh, "cin": cin, "out": tokens, "cout": cout,
             "tokens": tokens, "prefill_ms": prefill_ms, "decode_ms": decode_ms,
             "tps": tokens / (decode_ms / 1000) if decode_ms > 0 and tokens else None,
             "prompt_chars": chars, "prompt_tokens": pt, "prompt_exact": exact,
@@ -922,6 +963,11 @@ def _m_end(chars, tokens, prefill_ms, decode_ms, finish, f=None):
         t["tokens"] += tokens
         t["decode_ms"] += decode_ms
         t["prefill_ms"] += prefill_ms
+        t["in"] += fresh
+        t["cin"] += cin
+        t["cout"] += cout
+        if not (exact and cache_known):
+            t["inexact"] += 1
         _MET["live"] = None
 
 
@@ -950,6 +996,9 @@ def _met_snapshot():
                     "share": T["prefill_ms"] / busy if busy > 0 else None,
                     "prompt_tokens": last.get("prompt_tokens"), "exact": last.get("prompt_exact", False),
                     "tps": last.get("pf_tps"), "chars": last.get("prompt_chars")},
+        "tokens": {"in": T["in"], "out": T["tokens"], "cin": T["cin"], "cout": T["cout"],
+                   "exact": T["requests"] > 0 and T["inexact"] == 0},
+        "cost_hist": [[r["in"], r["cin"], r["out"], r["cout"]] for r in R],
         "recent": [{"tps": r["tps"], "prefill_ms": r["prefill_ms"], "tokens": r["tokens"]} for r in R[-30:]],
     }
 
@@ -964,7 +1013,7 @@ def _snapshot():
     with _SNAPLOCK:
         now = time.time()
         if _SNAP["v"] is None or now - _SNAP["t"] > 0.8:
-            _SNAP["v"] = {"t": now, "nvml": _nv is not None, "psutil": _ps is not None,
+            _SNAP["v"] = {"t": now, "since": _EN["since"], "nvml": _nv is not None, "psutil": _ps is not None,
                           "gpus": _gpu_stats(), "cpu": _cpu_stats(), "gen": _met_snapshot()}
             _SNAP["t"] = now
         return _SNAP["v"]

@@ -87,12 +87,16 @@ input{flex:1;min-width:180px;max-width:360px;padding:7px 12px;border:1px solid v
 <script>
 "use strict";
 const $=i=>document.getElementById(i),pane=$("pane"),MAX=5000,SHOW=2000,C={w:0,e:0};
-let L=[],n=0,seq=0,q="",lv="all",sr="all",paused=false,follow=true,queue=[],opened=false,delay=1000,tm=0;
+const CK="q4logs:cfg";
+const store={get(){try{return JSON.parse(localStorage.getItem(CK))||{}}catch{return{}}},set(v){try{localStorage.setItem(CK,JSON.stringify(v))}catch{}}};
+const sv=store.get();
+let L=[],n=0,seq=0,q=String(sv.q||"").trim().toLowerCase(),lv=["all","w","e"].includes(sv.lv)?sv.lv:"all",sr=["all","m","a"].includes(sv.sr)?sv.sr:"all",paused=false,follow=true,queue=[],opened=false,delay=1000,tm=0;
 const lvOf=t=>/\b(error|errore|fatal|panic|traceback|exception|segfault|abort|failed)\b/i.test(t)?"e":/\b(warn|warning|avviso|deprecated)\b/i.test(t)?"w":"i";
 const srOf=t=>t.includes("[app]")?"a":"m";
 const pass=r=>(lv==="all"||r.l===lv)&&(sr==="all"||r.s===sr)&&(!q||r.t.toLowerCase().includes(q));
 const row=r=>{const d=document.createElement("div");d.className="ln "+r.s+" "+r.l;d.dataset.n=r.n;d.textContent=r.t;return d};
 const fmt=v=>v.toLocaleString("it-IT");
+const save=()=>store.set({q:$("q").value,lv,sr,wrap:pane.classList.contains("wrap")});
 
 function stats(){
   $("cw").textContent=C.w;$("ce").textContent=C.e;
@@ -114,19 +118,19 @@ function ingest(lines){
 function add(lines){if(paused){queue.push(...lines);stats()}else ingest(lines)}
 function render(){pane.replaceChildren(...L.filter(pass).slice(-SHOW).map(row));bottom();stats()}
 
-$("q").oninput=e=>{clearTimeout(tm);tm=setTimeout(()=>{q=e.target.value.trim().toLowerCase();render()},120)};
+$("q").oninput=e=>{clearTimeout(tm);tm=setTimeout(()=>{q=e.target.value.trim().toLowerCase();save();render()},120)};
 document.querySelectorAll(".seg button").forEach(b=>b.onclick=()=>{
   const g=b.parentElement;
   g.querySelectorAll("button").forEach(x=>x.setAttribute("aria-pressed",x===b));
   if(g.id==="slv")lv=b.dataset.v;else sr=b.dataset.v;
-  render();
+  save();render();
 });
 $("pz").onclick=()=>{
   paused=!paused;$("pz").textContent=paused?"Riprendi":"Pausa";$("pz").classList.toggle("on",paused);
   if(!paused&&queue.length){const k=queue;queue=[];ingest(k)}
   stats();
 };
-$("wr").onclick=e=>{pane.classList.toggle("wrap");e.currentTarget.classList.toggle("on")};
+$("wr").onclick=e=>{pane.classList.toggle("wrap");e.currentTarget.classList.toggle("on");save()};
 $("cl").onclick=()=>{L=[];queue=[];C.w=C.e=0;pane.replaceChildren();stats()};
 $("dl").onclick=()=>{
   const a=document.createElement("a");
@@ -158,6 +162,10 @@ function connect(){
     setTimeout(connect,delay=Math.min(delay*2,15000));
   };
 }
+// Ripristina filtri e "a capo" salvati.
+$("q").value=sv.q||"";
+document.querySelectorAll(".seg button").forEach(b=>b.setAttribute("aria-pressed",b.dataset.v===(b.parentElement.id==="slv"?lv:sr)));
+if(sv.wrap){pane.classList.add("wrap");$("wr").classList.add("on")}
 stats();connect();
 </script>
 </body>
