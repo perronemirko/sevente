@@ -784,10 +784,16 @@ app.add_middleware(CORSMiddleware, allow_origins=_CORS, allow_methods=["*"],
 _STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
 
+def _page(name):
+    # Le pagine HTML non vanno mai prese dalla cache del browser: una scheda con una versione
+    # vecchia continuerebbe a fare polling su /api/stats invece di usare il WebSocket.
+    return FileResponse(os.path.join(_STATIC, name), media_type="text/html",
+                        headers={"Cache-Control": "no-store"})
+
+
 @app.get("/", response_class=HTMLResponse)
 def index():
-    path = os.path.join(_STATIC, "index.html")
-    return FileResponse(path, media_type="text/html")
+    return _page("index.html")
 
 
 @app.get("/favicon.ico")
@@ -1081,12 +1087,12 @@ async def ws_logs(ws: WebSocket):
 
 @app.get("/logs", response_class=HTMLResponse)
 def logs_page():
-    return FileResponse(os.path.join(_STATIC, "logs.html"), media_type="text/html")
+    return _page("logs.html")
 
 
 @app.get("/dashboard", response_class=HTMLResponse)
 def dashboard():
-    return FileResponse(os.path.join(_STATIC, "dashboard.html"), media_type="text/html")
+    return _page("dashboard.html")
 
 
 @app.get("/health")
