@@ -42,6 +42,7 @@
 #include "../src/ops.h"
 #include "../src/expert_list.h"
 #include "../src/safetensors.h"
+#include "../src/loop_detect.h"
 #include "../src/adaptive_runtime/adaptive_runtime.h"
 #include "../src/adaptive_runtime/checkpoint_manager.h"
 
@@ -949,6 +950,15 @@ int main(int argc, char** argv) {
             std::vector<int> out;
             const int eos = h.eos_id;
             std::string finish = "max_tokens";
+            // Rilevatore di loop di ripetizione (vedi src/loop_detect.h): se il modello ripete
+            // lo stesso n-gram di token piu' volte, la generazione e' un loop e si interrompe.
+            LoopDetector loop_det;
+            {
+                static const int  LD_NGRAM  = [] { const char* e = getenv("Q4_LOOP_NGRAM");     return e ? atoi(e) : 8; }();
+                static const int  LD_THRESH = [] { const char* e = getenv("Q4_LOOP_THRESHOLD"); return e ? atoi(e) : 3; }();
+                static const bool LD_ON     = [] { const char* e = getenv("Q4_LOOP_DETECT");    return !e || atoi(e) != 0; }();
+                loop_det.configure(LD_NGRAM, LD_THRESH, LD_ON);
+            }
             // Lo speculative decode MTP e' greedy: con campionamento o penalita' si usa il percorso normale.
             const bool spec = use_mtp && temperature <= 0.0 && !sp.penalties();
 
@@ -1112,6 +1122,13 @@ int main(int argc, char** argv) {
                     if (eos >= 0 && chosen == eos) { finish = "eos"; break; }
                     out.push_back(chosen);
                     emit_delta(chosen);
+                    if (loop_det.push(chosen)) {
+                        finish = "loop";
+                        fprintf(stderr, "[loop] loop di ripetizione rilevato a %d token (n-gram=%d, soglia=%d): interrompo\n",
+                                (int)out.size(), loop_det.ngram, loop_det.threshold);
+                        fflush(stderr);
+                        break;
+                    }
                     if (gen + 1 < max_tokens) { lg = fw.step(chosen); fed.push_back(chosen); }
                     dec_tick();
                 }
