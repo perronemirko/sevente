@@ -297,6 +297,9 @@ per RTX 4090 24 GB con Qwen4-35B-A3B Q4_K_XL.
 | `Q4_DBG_RES` | `dbg_res` | `0` | `0` | Log per-layer della norma del residuo (debug collasso/overflow) |
 | `Q4_DEBUG_LAYER32` | `debug_layer32` | `0` | `0` | Dump verbose del layer 32 (debug) |
 | `Q4_DECODE_LOG` | — | `1` | `1` | Log `[decode] ... tok/s` su stderr: token in output per second (same format as `[prefill]`); `0` = off |
+| `Q4_LOOP_DETECT` | — | `1` | `1` | Rilevatore loop di ripetizione nel decode: se lo stesso n-gram di token ripete >= `Q4_LOOP_THRESHOLD` volte, ferma la generazione (`finish_reason:"loop"`); `0` = off |
+| `Q4_LOOP_NGRAM` | — | `8` | `8` | Lunghezza n-gram (token) del rilevatore loop (piu' alto = meno falsi positivi) |
+| `Q4_LOOP_THRESHOLD` | — | `3` | `3` | Quante volte lo stesso n-gram deve comparire per dichiarare un loop |
 | `Q4_NL_THRESH` | `nl_thresh` | `16` | `16` | Sotto questa soglia di unit si usa un partial warp nel matvec (`1<<30` = sempre full warp) |
 | `Q4_MV_MINBLK` | `mv_minblk` | `0` | `0` | Numero minimo di blocchi per un matvec (shrink del block finche' la grid >= questo) |
 | `Q4_ADAPTIVE` | — | `1` (server) | `1` | Override on/off dell'adaptive runtime (legge `Q4_ADAPTIVE_CONF`) |
@@ -465,6 +468,9 @@ NOTE: chat template `` role\n...`` e' un fallback; se il GGUF porta `tokenizer.c
 | `Q4_DBG_RES` | `0` | log per-layer the norm of the residual (debug collapse to zero / overflow) |
 | `Q4_DEBUG_LAYER32` | `0` | verbose dump of layer 32 (deltanet start + load) (debug) |
 | `Q4_DECODE_LOG` | `1` | log `[decode] N/M tok/s` progress + `[decode] done ... tok/s` on stderr (token in output per second); `0` = off |
+| `Q4_LOOP_DETECT` | `1` | repetition-loop detector in decode: if the same token n-gram repeats >= `Q4_LOOP_THRESHOLD` times, stop generation (`finish_reason:"loop"`); `0` = off |
+| `Q4_LOOP_NGRAM` | `8` | n-gram length (tokens) for the loop detector (higher = fewer false positives) |
+| `Q4_LOOP_THRESHOLD` | `3` | how many times the same n-gram must appear to declare a loop |
 | `Q4_MTP_GPU` | `0` | MTP draft block on device (needs a model with the nextn block) |
 | `Q4_KEEP_THINK` | `1` | UI: keep `<think>...</think>` in the context (prefix reuse survives); `0` = strip it |
 
