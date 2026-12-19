@@ -42,6 +42,7 @@ svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-l
 #cfg input[type=text],#cfg input[type=password]{width:min(220px,58%);padding:6px 9px;border:1px solid var(--line);border-radius:8px;background:var(--bg);font:13px var(--mono)}
 #cfg label.c{flex-direction:column;align-items:stretch;gap:6px}
 #cfg label.c textarea{min-height:56px;font-family:var(--mono)}
+#cfg select{max-width:200px;padding:6px 9px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:inherit;font-size:13px}
 #cfg .rs{justify-self:start;padding:7px 12px;border:1px solid var(--line);border-radius:9px;background:none;color:var(--dim);font-size:13px}
 #cfg .rs:hover{color:var(--ink);border-color:var(--dim)}
 
@@ -159,6 +160,7 @@ body{display:grid;grid-template-columns:68px minmax(0,1fr);grid-template-rows:au
 @media(max-width:700px){.view{grid-column:1;grid-row:2/-1}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style>
+<script src="/static/themes.js"></script>
 </head>
 <body>
 <nav class="rail" aria-label="Navigazione">
@@ -600,7 +602,7 @@ const fld=([k,t,l,p])=>{
   const num=t==="number";
   return `<label>${l}<input data-k="${k}" type="${t}"${num?' step="any"':""}${ph} autocomplete="${t==="password"?"new-password":"off"}" spellcheck="false"${k==="model"?' list="models"':""}></label>`;
 };
-panel.innerHTML=F.map(([g,fs])=>`<fieldset><legend>${g}</legend>${fs.map(fld).join("")}</fieldset>`).join("")+'<datalist id="models"></datalist><button class="rs" type="button">Ripristina predefiniti</button>';
+panel.innerHTML=F.map(([g,fs])=>`<fieldset><legend>${g}</legend>${fs.map(fld).join("")}</fieldset>`).join("")+'<fieldset><legend>Aspetto</legend><label>Tema<select data-q4="theme"></select></label></fieldset><datalist id="models"></datalist><button class="rs" type="button">Ripristina predefiniti</button>';
 const fill=()=>panel.querySelectorAll("[data-k]").forEach(e=>{const v=cfg[e.dataset.k];if(e.type==="checkbox")e.checked=!!v;else e.value=v??""});
 fill();
 panel.addEventListener("input",e=>{
