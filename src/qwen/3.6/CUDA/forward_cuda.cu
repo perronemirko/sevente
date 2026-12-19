@@ -5,8 +5,10 @@
 //
 // forward_cuda.cu - forward GPU RESIDENTE per qwen35moe (Qwen3.6-35B-A3B): single-stream pre-norm GDN
 // hybrid. Reuses the arch-agnostic kernels in namespace gk (compiled in src/qwen/4/CUDA/forward_cuda_kernels.cu).
-// All weights uploaded to VRAM (the model fits a 24 GB RTX 4090); NO host-spill / rebalance /
-// QSA / PLE / hyper-connections. CUDA-graph decode via Q4_GRAPH=1 (port da qwen4). Correctness-first
+// All weights uploaded to VRAM (the model fits a 24 GB RTX 4090); experts that do not fit the
+// Q4_EXPERT_VRAM_PCT/GB budget stay in host pinned RAM (zero-copy via UVA) and can be rebalanced at
+// runtime via rebalance_experts() (port da qwen4). NO QSA / PLE / hyper-connections.
+// CUDA-graph decode via Q4_GRAPH=1 (port da qwen4). Correctness-first
 // path; prefill = per-token loop. C++14 / CUDA 12.8.
 #include "qwen/3.6/forward_cuda.h"
 #include "cuda_rt.h"
@@ -993,6 +995,200 @@ Q36GpuForward::~Q36GpuForward() { delete p_; }
 
 void Q36GpuForward::reset() { p_->reset_states_(); }
 int Q36GpuForward::pos() const { return p_->pos; }
+
+// ---------------------------------------------------------------------- rebalance_experts
+// Runtime expert promotion (port da qwen4 GpuForward::rebalance_experts): data una nuova ExpertList
+// (esperti piu' usati) + priorita' per layer (contatori route), sposta gli esperti tra VRAM e host
+// pinned RAM. Libera i blocchi vecchi, ne alloca di nuovi, copia dal sorgente GGUF originale e
+// aggiorna le tabelle di puntatori gtab/utab/dtab (i kernel MoE le leggono: nessuna modifica ai kernel).
+// Differenze da qwen4: niente staging (q36 legge i blocchi host direttamente via UVA -> dsync()),
+// niente bulk_vram (q36 non ha path mmap), niente exp_hi (serveva solo allo staging).
+// La formula del budget e' IDENTICA a quella del ctor, altrimenti il primo rebalance muoverebbe
+// esperti che il ctor non avrebbe mai promosso (e retrocederebbe quelli che ha promosso).
+void Q36GpuForward::rebalance_experts(const ExpertList& elist, const std::vector<std::vector<int>>& priority) {
+    Impl& I = *p_;
+    dsync();   // lavoro pendente deve finire prima di liberare/riallocare i blocchi
+    // Diagnostica: GB di esperti in VRAM/host e tipo dei puntatori nelle tabelle gtab/utab/dtab.
+    auto rebalance_report_ = [&](const char* when) {
+        const int NE_ = I.h.n_expert;
+        const int NLm_ = I.h.n_layer + (I.mtp_on ? 1 : 0);
+        long n_dev = 0, n_host = 0, n_pageable = 0, n_other = 0;
+        (void)NE_; (void)NLm_; (void)n_dev; (void)n_host; (void)n_pageable; (void)n_other;
+#ifdef Q4_CUDA_EMU
+        fprintf(stderr, "[promote q36] %s: expert VRAM=%.2f GB, host=%.2f GB\n", when, I.exp_dev_bytes / 1e9, I.exp_host_bytes / 1e9);
+#else
+        std::vector<const uint8_t*> tab((size_t)NE_);
+        for (int il = 0; il < NLm_; ++il) {
+            Impl::LayerDev& D = I.ld[il];
+            const uint8_t** tabs[3] = {D.gtab, D.utab, D.dtab};
+            for (int k = 0; k < 3; ++k) {
+                if (!tabs[k] || D.exp_per[k] == 0) continue;
+                d2h(tab.data(), (const void*)tabs[k], NE_ * sizeof(void*));
+                for (int e = 0; e < NE_; ++e) {
+                    cudaPointerAttributes a;
+                    if (cudaPointerGetAttributes(&a, tab[e]) != cudaSuccess) { cudaGetLastError(); ++n_pageable; continue; }
+                    if (a.type == cudaMemoryTypeDevice) ++n_dev;
+                    else if (a.type == cudaMemoryTypeHost) ++n_host;
+                    else if (a.type == cudaMemoryTypeManaged) ++n_other;
+                    else ++n_pageable;
+                }
+            }
+        }
+        fprintf(stderr, "[promote q36] %s: expert VRAM=%.2f GB, host=%.2f GB | puntatori: device=%ld host-registrato=%ld non-registrato=%ld altro=%ld\n",
+                when, I.exp_dev_bytes / 1e9, I.exp_host_bytes / 1e9, n_dev, n_host, n_pageable, n_other);
+#endif
+    };
+    const Hparams& h = I.h;
+    const int NL = h.n_layer, NE = h.n_expert;
+    const int NLm = NL + (I.mtp_on ? 1 : 0);
+    // Ricalcola il budget (stessa formula del ctor).
+    size_t budget;
+    size_t f = 0, t = 0;
+    dfree_info(&f, &t);
+    // FIX (come qwen4): gli esperti gia' residenti in VRAM sono contati come "non liberi" da dfree_info,
+    // ma qui vengono liberati e riallocati layer per layer. Il ctor calcolava il budget PRIMA di
+    // allocarli: per avere lo stesso budget va riaggiunto cio' che occupano ora. Senza questo,
+    // avail ~ 0 e quasi tutti gli esperti vengono retrocessi in host (letti via PCIe).
+    f += I.exp_dev_bytes;
+    rebalance_report_("prima");
+    // PCT semantics: percent of TOTAL device VRAM for the experts, capped by free-minus-margin.
+    bool explicit_share = I.expert_vram_pct >= 0.0;
+    size_t share = 0;
+    if (explicit_share) {
+        double p = I.expert_vram_pct > 100.0 ? 100.0 : I.expert_vram_pct;
+        share = (size_t)((double)t * p / 100.0);
+    }
+    {
+        // Q4_EXPERT_VRAM_GB: stesso cap assoluto del ctor (il cap GB vince sulla percent).
+        const char* genv2 = getenv("Q4_EXPERT_VRAM_GB");
+        if (genv2) {
+            const double gb = atof(genv2);
+            if (gb >= 0.0) {
+                const size_t cap = (size_t)(gb * 1048576.0);
+                share = explicit_share ? (share > cap ? cap : share) : cap;
+                explicit_share = true;
+            }
+        }
+    }
+    {
+        const char* env = getenv("Q4_VRAM_MARGIN_MB");
+        size_t margin = (size_t)(env ? atoi(env) : 256) << 20;
+        if (I.graph_on) {
+            const char* genv = getenv("Q4_GRAPH_MARGIN_MB");
+            const size_t gm = (size_t)(genv ? atoi(genv) : 1024) << 20;
+            if (margin < gm) margin = gm;
+        }
+        size_t avail = f > margin ? f - margin : 0;
+        budget = explicit_share ? (share < avail ? share : avail) : avail;
+    }
+    size_t used = 0;
+    I.exp_dev_bytes = 0;
+    I.exp_host_bytes = 0;
+    I.n_res = 0;
+    I.n_spill = 0;
+    for (int il = 0; il < NLm; ++il) {
+        Impl::LayerDev& D = I.ld[il];
+        int n_dev_layer = 0, n_host_layer = 0;
+        for (int k = 0; k < 3; ++k) {
+            const int64_t per_expert = D.exp_per[k];
+            if (per_expert == 0) continue;   // nessun esperto in questo layer
+            // want: dalla lista (layer del tronco); blocco MTP = tutti (come il ctor).
+            std::vector<uint8_t> want((size_t)NE, 0);
+            if (il < NL) {
+                for (int e = 0; e < NE; ++e) want[e] = elist.used[il][e];
+            } else {
+                for (int e = 0; e < NE; ++e) want[e] = 1;
+            }
+            // Nuovo dev_slot: ordina per priorita' (contatori uso desc), poi greedy fill.
+            std::vector<uint8_t> new_slot((size_t)NE, 0);
+            size_t n_dev = 0;
+            {
+                std::vector<int> order((size_t)NE);
+                for (int e = 0; e < NE; ++e) order[e] = e;
+                const std::vector<int>& pri = (il < (int)priority.size()) ? priority[il] : std::vector<int>();
+                std::sort(order.begin(), order.end(), [&](int a, int b) {
+                    if (want[a] != want[b]) return want[a] > want[b];
+                    int pa = (!pri.empty() && a < (int)pri.size()) ? pri[a] : 0;
+                    int pb = (!pri.empty() && b < (int)pri.size()) ? pri[b] : 0;
+                    if (pa != pb) return pa > pb;
+                    return a < b;
+                });
+                // Stessa fill rule del ctor: marcati prima (priorita'), poi i non marcati se il
+                // budget ha ancora spazio (q36 riempie sempre: l'intero set entra nel 4090).
+                for (int e : order) {
+                    if (used + (size_t)per_expert <= budget) {
+                        new_slot[e] = 1;
+                        ++n_dev;
+                        used += (size_t)per_expert;
+                    }
+                }
+            }
+            const size_t n_host = (size_t)NE - n_dev;
+            // Placement invariato: basta ri-contare i byte (i blocchi restano validi).
+            bool changed = false;
+            for (int e = 0; e < NE; ++e) {
+                if (D.exp_slot[k][e] != new_slot[e]) { changed = true; break; }
+            }
+            if (!changed) {
+                if (k == 0) { n_dev_layer = (int)n_dev; n_host_layer = NE - (int)n_dev; }
+                I.exp_dev_bytes += n_dev * (size_t)per_expert;
+                I.exp_host_bytes += n_host * (size_t)per_expert;
+                continue;
+            }
+            // Libera i blocchi vecchi.
+            if (D.exp_dev[k]) { I.release(D.exp_dev[k]); D.exp_dev[k] = nullptr; }
+            if (D.exp_host[k]) {
+                void* old = D.exp_host[k];
+                I.host_allocs.erase(std::remove(I.host_allocs.begin(), I.host_allocs.end(), old), I.host_allocs.end());
+                hostfree(old);
+                D.exp_host[k] = nullptr;
+            }
+            // Alloca i blocchi nuovi.
+            uint8_t* dev = nullptr;
+            uint8_t* hp = nullptr;
+            uint8_t* host_devptr = nullptr;
+            if (n_dev) {
+                dev = (uint8_t*)dmalloc(n_dev * (size_t)per_expert);
+                I.dev_allocs.push_back(dev);
+            }
+            if (n_host) {
+                void* dptr = nullptr;
+                void* hptr = hostalloc_mapped(n_host * (size_t)per_expert, &dptr);
+                hp = (uint8_t*)hptr;
+                I.host_allocs.push_back(hptr);
+                host_devptr = (uint8_t*)dptr;
+            }
+            // Copia dal sorgente originale (GGUF host mmap) alle nuove posizioni.
+            std::vector<const uint8_t*> tab((size_t)NE, nullptr);
+            size_t di = 0, hi = 0;
+            for (int e = 0; e < NE; ++e) {
+                const uint8_t* src = D.exp_src[k] + (size_t)e * per_expert;
+                if (new_slot[e]) {
+                    h2d(dev + di * per_expert, src, (size_t)per_expert);
+                    tab[e] = dev + di * per_expert;
+                    ++di;
+                } else {
+                    memcpy(host_devptr + hi * per_expert, src, (size_t)per_expert);
+                    tab[e] = host_devptr + hi * per_expert;
+                    ++hi;
+                }
+            }
+            // Aggiorna la tabella di puntatori in-place (riusa l'alloc device esistente).
+            const uint8_t** dt = (k == 0) ? D.gtab : (k == 1) ? D.utab : D.dtab;
+            h2d((void*)dt, tab.data(), NE * sizeof(void*));
+            D.exp_dev[k] = dev;
+            D.exp_host[k] = hp;
+            D.exp_slot[k] = std::move(new_slot);
+            if (k == 0) { n_dev_layer = (int)n_dev; n_host_layer = NE - (int)n_dev; }
+            I.exp_dev_bytes += n_dev * (size_t)per_expert;
+            I.exp_host_bytes += n_host * (size_t)per_expert;
+        }
+        if (n_dev_layer) ++I.n_res;
+        if (n_host_layer) ++I.n_spill;
+    }
+    fprintf(stderr, "[promote q36] budget=%.2f GB (free+residenti=%.2f GB, margin incl.)\n", budget / 1e9, f / 1e9);
+    rebalance_report_("dopo");
+}
 
 const float* Q36GpuForward::step(int token, bool want_logits) {
     Impl& I = *p_;

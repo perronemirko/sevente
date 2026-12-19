@@ -125,7 +125,7 @@ public:
     void rebalance_experts(const ExpertList& elist, const std::vector<std::vector<int>>& priority) {
 #ifdef Q4_GPU_FULL
         if (gpu_) gpu_->rebalance_experts(elist, priority);
-        // Q36GpuForward uploads the whole model to VRAM: no host-spill, so no runtime rebalance.
+        else if (q36gpu_) q36gpu_->rebalance_experts(elist, priority);
 #else
         (void)elist; (void)priority;
 #endif

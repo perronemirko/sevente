@@ -66,6 +66,13 @@ public:
     std::function<void(int il, const int32_t* ids, const float* w, int k)> on_route;
     std::function<void(int il, const float* res)> on_layer;
 
+    // Runtime expert promotion (port da qwen4 GpuForward::rebalance_experts): sposta gli esperti tra
+    // VRAM e host pinned RAM secondo una nuova lista di calibrazione + priorita' d'uso per layer
+    // (contatori route). Il budget usa la STESSA formula del ctor (expert_vram_pct / Q4_EXPERT_VRAM_GB /
+    // Q4_VRAM_MARGIN_MB / graph margin), quindi il primo rebalance non muove esperti che il ctor non
+    // avrebbe promosso. Chiamato dal daemon ogni Q4_PROMOTE_EVERY token (tools/q4_serve.cpp).
+    void rebalance_experts(const ExpertList& elist, const std::vector<std::vector<int>>& priority);
+
     // Snapshot of the GPU memory layout (expert/KV/dense VRAM split), same shape as GpuForward::Stats.
     struct Stats { int layers_resident = 0, layers_spilled = 0; int n_layer = 0, n_expert = 0; double expert_vram_gb = 0, expert_pinned_gb = 0, dense_vram_gb = 0, kv_host_gb = 0, kv_q8_gb = 0; bool kv_q8 = false; bool kv_q4 = false; };
     Stats stats() const;
