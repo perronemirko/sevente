@@ -230,7 +230,9 @@ void Q36Forward::quant_seg_q4(const float* src, uint8_t* dst, int SEG) {
                     float v = src[d] * inv;
                     int q = (int)std::nearbyintf(v) + 8;
                     if (q > 15) q = 15; else if (q < 0) q = 0;
-                    byte = (uint8_t)(byte | (uint8_t)((uint8_t)q << (k * 4)));
+                    // CLEAR the nibble before writing: OR-ing into the 0x8 default would map
+                    // q<8 (negative values) to q|8 = q+8, flipping negatives to positives.
+                    byte = (uint8_t)((byte & ~(0x0F << (k * 4))) | (q << (k * 4)));
                 }
             }
             qs[i] = byte;
