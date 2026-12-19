@@ -124,6 +124,12 @@ void load_qwen36(const GGUFFile& f, Model& m, std::vector<std::string>* warn) {
 
     h.eos_id = (int)f.get_u_or("tokenizer.ggml.eos_token_id", (uint64_t)-1);
     h.pad_id = (int)f.get_u_or("tokenizer.ggml.padding_token_id", (uint64_t)-1);
+    // Sampling defaults declared by the GGUF (general.sampling.*): llama.cpp/Unsloth write them.
+    // Without them the engine samples over the full vocab and degenerates into repetition loops.
+    // Port da qwen4 (src/qwen/4/model.cpp): il daemon q4_serve li applica se la request non li specifica.
+    h.smp_top_k = (int)f.get_u_or("general.sampling.top_k", 0);
+    h.smp_top_p = f.has_kv("general.sampling.top_p") ? f.get_f("general.sampling.top_p") : 0.0;
+    h.smp_temp = f.has_kv("general.sampling.temp") ? f.get_f("general.sampling.temp") : 0.0;
 
     Loader L{f, {}, warn};
     const int64_t E = h.n_embd;
