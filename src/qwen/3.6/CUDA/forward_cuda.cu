@@ -109,6 +109,8 @@ struct Q36GpuForward::Impl {
     int *pb_ids = nullptr;
     // MoE raggruppato per esperto (k_moe_bucket/k_moe_gate_up_grp/k_moe_down_grp): bucket scratch
     int *pb_moe = nullptr;
+    // QSA sparse prefill: partial softmax state per token per head (split-K)
+    float *pb_pm = nullptr, *pb_pl = nullptr, *pb_pacc = nullptr;
 
     // MTP
     bool mtp_on = false;
@@ -1711,7 +1713,7 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
     if (I.pb_alloc && I.pb_cs < CS) {
         float* pp_list[] = {I.pb_res,I.pb_cur,I.pb_blk,I.pb_qkv,I.pb_z,I.pb_ba,I.pb_beta,I.pb_g,I.pb_conv,I.pb_o,
                             I.pb_fin,I.pb_qf,I.pb_q,I.pb_gattn,I.pb_kraw,I.pb_vraw,I.pb_att,I.pb_rl,I.pb_hgu,
-                            I.pb_oexp,I.pb_gs,I.pb_us,I.pb_osh,I.pb_sg,I.pb_wts};
+                            I.pb_oexp,I.pb_gs,I.pb_us,I.pb_osh,I.pb_sg,I.pb_wts,I.pb_pm,I.pb_pl,I.pb_pacc};
         for (size_t i = 0; i < sizeof(pp_list) / sizeof(pp_list[0]); ++i) I.release(pp_list[i]);
         I.release(I.pb_ids);
         I.pb_ids = nullptr;
@@ -1757,6 +1759,12 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
         I.pb_ids   = palloc_i((size_t)CS * NL * K);
         I.pb_oexp  = palloc((size_t)CS * K * E);
         I.pb_moe   = palloc_i((size_t)2 * NE + 8 + 2 * (size_t)CS * K);
+        // QSA sparse prefill: partial softmax state per token per head (split-K)
+        // ns_sparse = ceil(kSelMax / kAttnChunk) = ceil(2052 / 512) = 5
+        const int ns_sparse = (gk::kSelMax + gk::kAttnChunk - 1) / gk::kAttnChunk;
+        I.pb_pm    = palloc((size_t)CS * nh * ns_sparse);
+        I.pb_pl    = palloc((size_t)CS * nh * ns_sparse);
+        I.pb_pacc  = palloc((size_t)CS * nh * ns_sparse * Dh);
         I.pb_cs    = CS;
         I.pb_alloc = true;
     }
@@ -1889,6 +1897,8 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
                         Q4_LAUNCH(gk::k_idx_pool, p1 - p0 + 1, kSmBlock, (size_t)(2 * D + 32) * sizeof(float),
                                   I.idx_raw[il], L.ikn, I.idx_pool[il], p0, h.rope_base, h.rms_eps, D, h.rope_dim, kp, nullptr);
                 }
+                // Sparse attention gate: quando pos+T > kSelMax, il dense scan e' piu' lavoro del necessario.
+                const bool sparse_on = I.qsa_on && I.idx_kpool > 0 && I.idx_top_k > 0 && I.pos + T > gk::kSelMax;
                 if (I.kv_q8) {
                     // KV quantizzato Q8 per segment: k_attn_prep_q8_b quantizza e scrive kq8/vq8; attention letta by
                     // flash (tile, tensor-core optional) o k_attn_pf_q8 (online softmax).
@@ -1896,7 +1906,33 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
                               I.pb_qf, I.pb_kraw, I.pb_vraw, L.qn, L.kn,
                               I.pb_q, I.pb_gattn, I.kq8[il], I.vq8[il],
                               nh, Dh, kvd, h.rope_dim, I.pos, h.rope_base, h.rms_eps, nkv, I.kv_seg);
-                    if (pf_flash) {
+                    if (sparse_on) {
+                        // QSA stage 4/5: selection + sparse attention (prefill batched).
+                        const int n_pool = (I.pos + T + I.idx_kpool - 1) / I.idx_kpool;
+                        const int n_top = std::min(n_pool, I.idx_top_k / I.idx_kpool);
+                        const int ns_sparse = (gk::kSelMax + gk::kAttnChunk - 1) / gk::kAttnChunk;
+                        Q4_LAUNCH(gk::k_idx_q, I.idx_n_head, kSmBlock, (size_t)(I.idx_dim + 32) * sizeof(float),
+                                  I.d_iqraw, L.iqn, I.d_iq, I.pos, nullptr, h.rope_base, h.rms_eps, I.idx_dim, h.rope_dim);
+                        Q4_LAUNCH(gk::k_idx_score, n_pool, kSmBlock, (size_t)(I.idx_dim + 32) * sizeof(float),
+                                  I.d_iq, I.idx_pool[il], I.d_iscore, I.pos, nullptr, I.idx_n_head, I.idx_dim, I.idx_kpool, 1.0f / sqrtf((float)I.idx_dim));
+                        Q4_LAUNCH(gk::k_idx_topk, 1, kSmBlock, gk::kIdxTopkSmem,
+                                  I.d_iscore, n_pool, n_top,
+                                  I.d_sel_pool, I.d_sel_n + 1, nullptr, I.idx_kpool, n_pool);
+                        Q4_LAUNCH(gk::k_sel_expand, 1, kSmBlock, 0,
+                                  I.d_sel_pool, I.d_sel_n + 1, I.idx_kpool, I.pos,
+                                  nullptr, I.d_sel_cells, I.d_sel_n + 2);
+                        Q4_LAUNCH(gk::k_attn_sparse_batch_q8,
+                                  dim3(nh, ns_sparse, T), kSmBlock,
+                                  (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float),
+                                  I.pb_q, I.kq8[il], I.vq8[il],
+                                  I.d_sel_cells, I.d_sel_n + 2,
+                                  I.pb_pm, I.pb_pl, I.pb_pacc,
+                                  nh, nkv, Dh, I.kv_seg, T, ns_sparse, 1.0f / sqrtf((float)Dh));
+                        Q4_LAUNCH(gk::k_attn_comb, dim3(nh, T), kSmBlock,
+                                  (size_t)(ns_sparse + 32) * sizeof(float),
+                                  I.pb_pm, I.pb_pl, I.pb_pacc, I.pb_gattn, I.pb_att,
+                                  Dh, ns_sparse);
+                    } else if (pf_flash) {
                         const dim3 fg(nkv, cdiv(T, gk::kFlBR / G));
                         const float att_scale = 1.0f / sqrtf((float)Dh);
                         if (Dh == 256)
@@ -1923,7 +1959,33 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
                               I.pb_qf, I.pb_kraw, I.pb_vraw, L.qn, L.kn,
                               I.pb_q, I.pb_gattn, I.kcache[il], I.vcache[il],
                               nh, Dh, kvd, h.rope_dim, I.pos, h.rope_base, h.rms_eps);
-                    if (pf_flash) {
+                    if (sparse_on) {
+                        // QSA stage 4/5: selection + sparse attention (prefill batched).
+                        const int n_pool = (I.pos + T + I.idx_kpool - 1) / I.idx_kpool;
+                        const int n_top = std::min(n_pool, I.idx_top_k / I.idx_kpool);
+                        const int ns_sparse = (gk::kSelMax + gk::kAttnChunk - 1) / gk::kAttnChunk;
+                        Q4_LAUNCH(gk::k_idx_q, I.idx_n_head, kSmBlock, (size_t)(I.idx_dim + 32) * sizeof(float),
+                                  I.d_iqraw, L.iqn, I.d_iq, I.pos, nullptr, h.rope_base, h.rms_eps, I.idx_dim, h.rope_dim);
+                        Q4_LAUNCH(gk::k_idx_score, n_pool, kSmBlock, (size_t)(I.idx_dim + 32) * sizeof(float),
+                                  I.d_iq, I.idx_pool[il], I.d_iscore, I.pos, nullptr, I.idx_n_head, I.idx_dim, I.idx_kpool, 1.0f / sqrtf((float)I.idx_dim));
+                        Q4_LAUNCH(gk::k_idx_topk, 1, kSmBlock, gk::kIdxTopkSmem,
+                                  I.d_iscore, n_pool, n_top,
+                                  I.d_sel_pool, I.d_sel_n + 1, nullptr, I.idx_kpool, n_pool);
+                        Q4_LAUNCH(gk::k_sel_expand, 1, kSmBlock, 0,
+                                  I.d_sel_pool, I.d_sel_n + 1, I.idx_kpool, I.pos,
+                                  nullptr, I.d_sel_cells, I.d_sel_n + 2);
+                        Q4_LAUNCH(gk::k_attn_sparse_batch,
+                                  dim3(nh, ns_sparse, T), kSmBlock,
+                                  (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float),
+                                  I.pb_q, I.kcache[il], I.vcache[il],
+                                  I.d_sel_cells, I.d_sel_n + 2,
+                                  I.pb_pm, I.pb_pl, I.pb_pacc,
+                                  nh, nkv, Dh, kvd, T, ns_sparse, 1.0f / sqrtf((float)Dh));
+                        Q4_LAUNCH(gk::k_attn_comb, dim3(nh, T), kSmBlock,
+                                  (size_t)(ns_sparse + 32) * sizeof(float),
+                                  I.pb_pm, I.pb_pl, I.pb_pacc, I.pb_gattn, I.pb_att,
+                                  Dh, ns_sparse);
+                    } else if (pf_flash) {
                         const dim3 fg(nkv, cdiv(T, gk::kFlBR / G));
                         const float att_scale = 1.0f / sqrtf((float)Dh);
                         if (Dh == 256)

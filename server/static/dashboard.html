@@ -97,6 +97,7 @@ header{position:relative}
 #cfg fieldset+fieldset{margin-top:14px;padding-top:14px;border-top:1px solid var(--line)}
 #cfg legend{padding:0 0 8px;font-size:14px;font-weight:700;color:var(--ink)}
 #cfg fieldset p{margin:2px 0 0}
+#cfg select{max-width:200px;font-size:13px;padding:6px 9px}
 #cfg .rs{margin-top:14px;padding:7px 12px;border:1px solid var(--line);border-radius:9px;background:none;color:var(--dim);font:inherit;font-size:13px;cursor:pointer}
 #cfg .rs:hover{color:var(--ink);border-color:var(--dim)}
 .lnk{padding:0;border:0;background:none;color:var(--a);font:inherit;font-size:12px;font-weight:400;cursor:pointer;text-decoration:underline;text-underline-offset:3px}
@@ -107,6 +108,7 @@ header{position:relative}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 .embed nav{display:none!important}
 </style>
+<script src="/static/themes.js"></script>
 <script>if(window.top!==window)document.documentElement.classList.add("embed")</script>
 </head>
 <body>
@@ -135,6 +137,10 @@ header{position:relative}
         <label>Cache input<input data-k="pcin" type="text" inputmode="decimal" placeholder="es. 0,05" autocomplete="off" spellcheck="false"></label>
         <label>Cache output<input data-k="pcout" type="text" inputmode="decimal" placeholder="es. 0,05" autocomplete="off" spellcheck="false"></label>
         <p>Input: token del prompt letti da zero. Cache input: token del prompt riusati dalla cache. Output: token generati. Cache output: risposte del modello già in cache.</p>
+      </fieldset>
+      <fieldset><legend>Aspetto</legend>
+        <label>Tema<select data-q4="theme"></select></label>
+        <p>Il tema è condiviso con la chat e con i log.</p>
       </fieldset>
       <button class="rs" type="button">Ripristina predefiniti</button>
       <p>Le impostazioni restano salvate in questo browser.</p>

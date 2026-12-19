@@ -3422,6 +3422,106 @@ __global__ void k_attn_sparse_q8(const float* q, const uint8_t* kq, const uint8_
     if (threadIdx.x == 0) { pm[o] = mx; pl[o] = sum; }
 }
 
+// ------------------------------------------------------------------ batched sparse attention (prefill)
+// Same split-K, fixed smem as k_attn_sparse, but T query vectors per head.
+// q: [T][nh][Dh], kcache/vcache: [max_ctx][kvd]
+// pm/pl/pacc: [T][nh][ns] — one softmax state per token per head
+// grid = (nh, ns, T) — each thread block handles one (head, slice, token)
+__global__ void k_attn_sparse_batch(const float* q, const float* kcache, const float* vcache,
+                                    const int* sel_cell, const int* sel_n, float* pm, float* pl, float* pacc,
+                                    int nh, int nkv, int Dh, int kvd, int T, int ns, float scale) {
+    Q4_DYN_SMEM(float, sm);
+    float* sc = sm;
+    float* qs = sm + kAttnChunk;
+    float* red = qs + Dh;
+    const int h = blockIdx.x, kh = h / (nh / nkv);
+    const int s = blockIdx.y, t = blockIdx.z;
+    const int n_sel = *sel_n;
+    const size_t o = (size_t)t * (size_t)nh * (size_t)ns + (size_t)h * (size_t)ns + (size_t)s;
+    const int t0 = s * kAttnChunk;
+    if (t0 > n_sel) {
+        if (threadIdx.x == 0) { pm[o] = -1e30f; pl[o] = 0.0f; }
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) pacc[o * Dh + d] = 0.0f;
+        return;
+    }
+    const int n = (n_sel - t0 < kAttnChunk) ? (n_sel - t0) : kAttnChunk;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) qs[d] = q[((size_t)t * nh + h) * Dh + d];
+    __syncthreads();
+    float mx = -1e30f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const int c = sel_cell[t0 + i];
+        const float* kt = kcache + (size_t)c * kvd + (size_t)kh * Dh;
+        float a = 0.0f;
+        for (int d = 0; d < Dh; ++d) a += qs[d] * kt[d];
+        sc[i] = a * scale;
+        mx = fmaxf(mx, sc[i]);
+    }
+    mx = block_max(mx, red);
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) { sc[i] = expf(sc[i] - mx); sum += sc[i]; }
+    sum = block_sum(sum, red);
+    __syncthreads();
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+        float a = 0.0f;
+        for (int tt = 0; tt < n; ++tt) a += sc[tt] * vcache[(size_t)sel_cell[t0 + tt] * kvd + (size_t)kh * Dh + d];
+        pacc[o * Dh + d] = a;
+    }
+    if (threadIdx.x == 0) { pm[o] = mx; pl[o] = sum; }
+}
+
+// Q8 variant of batched sparse attention.
+__global__ void k_attn_sparse_batch_q8(const float* q, const uint8_t* kq, const uint8_t* vq,
+                                       const int* sel_cell, const int* sel_n, float* pm, float* pl, float* pacc,
+                                       int nh, int nkv, int Dh, int seg, int T, int ns, float scale) {
+    const bool q4 = seg < Dh;
+    Q4_DYN_SMEM(float, sm);
+    float* sc = sm;
+    float* qs = sm + kAttnChunk;
+    float* red = qs + Dh;
+    const int h = blockIdx.x, kh = h / (nh / nkv);
+    const int s = blockIdx.y, t = blockIdx.z;
+    const int n_sel = *sel_n;
+    const size_t o = (size_t)t * (size_t)nh * (size_t)ns + (size_t)h * (size_t)ns + (size_t)s;
+    const int t0 = s * kAttnChunk;
+    if (t0 > n_sel) {
+        if (threadIdx.x == 0) { pm[o] = -1e30f; pl[o] = 0.0f; }
+        for (int d = threadIdx.x; d < Dh; d += blockDim.x) pacc[o * Dh + d] = 0.0f;
+        return;
+    }
+    const int n = (n_sel - t0 < kAttnChunk) ? (n_sel - t0) : kAttnChunk;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) qs[d] = q[((size_t)t * nh + h) * Dh + d];
+    __syncthreads();
+    float mx = -1e30f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const int c = sel_cell[t0 + i];
+        const uint8_t* kseg = kq + ((size_t)c * nkv + kh) * seg;
+        const float ks = *(const float*)kseg;
+        const int8_t* k8 = (const int8_t*)(kseg + 4);
+        float a = 0.0f;
+        if (q4) { for (int d = 0; d < Dh; ++d) a += qs[d] * ((float)(q4_nib(kseg + 4, d) - 8) * ks); }
+        else { for (int d = 0; d < Dh; ++d) a += qs[d] * ((float)k8[d] * ks); }
+        sc[i] = a * scale;
+        mx = fmaxf(mx, sc[i]);
+    }
+    mx = block_max(mx, red);
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) { sc[i] = expf(sc[i] - mx); sum += sc[i]; }
+    sum = block_sum(sum, red);
+    __syncthreads();
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+        float a = 0.0f;
+        for (int tt = 0; tt < n; ++tt) {
+            const int c = sel_cell[t0 + tt];
+            const uint8_t* vseg = vq + ((size_t)c * nkv + kh) * seg;
+            const float vs = *(const float*)vseg;
+            const int8_t* v8 = (const int8_t*)(vseg + 4);
+            a += sc[tt] * (q4 ? ((float)(q4_nib(vseg + 4, d) - 8) * vs) : ((float)v8[d] * vs));
+        }
+        pacc[o * Dh + d] = a;
+    }
+    if (threadIdx.x == 0) { pm[o] = mx; pl[o] = sum; }
+}
+
 // Expand the selected POOLS into the CELLS the attention reads (single block, n_sel <= kSelMax).
 // Cells of distinct pools are disjoint by construction; the INCOMPLETE tail block is always kept
 // (ref/qwen4exp.cpp indexer_kpool_select_tail = true), skipped if its pool was already picked.

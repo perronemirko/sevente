@@ -103,7 +103,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   key="${key#"${key%%[![:space:]]*}"}"; key="${key%"${key##*[![:space:]]}"}"
   val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
   case "$key" in
-    Q4_*|HOST|PORT|Q4_PF_RING|Q4_PF_RING_BUDGET|Q4_PF_STREAM_MIN|Q4_PREFILL_CHUNK|Q4_PF_PROF|Q4_PF_GEMM|Q4_PF_MOE) export "$key=$val" ;;
+    Q4_*|HOST|PORT|Q4_PF_RING|Q4_PF_RING_BUDGET|Q4_PF_STREAM_MIN|Q4_PREFILL_CHUNK|Q4_PF_PROF|Q4_PF_GEMM|Q4_PF_MOE|Q4_Q36_PF) export "$key=$val" ;;
   esac
 done < "$CONF"
 

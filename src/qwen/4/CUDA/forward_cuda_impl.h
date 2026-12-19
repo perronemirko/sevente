@@ -167,6 +167,8 @@ struct GpuForward::Impl {
     float *pb_conv = nullptr, *pb_o = nullptr, *pb_fin = nullptr;
     float *pb_qf = nullptr, *pb_q = nullptr, *pb_gattn = nullptr, *pb_kraw = nullptr, *pb_vraw = nullptr, *pb_att = nullptr;
     float *pb_rl = nullptr, *pb_hgu = nullptr, *pb_oexp = nullptr, *pb_gs = nullptr, *pb_us = nullptr, *pb_osh = nullptr, *pb_sg = nullptr;
+    // QSA sparse prefill: partial softmax state per token per head (split-K)
+    float *pb_pm = nullptr, *pb_pl = nullptr, *pb_pacc = nullptr;
     float *pb_wts = nullptr;
     int *pb_ids = nullptr;
     int *pb_moe = nullptr;   // scratch del MoE raggruppato (eoff, list, tiles, ntiles)
