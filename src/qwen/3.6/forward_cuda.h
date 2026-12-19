@@ -8,7 +8,8 @@
 // token is the logits copy. All weights are uploaded to VRAM (the model fits a 24 GB RTX 4090).
 // Reuses the arch-agnostic kernels in namespace gk (src/qwen/4/CUDA/forward_cuda_kernels.cu).
 // Same public interface as GpuForward (engine.h dispatches by arch). Contexto <= 2048 (attention densa).
-// NO hyper-connections, NO PLE, NO QSA indexer.
+// NO hyper-connections, NO PLE. QSA indexer (stage 1-5) port da qwen4: attivo solo con Q4_QSA=1 e se
+// il GGUF ha i tensori attention.indexer.* (idx_q_proj/idx_k_proj/idx_q_norm/idx_k_norm per layer full).
 #pragma once
 #include <cstdint>
 #include <functional>
@@ -65,6 +66,12 @@ public:
 
     std::function<void(int il, const int32_t* ids, const float* w, int k)> on_route;
     std::function<void(int il, const float* res)> on_layer;
+
+    // Solo per test/QSA (port da qwen4): copia su host lo score dei pool dell'ULTIMO layer full eseguito
+    // (d_iscore e' scratch condiviso, il parametro il non seleziona il layer). n = ceil(pos()/kp), con
+    // pos() gia' incrementato dallo step. Validi solo dopo uno step() con Q4_QSA=1 e graph_on=false.
+    // out deve contenere >= n float.
+    void qsa_get_score(int il, float* out, int* n) const;
 
     // Runtime expert promotion (port da qwen4 GpuForward::rebalance_experts): sposta gli esperti tra
     // VRAM e host pinned RAM secondo una nuova lista di calibrazione + priorita' d'uso per layer
