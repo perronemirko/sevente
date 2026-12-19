@@ -83,6 +83,7 @@ select{max-width:260px;padding:5px 10px;border:1px solid var(--line);border-radi
   <i class="mk"></i>
   <a href="/" title="Chat" aria-label="Chat"><svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg></a>
   <a href="/dashboard" class="on" title="Hardware" aria-label="Hardware" aria-current="page"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg></a>
+  <a href="/logs" title="Log" aria-label="Log"><svg viewBox="0 0 24 24"><path d="M4 17l6-6-6-6M12 19h8"/></svg></a>
 </nav>
 <main>
   <header>
@@ -228,20 +229,31 @@ function drawGen(s){
 }
 
 function live(on){$("st").className="pill"+(on?" on":"");$("st").lastChild.textContent=on?"In diretta":"Server non raggiungibile"}
-async function tick(){
-  if(document.hidden||busy)return;
-  busy=1;
+let poll=0,opened=false,delay=1000;
+async function pollOnce(){
   try{
     const r=await fetch("/api/stats",{cache:"no-store"});
     if(!r.ok)throw new Error(r.status);
     const s=await r.json();
-    live(true);draw(s);
+    live(true);if(!document.hidden)draw(s);
   }catch(e){live(false)}
-  busy=0;
+}
+// I dati arrivano dal WebSocket /ws/stats. Se non si apre, ripiega sul polling di /api/stats finche' non riesce a connettersi.
+function connect(){
+  const ws=new WebSocket(location.origin.replace(/^http/,"ws")+"/ws/stats");
+  ws.onopen=()=>{opened=true;delay=1000;clearInterval(poll);poll=0;live(true)};
+  ws.onmessage=e=>{
+    if(document.hidden)return;
+    try{draw(JSON.parse(e.data))}catch(x){console.error(x)}
+  };
+  ws.onclose=()=>{
+    opened=false;
+    if(!poll){poll=setInterval(pollOnce,1000);pollOnce()}
+    setTimeout(connect,delay=Math.min(delay*2,15000));
+  };
 }
 $("gsel").onchange=e=>{sel=+e.target.value;H.g.length=H.c.length=H.t.length=0;pk.rx=pk.tx=0};
-document.addEventListener("visibilitychange",tick);
-tick();setInterval(tick,1000);
+connect();
 </script>
 </body>
 </html>

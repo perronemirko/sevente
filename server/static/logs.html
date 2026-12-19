@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>Sevente, log</title>
+<style>
+:root{color-scheme:dark light;--bg:#0a0c10;--panel:#141922;--raise:#1a202b;--ink:#eceff4;--dim:#8f9bad;--line:#232b38;--a:#5ee0c8;--b:#7aa6ff;--w:#ffb454;--h:#ff6b6b;--sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans",Arial,sans-serif;--mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace}
+@media(prefers-color-scheme:light){:root{--bg:#f3f5f8;--panel:#fff;--raise:#eef1f5;--ink:#151a21;--dim:#637083;--line:#e1e6ed;--a:#0b9a82;--b:#3566d8;--w:#c26d00;--h:#d52f3c}}
+*{box-sizing:border-box}
+body{margin:0;height:100dvh;display:flex;background:var(--bg);color:var(--ink);font:14px/1.5 var(--sans);-webkit-font-smoothing:antialiased}
+a{color:inherit;text-decoration:none}
+svg{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+:focus-visible{outline:2px solid var(--a);outline-offset:2px}
+nav{flex:none;width:68px;display:flex;flex-direction:column;align-items:center;gap:6px;padding:18px 0;background:var(--panel);border-right:1px solid var(--line)}
+nav .mk{width:28px;height:28px;margin-bottom:18px;border-radius:9px;background:linear-gradient(135deg,var(--a),var(--b))}
+nav a{display:grid;place-items:center;width:44px;height:44px;border-radius:12px;color:var(--dim)}
+nav a:hover{background:var(--raise);color:var(--ink)}
+nav a.on{background:color-mix(in oklab,var(--a) 15%,transparent);color:var(--a)}
+nav svg{width:21px;height:21px}
+main{flex:1;min-width:0;display:flex;flex-direction:column;gap:12px;padding:max(22px,env(safe-area-inset-top)) max(24px,env(safe-area-inset-right)) max(16px,env(safe-area-inset-bottom)) 24px}
+header,.bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px}
+h1{margin:0;font-size:26px;font-weight:700;letter-spacing:-.03em}
+.sub{color:var(--dim)}.sp{flex:1}
+.pill{display:inline-flex;align-items:center;gap:8px;padding:5px 12px;border:1px solid var(--line);border-radius:99px;background:var(--panel);color:var(--dim);font-size:13px}
+.pill i{width:8px;height:8px;border-radius:50%;background:var(--h)}
+.pill.on i{background:var(--a);box-shadow:0 0 10px var(--a)}
+.warn{margin:0;padding:10px 14px;border:1px solid var(--w);border-radius:12px;color:var(--w)}
+input{flex:1;min-width:180px;max-width:360px;padding:7px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel);color:var(--ink);font:inherit}
+.btn,.seg button{padding:6px 12px;border:1px solid var(--line);background:var(--panel);color:var(--ink);font:inherit;cursor:pointer}
+.btn{border-radius:10px}.btn:hover,.seg button:hover{background:var(--raise)}
+.btn.on,.seg button[aria-pressed=true]{color:var(--a);border-color:var(--a)}
+.seg{display:inline-flex}
+.seg button{border-radius:0;margin-left:-1px}
+.seg button:first-child{border-radius:10px 0 0 10px;margin:0}.seg button:last-child{border-radius:0 10px 10px 0}
+.seg b{font-weight:600;color:var(--dim);margin-left:4px}
+.box{position:relative;flex:1;min-height:0;display:flex}
+.pane{flex:1;min-width:0;overflow:auto;padding:8px 0;border:1px solid var(--line);border-radius:14px;background:var(--panel);font:12.5px/1.55 var(--mono)}
+.ln{display:flex;gap:14px;padding:0 14px;white-space:pre}
+.ln::before{content:attr(data-n);flex:none;min-width:5ch;text-align:right;color:var(--dim);opacity:.5;user-select:none}
+.pane.wrap .ln{white-space:pre-wrap;word-break:break-word}
+.ln.a{color:var(--b)}
+.ln.w{color:var(--w)}
+.ln.e{color:var(--h);background:color-mix(in oklab,var(--h) 9%,transparent)}
+.jump{position:absolute;right:18px;bottom:14px;box-shadow:0 6px 20px -8px #000}
+.foot{color:var(--dim);font-size:13px;font-variant-numeric:tabular-nums}
+@media(max-width:700px){
+  body{flex-direction:column}
+  nav{flex-direction:row;width:auto;padding:10px 16px;border-right:0;border-bottom:1px solid var(--line)}
+  nav .mk{margin:0 8px 0 0}
+  main{padding:14px 16px 14px}
+}
+</style>
+</head>
+<body>
+<nav aria-label="Navigazione">
+  <i class="mk"></i>
+  <a href="/" title="Chat" aria-label="Chat"><svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg></a>
+  <a href="/dashboard" title="Hardware" aria-label="Hardware"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg></a>
+  <a href="/logs" class="on" title="Log" aria-label="Log" aria-current="page"><svg viewBox="0 0 24 24"><path d="M4 17l6-6-6-6M12 19h8"/></svg></a>
+</nav>
+<main>
+  <header>
+    <h1>Log</h1><span class="sub" id="fname"></span><span class="sp"></span>
+    <span class="pill" id="st" role="status"><i></i><span>In attesa</span></span>
+  </header>
+  <p class="warn" id="warn" hidden>Il WebSocket non si apre. Installa il supporto con pip install websockets (oppure uvicorn[standard]) e riavvia il server.</p>
+  <p class="warn" id="nofile" hidden>Il log del motore non è configurato, quindi vedi solo le righe dell'app. Avvia il server con Q4_LOGS=engine.log per leggere anche il motore.</p>
+  <div class="bar">
+    <input type="search" id="q" placeholder="Filtra le righe (premi /)" aria-label="Filtra le righe">
+    <div class="seg" id="slv" role="group" aria-label="Livello">
+      <button data-v="all" aria-pressed="true">Tutti</button><button data-v="w" aria-pressed="false">Avvisi<b id="cw">0</b></button><button data-v="e" aria-pressed="false">Errori<b id="ce">0</b></button>
+    </div>
+    <div class="seg" id="ssr" role="group" aria-label="Origine">
+      <button data-v="all" aria-pressed="true">Tutte</button><button data-v="m" aria-pressed="false">Motore</button><button data-v="a" aria-pressed="false">App</button>
+    </div>
+    <span class="sp"></span>
+    <button class="btn" id="pz">Pausa</button><button class="btn" id="wr">A capo</button><button class="btn" id="dl">Scarica</button><button class="btn" id="cl">Svuota</button>
+  </div>
+  <div class="box">
+    <div class="pane" id="pane" role="log" aria-live="off" tabindex="0"></div>
+    <button class="btn jump" id="jump" hidden>Vai alle ultime righe</button>
+  </div>
+  <div class="foot" id="cnt"></div>
+</main>
+<script>
+"use strict";
+const $=i=>document.getElementById(i),pane=$("pane"),MAX=5000,SHOW=2000,C={w:0,e:0};
+let L=[],n=0,seq=0,q="",lv="all",sr="all",paused=false,follow=true,queue=[],opened=false,delay=1000,tm=0;
+const lvOf=t=>/\b(error|errore|fatal|panic|traceback|exception|segfault|abort|failed)\b/i.test(t)?"e":/\b(warn|warning|avviso|deprecated)\b/i.test(t)?"w":"i";
+const srOf=t=>t.includes("[app]")?"a":"m";
+const pass=r=>(lv==="all"||r.l===lv)&&(sr==="all"||r.s===sr)&&(!q||r.t.toLowerCase().includes(q));
+const row=r=>{const d=document.createElement("div");d.className="ln "+r.s+" "+r.l;d.dataset.n=r.n;d.textContent=r.t;return d};
+const fmt=v=>v.toLocaleString("it-IT");
+
+function stats(){
+  $("cw").textContent=C.w;$("ce").textContent=C.e;
+  $("cnt").textContent=fmt(L.length)+" righe, "+fmt(pane.children.length)+" visibili"+(paused?", in pausa ("+fmt(queue.length)+" in coda)":"");
+}
+function bottom(){if(follow)pane.scrollTop=pane.scrollHeight}
+function ingest(lines){
+  const f=document.createDocumentFragment();
+  for(const t of lines){
+    const r={n:++n,t,l:lvOf(t),s:srOf(t)};
+    L.push(r);if(r.l!=="i")C[r.l]++;
+    if(pass(r))f.appendChild(row(r));
+  }
+  if(L.length>MAX)for(const r of L.splice(0,L.length-MAX))if(r.l!=="i")C[r.l]--;
+  pane.appendChild(f);
+  while(pane.children.length>SHOW)pane.firstChild.remove();
+  bottom();stats();
+}
+function add(lines){if(paused){queue.push(...lines);stats()}else ingest(lines)}
+function render(){pane.replaceChildren(...L.filter(pass).slice(-SHOW).map(row));bottom();stats()}
+
+$("q").oninput=e=>{clearTimeout(tm);tm=setTimeout(()=>{q=e.target.value.trim().toLowerCase();render()},120)};
+document.querySelectorAll(".seg button").forEach(b=>b.onclick=()=>{
+  const g=b.parentElement;
+  g.querySelectorAll("button").forEach(x=>x.setAttribute("aria-pressed",x===b));
+  if(g.id==="slv")lv=b.dataset.v;else sr=b.dataset.v;
+  render();
+});
+$("pz").onclick=()=>{
+  paused=!paused;$("pz").textContent=paused?"Riprendi":"Pausa";$("pz").classList.toggle("on",paused);
+  if(!paused&&queue.length){const k=queue;queue=[];ingest(k)}
+  stats();
+};
+$("wr").onclick=e=>{pane.classList.toggle("wrap");e.currentTarget.classList.toggle("on")};
+$("cl").onclick=()=>{L=[];queue=[];C.w=C.e=0;pane.replaceChildren();stats()};
+$("dl").onclick=()=>{
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob([L.map(r=>r.t).join("\n")+"\n"],{type:"text/plain"}));
+  a.download="sevente-log-"+new Date().toISOString().slice(0,19).replace(/[:T]/g,"-")+".txt";
+  a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+};
+pane.onscroll=()=>{follow=pane.scrollHeight-pane.scrollTop-pane.clientHeight<40;$("jump").hidden=follow};
+$("jump").onclick=()=>{follow=true;bottom();$("jump").hidden=true};
+addEventListener("keydown",e=>{
+  const i=$("q");
+  if(e.key==="/"&&document.activeElement!==i){e.preventDefault();i.focus()}
+  else if(e.key==="Escape"&&document.activeElement===i){i.value="";i.dispatchEvent(new Event("input"));i.blur()}
+});
+
+function st(on,t){$("st").className="pill"+(on?" on":"");$("st").lastChild.textContent=t}
+function connect(){
+  const ws=new WebSocket(location.origin.replace(/^http/,"ws")+"/ws/logs"+(seq?"?after="+seq:""));
+  ws.onopen=()=>{opened=true;delay=1000;st(true,"In diretta, WebSocket");$("warn").hidden=true};
+  ws.onmessage=e=>{
+    const m=JSON.parse(e.data);
+    if(m.t==="lines"){seq=m.seq;add(m.lines)}
+    else if(m.t==="reset"){seq=0;L=[];n=0;C.w=C.e=0;render()}
+    else if(m.t==="hello"){$("nofile").hidden=!!m.file;$("fname").textContent=m.file||""}
+  };
+  ws.onclose=()=>{
+    st(false,opened?"Riconnessione…":"WebSocket non disponibile");
+    if(!opened)$("warn").hidden=false;
+    setTimeout(connect,delay=Math.min(delay*2,15000));
+  };
+}
+stats();connect();
+</script>
+</body>
+</html>

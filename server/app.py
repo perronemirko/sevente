@@ -39,6 +39,9 @@
 #         hardware probe, daemon reads [runtime] section and applies as env defaults. Default 1.)
 #   Env:  Q4_ADAPTIVE_CONF=/path/to/conf  (explicit path to adaptive_runtime.conf; if not set,
 #         auto-generates at src/adaptive_runtime/adaptive_runtime.conf via tools/make_adaptive_conf.sh)
+#   Env:  Q4_LOGS=engine.log  (alias of Q4_LOG). The /logs page streams this file plus the app's own
+#         lines over WebSocket (/ws/logs); the dashboard and the chat pill read /ws/stats.
+#         WebSocket needs the "websockets" package: pip install websockets (or uvicorn[standard]).
 import os
 import re
 import sys
@@ -48,14 +51,14 @@ import uuid
 import asyncio
 import threading
 import subprocess
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
 _MODEL = os.environ.get("Q4_MODEL", "")
 _BIN = os.environ.get("Q4_SERVE_BIN", "./build_cuda/q4_serve_cuda")
 _GPU_FULL = os.environ.get("Q4_GPU", "0") == "1"
 _CTX = int(os.environ.get("Q4_CTX", "2048"))
 _MODEL_ID = os.environ.get("Q4_MODEL_ID", "q4")
-_LOG = os.environ.get("Q4_LOG", "")   # optional: daemon stderr -> this file
+_LOG = os.environ.get("Q4_LOG", "") or os.environ.get("Q4_LOGS", "")   # optional: daemon stderr -> this file
 _LOGF = None                          # open handle for the log file
 # _MMAP must be defined BEFORE _MTP (it was used before assignment -> NameError at import).
 _MMAP = os.environ.get("Q4_MMAP", "0") == "1"
@@ -107,13 +110,80 @@ _wlock = threading.Lock()     # serializes writes to the daemon stdin (requests 
 _alock = asyncio.Lock()       # the daemon speaks a strict request/response protocol: ONE generation at a time
 
 
+_LOGBUF = deque(maxlen=5000)   # (seq, line): app lines + engine lines, in arrival order
+_LOGSEQ = 0
+_LOGLOCK = threading.Lock()
+
+
+def _push_log(text):
+    global _LOGSEQ
+    with _LOGLOCK:
+        for ln in str(text).splitlines() or [""]:
+            _LOGSEQ += 1
+            _LOGBUF.append((_LOGSEQ, ln))
+
+
 def _log(msg):
-    # Righe de log del server/app: timestamp + tag. Flushinga stderr -> uvicorn log.
-    # Q4_LOG file (Q4_LOGF) raccano la daemon stderr; qui si' logga la PYTHON side
-    # (routing, prefill reuse, tool calls) so the two streams stay separable.
+    # Righe de log del server/app: timestamp + tag. Flushinga stderr -> uvicorn log e le mette
+    # nel buffer che alimenta /ws/logs. Il tag "[app]" le distingue dalle righe del motore.
     ts = time.strftime("%Y-%m-%dT%H:%M:%S")
-    sys.stderr.write("%s [app] %s\n" % (ts, msg))
+    line = "%s [app] %s" % (ts, msg)
+    sys.stderr.write(line + "\n")
     sys.stderr.flush()
+    _push_log(line)
+
+
+def _tail_engine_log():
+    # Segue il file Q4_LOG (stderr del daemon) e ne mette le righe nel buffer. Parte dalle ultime
+    # 64 KB, aspetta che il file esista e regge troncamento e rotazione.
+    path = _LOG
+    f = None
+    ino = None
+    part = ""
+    while True:
+        try:
+            if f is None:
+                if not os.path.isfile(path):
+                    time.sleep(1)
+                    continue
+                f = open(path, "r", encoding="utf-8", errors="replace")
+                st = os.fstat(f.fileno())
+                ino = st.st_ino
+                f.seek(max(0, st.st_size - 65536))
+                if st.st_size > 65536:
+                    f.readline()
+                part = ""
+            line = f.readline()
+            if line:
+                part += line
+                if part.endswith("\n"):
+                    _push_log(part.rstrip("\r\n"))
+                    part = ""
+                continue
+            time.sleep(0.2)
+            try:
+                st = os.stat(path)
+                if st.st_ino != ino or st.st_size < f.tell():
+                    if st.st_ino != ino:
+                        f.close()
+                        f = None
+                    else:
+                        f.seek(0)
+            except OSError:
+                f.close()
+                f = None
+        except Exception:
+            try:
+                if f:
+                    f.close()
+            except Exception:
+                pass
+            f = None
+            time.sleep(1)
+
+
+if _LOG:
+    threading.Thread(target=_tail_engine_log, daemon=True, name="q4-log-tail").start()
 
 
 def _start():
@@ -884,11 +954,85 @@ def _met_snapshot():
     }
 
 
+_SNAP = {"t": 0.0, "v": None}
+_SNAPLOCK = threading.Lock()
+
+
+def _snapshot():
+    # Una sola lettura NVML/psutil al secondo, condivisa da tutti i client (cpu_percent misura
+    # l'intervallo dall'ultima chiamata: piu' client in parallelo lo falserebbero).
+    with _SNAPLOCK:
+        now = time.time()
+        if _SNAP["v"] is None or now - _SNAP["t"] > 0.8:
+            _SNAP["v"] = {"t": now, "nvml": _nv is not None, "psutil": _ps is not None,
+                          "gpus": _gpu_stats(), "cpu": _cpu_stats(), "gen": _met_snapshot()}
+            _SNAP["t"] = now
+        return _SNAP["v"]
+
+
 @app.get("/api/stats")
 async def api_stats():
-    snap = await run_in_threadpool(lambda: {"t": time.time(), "nvml": _nv is not None, "psutil": _ps is not None,
-                                            "gpus": _gpu_stats(), "cpu": _cpu_stats(), "gen": _met_snapshot()})
+    # Resta disponibile come ripiego se il WebSocket non si apre.
+    snap = await run_in_threadpool(_snapshot)
     return JSONResponse(snap, headers={"Cache-Control": "no-store"})
+
+
+from fastapi import WebSocket, WebSocketDisconnect
+
+
+async def _idle(ws, secs):
+    # Aspetta secs secondi restando in ascolto: alza WebSocketDisconnect se il client chiude.
+    try:
+        await asyncio.wait_for(ws.receive_text(), secs)
+    except asyncio.TimeoutError:
+        pass
+
+
+@app.websocket("/ws/stats")
+async def ws_stats(ws: WebSocket):
+    await ws.accept()
+    try:
+        while True:
+            snap = await run_in_threadpool(_snapshot)
+            await ws.send_text(json.dumps(snap))
+            await _idle(ws, 1.0)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    except Exception as e:
+        _log("ws/stats closed: %s" % e)
+
+
+@app.websocket("/ws/logs")
+async def ws_logs(ws: WebSocket):
+    await ws.accept()
+    try:
+        after = int(ws.query_params.get("after", "0"))
+    except ValueError:
+        after = 0
+    try:
+        await ws.send_json({"t": "hello", "file": _LOG})
+        if after > _LOGSEQ:          # il server e' ripartito: la numerazione non coincide piu'
+            await ws.send_json({"t": "reset"})
+            after = 0
+        while True:
+            if _LOGSEQ > after:
+                with _LOGLOCK:
+                    new = [(n, l) for n, l in _LOGBUF if n > after]
+                for i in range(0, len(new), 500):
+                    ch = new[i:i + 500]
+                    await ws.send_json({"t": "lines", "seq": ch[-1][0], "lines": [l for _, l in ch]})
+                if new:
+                    after = new[-1][0]
+            await _idle(ws, 0.25)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    except Exception as e:
+        _log("ws/logs closed: %s" % e)
+
+
+@app.get("/logs", response_class=HTMLResponse)
+def logs_page():
+    return FileResponse(os.path.join(_STATIC, "logs.html"), media_type="text/html")
 
 
 @app.get("/dashboard", response_class=HTMLResponse)
