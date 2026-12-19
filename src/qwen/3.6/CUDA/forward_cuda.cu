@@ -143,13 +143,27 @@ struct Q36GpuForward::Impl {
     float *d_iqraw = nullptr, *d_iq = nullptr, *d_iscore = nullptr;
     int *d_sel_pool = nullptr, *d_sel_cells = nullptr, *d_sel_n = nullptr;
     int attn_ns_sparse = 0;   // ns del path sparse (tetto n_sel, non max_ctx)
+    // Bulk-upload --mmap (port da qwen4): UN cudaMemcpyAsync dell'intero GGUF in un device buffer,
+    // poi repoint di ogni tensore quantizzato. bulk_dev = device buffer che mirrorano ogni mmap
+    // (per dev_ptr test). bulk_host_reg = host mmap registrati con cudaHostRegister (unregister al dtor).
+    bool bulk_vram = false;
+    std::vector<std::pair<const uint8_t*, size_t>> bulk_dev;
+    std::vector<std::pair<void*, size_t>> bulk_host_reg;
+    bool dev_ptr(const void* p) const {
+        for (size_t i = 0; i < bulk_dev.size(); ++i) {
+            const uintptr_t a = (uintptr_t)bulk_dev[i].first;
+            const uintptr_t b = a + bulk_dev[i].second;
+            if ((uintptr_t)p >= a && (uintptr_t)p < b) return true;
+        }
+        return false;
+    }
 #ifndef Q4_CUDA_EMU
     cudaStream_t gstream = nullptr;
     std::vector<cudaGraphExec_t> gexec;   // [0] = senza testa LM, [1] = con testa LM
 #endif
 
-    Impl(const Model& mm, int ctx, bool kvh, bool kq8, bool kq4, double evp)
-        : m(mm), h(mm.hp), max_ctx(ctx), kv_host(kvh), kv_q8(kq8 || kq4), kv_q4(kq4), expert_vram_pct(evp) {}
+    Impl(const Model& mm, int ctx, bool kvh, bool kq8, bool kq4, double evp, bool bulk)
+        : m(mm), h(mm.hp), max_ctx(ctx), kv_host(kvh), kv_q8(kq8 || kq4), kv_q4(kq4), expert_vram_pct(evp), bulk_vram(bulk) {}
 
     // ---------------------------------------------------------------- helpers
     float* dalloc_f(size_t n) {
@@ -174,11 +188,17 @@ struct Q36GpuForward::Impl {
     }
     DevW up(const TensorInfo* t) {
         DevW d;
-        void* p = dmalloc(t->nbytes);
-        dev_allocs.push_back(p);
-        h2d(p, t->data, t->nbytes);
-        dense_bytes += t->nbytes;
-        d.p = (uint8_t*)p;
+        // bulk-upload --mmap (port da qwen4): la tensor data e' gia' in VRAM (repointed by the single
+        // cudaMemcpyAsync del ctor). Wrap it directly: no new alloc, no H2D copy.
+        if (bulk_vram && dev_ptr(t->data)) {
+            d.p = (uint8_t*)t->data;
+        } else {
+            void* p = dmalloc(t->nbytes);
+            dev_allocs.push_back(p);
+            h2d(p, t->data, t->nbytes);
+            dense_bytes += t->nbytes;
+            d.p = (uint8_t*)p;
+        }
         d.type = (int)t->type;
         d.K = (int)t->ne[0];
         d.rows = t->nelems() / t->ne[0];
@@ -302,6 +322,11 @@ struct Q36GpuForward::Impl {
 #endif
         for (void* p : dev_allocs) dfree(p);
         for (void* p : host_allocs) hostfree(p);
+        // bulk-upload --mmap: unpin the registered host mmaps (the GGUFFile munmaps them later).
+        // Real CUDA only: the emulator has no pinned-memory runtime (bulk_host_reg stays empty).
+#ifndef Q4_CUDA_EMU
+        for (auto& r : bulk_host_reg) cudaHostUnregister(r.first);
+#endif
     }
 };
 
@@ -844,8 +869,8 @@ bool Q36GpuForward::Impl::state_put_(const GpuForward::StateBlob& in) {
 }
 
 // ------------------------------------------------------------------ constructor
-Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct, const std::string& expert_list, bool kv_host, bool kv_q8, bool, bool kv_q4)
-    : p_(new Impl(m, max_ctx, kv_host, kv_q8, kv_q4, expert_vram_pct)) {
+Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct, const std::string& expert_list, bool kv_host, bool kv_q8, bool bulk_vram, bool kv_q4)
+    : p_(new Impl(m, max_ctx, kv_host, kv_q8, kv_q4, expert_vram_pct, bulk_vram)) {
     Impl& I = *p_;
     const Hparams& h = I.h;
     I.on_route = &on_route;
@@ -865,6 +890,48 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct
     cudaSetDeviceFlags(cudaDeviceMapHost);   // ignorato se il contesto esiste gia': serve per hostalloc_mapped (UVA)
 #endif
     try {
+        // --- bulk-upload --mmap (port da qwen4): UN cudaMemcpyAsync dell'intero GGUF in un device buffer,
+        // poi repoint di ogni tensore quantizzato. cudaHostRegister la mmap (page-aligned) cosi' la
+        // singola H2D e' una DMA pinned veloce. token_embd / per_layer_token_embd + F32 restano host
+        // (dequant). Real CUDA only: l'emulatore non ha pinned-memory / async-copy runtime.
+#ifndef Q4_CUDA_EMU
+        if (I.bulk_vram) {
+            if (!m.src_) throw std::runtime_error("--mmap requires a GGUFFile-backed model");
+            const int nsh = m.src_->n_shards();
+            for (int s = 0; s < nsh; ++s) {
+                uint64_t sz = 0, ds = 0;
+                const uint8_t* host = m.src_->shard_mmap(s, &sz, &ds);
+                // cudaHostRegister richiede ptr E size page-aligned. La base mmap e' page-aligned ma
+                // la size no': arrotonda su. La regione mappata copre gia' quelle pagine (mmap
+                // arrotonda internamente), quindi registrare lo span padded e' safe; copiamo solo i byte reali.
+                const size_t page = 4096;
+                const size_t reg_sz = (size_t)((sz + page - 1) / page * page);
+                // Il pinning e' solo un'ottimizzazione zero-copy: su pagine file-backed MAP_PRIVATE il
+                // driver puo' rifiutare cudaHostRegister. Best-effort: se fallisce saltiamo il pin e la
+                // cudaMemcpyAsync sotto funziona comunque su memoria host pageable.
+                cudaError_t reg_err = cudaHostRegister((void*)host, reg_sz, cudaHostRegisterDefault);
+                if (reg_err == cudaSuccess) {
+                    I.bulk_host_reg.push_back(std::make_pair((void*)host, reg_sz));
+                } else {
+                    cudaGetErrorString(reg_err); // swallow: pinning optional
+                    cudaGetLastError();          // clear the sticky error
+                }
+                // UN device buffer che mirrora l'intera mmap, riempito da una singola copia async
+                void* dev = nullptr;
+                ck(cudaMalloc(&dev, (size_t)sz), "bulk cudaMalloc");
+                ck(cudaMemcpyAsync(dev, host, (size_t)sz, cudaMemcpyHostToDevice, 0), "bulk memcpyAsync");
+                I.dev_allocs.push_back(dev);
+                I.bulk_dev.push_back(std::make_pair((const uint8_t*)dev, (size_t)sz));
+                // repoint dei tensori quantizzati di questo shard al device buffer. Il GGUFFile
+                // sottostante e' non-const (owned dal caller); const_cast e' legale qui.
+                static const std::vector<std::string> kSkip = {"token_embd.weight", "per_layer_token_embd.weight"};
+                const_cast<GGUFFile*>(m.src_)->repoint_shard_to_device(s, (const uint8_t*)dev, ds, kSkip);
+                I.dense_bytes += (size_t)sz;  // lae mmap intera ora vive in VRAM
+            }
+            // aspetta le copie prima che un kernel legga i pesi device
+            ck(cudaDeviceSynchronize(), "bulk memcpy wait");
+        }
+#endif
         I.E = h.n_embd;
         I.kc = h.ssm_conv;
         I.key_dim = h.ssm_state * h.ssm_n_group;
@@ -1131,58 +1198,67 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct
             int n_dev_layer = 0, n_host_layer = 0;
             for (int k = 0; k < 3; ++k) {
                 const int64_t per_expert = tt[k]->nbytes / tt[k]->ne[2];
-                // Decide which experts of THIS tensor fit the VRAM budget (greedy by id).
-                std::vector<uint8_t> dev_slot((size_t)NE, 0);
-                size_t n_dev = 0;
-                for (int e = 0; e < NE; ++e) {
-                    if (want[e] && used + (size_t)per_expert <= budget) { dev_slot[e] = 1; ++n_dev; used += (size_t)per_expert; }
-                }
-                // The list is a PRIORITY, not an exclusion. On qwen3.6 the whole expert set (15.93 GB)
-                // fits the 24 GB device, so promoting ONLY the marked experts would spill thousands of
-                // experts that were never used but still fit: pure PCIe cost for nothing. Fill the
-                // remaining budget with the unmarked ones (marked ones keep priority by the pass order).
-                for (int e = 0; e < NE; ++e) {
-                    if (!want[e] && used + (size_t)per_expert <= budget) { dev_slot[e] = 1; ++n_dev; used += (size_t)per_expert; }
-                }
-                // Count this layer by the ACTUAL placement of the gate tensor (k==0).
-                if (k == 0) { n_dev_layer = (int)n_dev; n_host_layer = NE - (int)n_dev; }
-                const size_t n_host = (size_t)NE - n_dev;
-                uint8_t* dev = nullptr;
-                uint8_t* host_devptr = nullptr;
-                if (n_dev) {
-                    dev = (uint8_t*)dmalloc(n_dev * (size_t)per_expert);
-                    I.dev_allocs.push_back(dev);
-                }
-                uint8_t* hp = nullptr;
-                if (n_host) {
-                    void* dptr = nullptr;
-                    void* hptr = hostalloc_mapped(n_host * (size_t)per_expert, &dptr);
-                    hp = (uint8_t*)hptr;
-                    I.host_allocs.push_back(hptr);
-                    host_devptr = (uint8_t*)dptr;
-                }
-                // tt[k]->data e' memoria HOST (mmap del GGUF): i slot device ricevono una copia h2d,
-                // gli slot host una memcpy nella RAM pinned; la tabella punta a uno o all'altro (UVA).
                 std::vector<const uint8_t*> tab((size_t)NE, nullptr);
-                size_t di = 0, hi = 0;
-                for (int e = 0; e < NE; ++e) {
-                    if (dev_slot[e]) {
-                        h2d(dev + di * (size_t)per_expert, tt[k]->data + (size_t)e * per_expert, (size_t)per_expert);
-                        tab[e] = dev + di * (size_t)per_expert;
-                        ++di;
-                        I.exp_dev_bytes += (size_t)per_expert;
-                    } else {
-                        memcpy(host_devptr + hi * (size_t)per_expert, tt[k]->data + (size_t)e * per_expert, (size_t)per_expert);
-                        tab[e] = host_devptr + hi * (size_t)per_expert;
-                        ++hi;
-                        I.exp_host_bytes += (size_t)per_expert;
+                if (I.bulk_vram) {
+                    // bulk-upload --mmap (port da qwen4): la tensor data e' gia' in VRAM (repointed by the
+                    // single cudaMemcpyAsync del ctor). Tutti gli esperti device-resident: costruisci la
+                    // tabella dei puntatori direttamente, niente alloc/copy per esperto.
+                    for (int e = 0; e < NE; ++e) tab[e] = tt[k]->data + (size_t)e * per_expert;
+                    if (k == 0) { n_dev_layer = NE; n_host_layer = 0; }
+                    I.exp_dev_bytes += tt[k]->nbytes;
+                } else {
+                    // Decide which experts of THIS tensor fit the VRAM budget (greedy by id).
+                    std::vector<uint8_t> dev_slot((size_t)NE, 0);
+                    size_t n_dev = 0;
+                    for (int e = 0; e < NE; ++e) {
+                        if (want[e] && used + (size_t)per_expert <= budget) { dev_slot[e] = 1; ++n_dev; used += (size_t)per_expert; }
                     }
+                    // The list is a PRIORITY, not an exclusion. On qwen3.6 the whole expert set (15.93 GB)
+                    // fits the 24 GB device, so promoting ONLY the marked experts would spill thousands of
+                    // experts that were never used but still fit: pure PCIe cost for nothing. Fill the
+                    // remaining budget with the unmarked ones (marked ones keep priority by the pass order).
+                    for (int e = 0; e < NE; ++e) {
+                        if (!want[e] && used + (size_t)per_expert <= budget) { dev_slot[e] = 1; ++n_dev; used += (size_t)per_expert; }
+                    }
+                    // Count this layer by the ACTUAL placement of the gate tensor (k==0).
+                    if (k == 0) { n_dev_layer = (int)n_dev; n_host_layer = NE - (int)n_dev; }
+                    const size_t n_host = (size_t)NE - n_dev;
+                    uint8_t* dev = nullptr;
+                    uint8_t* host_devptr = nullptr;
+                    if (n_dev) {
+                        dev = (uint8_t*)dmalloc(n_dev * (size_t)per_expert);
+                        I.dev_allocs.push_back(dev);
+                    }
+                    uint8_t* hp = nullptr;
+                    if (n_host) {
+                        void* dptr = nullptr;
+                        void* hptr = hostalloc_mapped(n_host * (size_t)per_expert, &dptr);
+                        hp = (uint8_t*)hptr;
+                        I.host_allocs.push_back(hptr);
+                        host_devptr = (uint8_t*)dptr;
+                    }
+                    // tt[k]->data e' memoria HOST (mmap del GGUF): i slot device ricevono una copia h2d,
+                    // gli slot host una memcpy nella RAM pinned; la tabella punta a uno o all'altro (UVA).
+                    size_t di = 0, hi = 0;
+                    for (int e = 0; e < NE; ++e) {
+                        if (dev_slot[e]) {
+                            h2d(dev + di * (size_t)per_expert, tt[k]->data + (size_t)e * per_expert, (size_t)per_expert);
+                            tab[e] = dev + di * (size_t)per_expert;
+                            ++di;
+                            I.exp_dev_bytes += (size_t)per_expert;
+                        } else {
+                            memcpy(host_devptr + hi * (size_t)per_expert, tt[k]->data + (size_t)e * per_expert, (size_t)per_expert);
+                            tab[e] = host_devptr + hi * (size_t)per_expert;
+                            ++hi;
+                            I.exp_host_bytes += (size_t)per_expert;
+                        }
+                    }
+                    D.exp_src[k] = tt[k]->data;
+                    D.exp_per[k] = per_expert;
+                    D.exp_dev[k] = dev;
+                    D.exp_host[k] = hp;
+                    D.exp_slot[k] = std::move(dev_slot);
                 }
-                D.exp_src[k] = tt[k]->data;
-                D.exp_per[k] = per_expert;
-                D.exp_dev[k] = dev;
-                D.exp_host[k] = hp;
-                D.exp_slot[k] = std::move(dev_slot);
                 const uint8_t** dt = (const uint8_t**)dmalloc(NE * sizeof(void*));
                 I.dev_allocs.push_back((void*)dt);
                 h2d((void*)dt, tab.data(), NE * sizeof(void*));
@@ -1236,11 +1312,13 @@ int Q36GpuForward::pos() const { return p_->pos; }
 // pinned RAM. Libera i blocchi vecchi, ne alloca di nuovi, copia dal sorgente GGUF originale e
 // aggiorna le tabelle di puntatori gtab/utab/dtab (i kernel MoE le leggono: nessuna modifica ai kernel).
 // Differenze da qwen4: niente staging (q36 legge i blocchi host direttamente via UVA -> dsync()),
-// niente bulk_vram (q36 non ha path mmap), niente exp_hi (serveva solo allo staging).
+// niente exp_hi (serveva solo allo staging). bulk_vram (--mmap): no-op, tutti gli esperti sono
+// gia' device-resident (come qwen4).
 // La formula del budget e' IDENTICA a quella del ctor, altrimenti il primo rebalance muoverebbe
 // esperti che il ctor non avrebbe mai promosso (e retrocederebbe quelli che ha promosso).
 void Q36GpuForward::rebalance_experts(const ExpertList& elist, const std::vector<std::vector<int>>& priority) {
     Impl& I = *p_;
+    if (I.bulk_vram) return;  // tutto in VRAM, niente da ribilanciare
     dsync();   // lavoro pendente deve finire prima di liberare/riallocare i blocchi
     // Diagnostica: GB di esperti in VRAM/host e tipo dei puntatori nelle tabelle gtab/utab/dtab.
     auto rebalance_report_ = [&](const char* when) {

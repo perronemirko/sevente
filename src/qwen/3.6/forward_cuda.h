@@ -35,7 +35,10 @@ public:
     // kv_q8: KV cache quantized Q8 per segment (head_dim+4 bytes vs 4*head_dim): ~3.7x less VRAM/RAM.
     // kv_q4 (Q4_KV_Q4): KV cache quantized Q4 per segment (head_dim/2+4 bytes vs 4*head_dim): ~6.5x less
     // VRAM/RAM. HA LA PRECEDENCE su kv_q8: si kv_q4 e' true la cache e' Q4 anche si kv_q8 e' true.
-    // bulk_vram: accepted for interface compatibility, IGNORED (qwen3.6 has no bulk mmap path).
+    // bulk_vram (--mmap, port da qwen4): push the WHOLE model in VRAM with ONE bulk transfer. cudaHostRegister
+    // the mmap'd GGUF data region, cudaMemcpyAsync the entire block into a single device buffer, then repoint
+    // every quantized tensor to it. Expert budget/list/spill logic is bypassed: all experts are device-resident
+    // and rebalance_experts() becomes a no-op. Requires a GGUFFile-backed model (m.src_ != nullptr).
     Q36GpuForward(const Model& m, int max_ctx = 2048, double expert_vram_pct = -1.0, const std::string& expert_list = std::string(), bool kv_host = false, bool kv_q8 = false, bool bulk_vram = false, bool kv_q4 = false);
     ~Q36GpuForward();
     Q36GpuForward(const Q36GpuForward&) = delete;
