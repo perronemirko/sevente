@@ -513,7 +513,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                                       I.pb_q, I.kq8[il], I.vq8[il],
                                       I.d_sel_cells, I.d_sel_n + 2,
                                       I.pb_pm, I.pb_pl, I.pb_pacc,
-                                      h.n_head, h.n_head_kv, h.head_dim, I.kv_seg, T, ns_sparse, att_scale);
+                                      h.n_head, h.n_head_kv, h.head_dim, I.kv_seg, T, ns_sparse, I.pos, att_scale);
                             Q4_LAUNCH(gk::k_attn_comb_batch, dim3(h.n_head, 1, T), kSmBlock,
                                       (size_t)(ns_sparse + 32) * sizeof(float),
                                       I.pb_pm, I.pb_pl, I.pb_pacc, I.pb_gattn, I.pb_att,
@@ -567,7 +567,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                                       I.pb_q, I.kcache[il], I.vcache[il],
                                       I.d_sel_cells, I.d_sel_n + 2,
                                       I.pb_pm, I.pb_pl, I.pb_pacc,
-                                      h.n_head, h.n_head_kv, h.head_dim, kvd, T, ns_sparse, att_scale);
+                                      h.n_head, h.n_head_kv, h.head_dim, kvd, T, ns_sparse, I.pos, att_scale);
                             Q4_LAUNCH(gk::k_attn_comb_batch, dim3(h.n_head, 1, T), kSmBlock,
                                       (size_t)(ns_sparse + 32) * sizeof(float),
                                       I.pb_pm, I.pb_pl, I.pb_pacc, I.pb_gattn, I.pb_att,
