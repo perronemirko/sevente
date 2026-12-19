@@ -122,6 +122,7 @@ struct Q36GpuForward::Impl {
     // cosi' lo stesso graph vale per ogni posizione. Launch overhead ~400/token -> 1 graph launch.
     bool graph_on = false;
     int* d_pos = nullptr;     // posizione corrente sul device (usata solo con graph_on)
+    bool fuse = false;        // Q4_FUSE=1: fonde matvec indipendenti (stesso x, stesso K) in un k_matvec_multi
 #ifndef Q4_CUDA_EMU
     cudaStream_t gstream = nullptr;
     std::vector<cudaGraphExec_t> gexec;   // [0] = senza testa LM, [1] = con testa LM
@@ -175,6 +176,30 @@ struct Q36GpuForward::Impl {
         const int nl = pick_nl(w.type, w.K), blk = mv_block(rows, nl, kMvBlock), rpb = (blk / 32) * (32 / nl);
         Q4_LAUNCH(gk::k_matvec, cdiv(rows, rpb), blk, xs_bytes(w.K), w.type, w.p + row0 * w.rb, w.rb, w.K,
                   (int)rows, x, y, nl);
+    }
+
+    // Un gruppo di matvec indipendenti sullo stesso x (port da qwen4 mv_group): fuse <=4 segmenti con
+    // stesso K in un solo k_matvec_multi (un launch invece di n); altrimenti lanci separati.
+    // Stesso row_dot/nl di k_matvec: risultati bit-identici.
+    struct Seg { const DevW* w; float* y; int64_t rows; };
+    void mv_group(const Seg* sg, int n, const float* x) {
+        bool ok = fuse && n >= 2 && n <= 4;
+        for (int i = 1; i < n && ok; ++i) ok = sg[i].w->K == sg[0].w->K;
+        if (!ok) {
+            for (int i = 0; i < n; ++i) mv(*sg[i].w, x, sg[i].y, sg[i].rows);
+            return;
+        }
+        gk::MvMulti mm;
+        memset(&mm, 0, sizeof(mm));
+        mm.n = n;
+        int blocks = 0;
+        for (int i = 0; i < n; ++i) {
+            const int nl = pick_nl(sg[i].w->type, sg[i].w->K), rpb = (kMvBlock / 32) * (32 / nl);
+            mm.s[i] = gk::MvSeg{sg[i].w->p, sg[i].y, sg[i].w->rb, sg[i].w->type, (int)sg[i].rows, nl, blocks};
+            blocks += (int)cdiv(sg[i].rows, rpb);
+        }
+        const int K = sg[0].w->K;
+        Q4_LAUNCH(gk::k_matvec_multi, blocks, kMvBlock, xs_bytes(K), mm, K, x);
     }
 
     // Q4_NANCHECK=1: dopo ogni blocco controlla errori CUDA, NaN/Inf e output tutto zero (lento, solo debug).
@@ -272,7 +297,10 @@ void Q36GpuForward::Impl::deltanet(int il) {
         fprintf(stderr, "[DEBUG] conv_dim=%d\n", conv_dim);
     }
     
-    mv(L.attn_qkv, d_cur, d_qkv, conv_dim);
+    // fused: 4 matvec indipendenti su d_cur (stesso K=E): attn_qkv | attn_gate | ssm_beta | ssm_alpha
+    const Seg sg[4] = {{&L.attn_qkv, d_qkv, conv_dim}, {&L.attn_gate, d_z, val_dim},
+                       {&L.ssm_beta, d_ba, nv}, {&L.ssm_alpha, d_ba + nv, nv}};
+    mv_group(sg, 4, d_cur);
     
     if (debug_l32 && il == 32 && !graph_on) {   // graph mode: dsync romperebbe la cattura
         dsync();
@@ -287,10 +315,7 @@ void Q36GpuForward::Impl::deltanet(int il) {
     }
     
     check("deltanet.attn_qkv", il, d_qkv, conv_dim);
-    mv(L.attn_gate, d_cur, d_z, val_dim);
     check("deltanet.attn_gate", il, d_z, val_dim);
-    mv(L.ssm_beta, d_cur, d_ba, nv);
-    mv(L.ssm_alpha, d_cur, d_ba + nv, nv);
     Q4_LAUNCH(gk::k_dn_gates, 1, kSmBlock, 0, d_ba, L.dt_bias, L.ssm_a, d_beta, d_g, nv);
     Q4_LAUNCH(gk::k_dn_conv, cdiv(conv_dim, kSmBlock), kSmBlock, 0, d_qkv, L.conv1d, st_conv[il], d_conv, conv_dim, kc);
     check("deltanet.conv", il, d_conv, conv_dim);
@@ -313,9 +338,9 @@ void Q36GpuForward::Impl::full_attn(int il) {
     // graph mode: pos letto da device (d_pos), cosi' lo stesso graph vale per ogni posizione.
     const int* dp = graph_on ? d_pos : nullptr;
     {
-        const DevW* ws[3] = {&L.attn_q, &L.attn_k, &L.attn_v};
-        float* ys[3] = {d_qf, d_kraw, d_vraw};
-        for (int i = 0; i < 3; ++i) mv(*ws[i], d_cur, ys[i], ws[i]->rows);
+        // fused: 3 matvec indipendenti su d_cur (stesso K=E): attn_q | attn_k | attn_v
+        const Seg sg[3] = {{&L.attn_q, d_qf, L.attn_q.rows}, {&L.attn_k, d_kraw, L.attn_k.rows}, {&L.attn_v, d_vraw, L.attn_v.rows}};
+        mv_group(sg, 3, d_cur);
     }
     if (kv_q8) {
         // KV quantizzato Q8 per segment (seg = head_dim+4 byte): kernel q8, cache in kq8/vq8 (device o host pinned).
@@ -339,10 +364,10 @@ void Q36GpuForward::Impl::moe(int il) {
     const int NE = h.n_expert, K = h.n_expert_used, FF = h.n_ff_exp, FS = h.n_ff_shexp;
     int* ids = d_ids + (size_t)il * K;
     float* wts = d_wts + (size_t)il * K;
-    mv(L.gate_inp, d_cur, d_rl, NE);
-    mv(L.gate_shexp, d_cur, d_gs, FS);
-    mv(L.up_shexp, d_cur, d_us, FS);
-    mv(L.gate_inp_shexp, d_cur, d_sg, 1);
+    // fused: 4 matvec indipendenti su d_cur (stesso K=E): gate_inp | gate_shexp | up_shexp | gate_inp_shexp
+    const Seg sg[4] = {{&L.gate_inp, d_rl, NE}, {&L.gate_shexp, d_gs, FS},
+                       {&L.up_shexp, d_us, FS}, {&L.gate_inp_shexp, d_sg, 1}};
+    mv_group(sg, 4, d_cur);
     Q4_LAUNCH(gk::k_router_topk, 1, kSmBlock, (size_t)(NE + 96) * sizeof(float), d_rl, NE, K, ids, wts);
     // Hook dei calibration (q4_experts_cuda --gpu): la route di quest token e' serva in ids/wts.
     // Letti ONLY aqui (on_route null di default): la d2h + dsync e' slow, but e' la only way
@@ -455,9 +480,9 @@ const float* Q36GpuForward::Impl::mtp_run(int token, bool want_logits) {
         Q4_LAUNCH(gk::k_rmsnorm_g, 1, kSmBlock, gk::kRed, d_mres, L.attn_norm, d_cur, E, 0, h.rms_eps);
         // full attention (draft cache)
         {
-            const DevW* ws[3] = {&L.attn_q, &L.attn_k, &L.attn_v};
-            float* ys[3] = {d_qf, d_kraw, d_vraw};
-            for (int i = 0; i < 3; ++i) mv(*ws[i], d_cur, ys[i], ws[i]->rows);
+            // fused: 3 matvec indipendenti su d_cur (stesso K=E): attn_q | attn_k | attn_v
+            const Seg sg[3] = {{&L.attn_q, d_qf, L.attn_q.rows}, {&L.attn_k, d_kraw, L.attn_k.rows}, {&L.attn_v, d_vraw, L.attn_v.rows}};
+            mv_group(sg, 3, d_cur);
             const int Dh = h.head_dim, nh = h.n_head, nkv = h.n_head_kv;
             if (kv_q8) {
                 Q4_LAUNCH(gk::k_attn_prep_q8, nh + nkv, kSmBlock, (size_t)(2 * Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
@@ -480,10 +505,10 @@ const float* Q36GpuForward::Impl::mtp_run(int token, bool want_logits) {
             const int NE = h.n_expert, K = h.n_expert_used, FF = h.n_ff_exp, FS = h.n_ff_shexp;
             int* ids = d_ids + (size_t)mtp_il * K;
             float* wts = d_wts + (size_t)mtp_il * K;
-            mv(L.gate_inp, d_cur, d_rl, NE);
-            mv(L.gate_shexp, d_cur, d_gs, FS);
-            mv(L.up_shexp, d_cur, d_us, FS);
-            mv(L.gate_inp_shexp, d_cur, d_sg, 1);
+            // fused: 4 matvec indipendenti su d_cur (stesso K=E): gate_inp | gate_shexp | up_shexp | gate_inp_shexp
+            const Seg sg[4] = {{&L.gate_inp, d_rl, NE}, {&L.gate_shexp, d_gs, FS},
+                               {&L.up_shexp, d_us, FS}, {&L.gate_inp_shexp, d_sg, 1}};
+            mv_group(sg, 4, d_cur);
             Q4_LAUNCH(gk::k_router_topk, 1, kSmBlock, (size_t)(NE + 96) * sizeof(float), d_rl, NE, K, ids, wts);
             const int nlg = std::min(pick_nl(L.tg, E), pick_nl(L.tu, E)), nld = pick_nl(L.td, FF);
             const int rpbg = (kMvBlock / 32) * (32 / nlg), rpbd = (kMvBlock / 32) * (32 / nld);
@@ -636,6 +661,9 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct
         const char* eg = getenv("Q4_GRAPH");
         I.graph_on = eg && atoi(eg) != 0;
         if (I.graph_on) fprintf(stderr, "[gpu q36] Q4_GRAPH=1: CUDA graph per il decode (port da qwen4)\n");
+        const char* ef = getenv("Q4_FUSE");
+        I.fuse = ef && atoi(ef) != 0;
+        if (I.fuse) fprintf(stderr, "[gpu q36] Q4_FUSE=1: fused matvec (k_matvec_multi)\n");
     }
 #ifndef Q4_CUDA_EMU
     cudaSetDeviceFlags(cudaDeviceMapHost);   // ignorato se il contesto esiste gia': serve per hostalloc_mapped (UVA)
