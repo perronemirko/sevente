@@ -1805,10 +1805,11 @@ __global__ void k_attn_comb_batch(const float* pm, const float* pl, const float*
     }
     l = block_sum(l, red);
     __syncthreads();
+    const float inv_l = (l != 0.0f) ? (1.0f / l) : 0.0f;   // l==0: tutte le celle maskate per questo token -> out=0
     for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
         float a = 0.0f;
         for (int s = 0; s < ns; ++s) a += pacc[((tnh + h) * ns + s) * Dh + d] * w[s];
-        out[(tnh + h) * Dh + d] = a / l * sigm(gate[(tnh + h) * Dh + d]);
+        out[(tnh + h) * Dh + d] = a * inv_l * sigm(gate[(tnh + h) * Dh + d]);
     }
 }
 
@@ -3458,7 +3459,7 @@ __global__ void k_attn_sparse_q8(const float* q, const uint8_t* kq, const uint8_
 // grid = (nh, ns, T) — each thread block handles one (head, slice, token)
 __global__ void k_attn_sparse_batch(const float* q, const float* kcache, const float* vcache,
                                     const int* sel_cell, const int* sel_n, float* pm, float* pl, float* pacc,
-                                    int nh, int nkv, int Dh, int kvd, int T, int ns, float scale) {
+                                    int nh, int nkv, int Dh, int kvd, int T, int ns, int pos0, float scale) {
     Q4_DYN_SMEM(float, sm);
     float* sc = sm;
     float* qs = sm + kAttnChunk;
@@ -3476,9 +3477,11 @@ __global__ void k_attn_sparse_batch(const float* q, const float* kcache, const f
     const int n = (n_sel - t0 < kAttnChunk) ? (n_sel - t0) : kAttnChunk;
     for (int d = threadIdx.x; d < Dh; d += blockDim.x) qs[d] = q[((size_t)t * nh + h) * Dh + d];
     __syncthreads();
+    const int pos = pos0 + t;   // token t sta in pos0+t: vede solo celle c <= pos (mask causale per-token)
     float mx = -1e30f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const int c = sel_cell[t0 + i];
+        if (c > pos) { sc[i] = -INFINITY; continue; }   // mask causale: salta celle nel futuro del token t
         const float* kt = kcache + (size_t)c * kvd + (size_t)kh * Dh;
         float a = 0.0f;
         for (int d = 0; d < Dh; ++d) a += qs[d] * kt[d];
@@ -3501,7 +3504,7 @@ __global__ void k_attn_sparse_batch(const float* q, const float* kcache, const f
 // Q8 variant of batched sparse attention.
 __global__ void k_attn_sparse_batch_q8(const float* q, const uint8_t* kq, const uint8_t* vq,
                                        const int* sel_cell, const int* sel_n, float* pm, float* pl, float* pacc,
-                                       int nh, int nkv, int Dh, int seg, int T, int ns, float scale) {
+                                       int nh, int nkv, int Dh, int seg, int T, int ns, int pos0, float scale) {
     const bool q4 = seg < Dh;
     Q4_DYN_SMEM(float, sm);
     float* sc = sm;
@@ -3520,9 +3523,11 @@ __global__ void k_attn_sparse_batch_q8(const float* q, const uint8_t* kq, const 
     const int n = (n_sel - t0 < kAttnChunk) ? (n_sel - t0) : kAttnChunk;
     for (int d = threadIdx.x; d < Dh; d += blockDim.x) qs[d] = q[((size_t)t * nh + h) * Dh + d];
     __syncthreads();
+    const int pos = pos0 + t;   // token t sta in pos0+t: vede solo celle c <= pos (mask causale per-token)
     float mx = -1e30f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const int c = sel_cell[t0 + i];
+        if (c > pos) { sc[i] = -INFINITY; continue; }   // mask causale: salta celle nel futuro del token t
         const uint8_t* kseg = kq + ((size_t)c * nkv + kh) * seg;
         const float ks = *(const float*)kseg;
         const int8_t* k8 = (const int8_t*)(kseg + 4);

@@ -146,13 +146,16 @@ __global__ void k_attn_sparse_q8(const float* q, const uint8_t* kq, const uint8_
 // Batched sparse attention: T query per head (prefill sparse path).
 // q: [T][nh][Dh], kcache/vcache: [max_ctx][kvd], sel_cell: [n_sel], sel_n: [1]
 // pm/pl/pacc: [T][nh][ns] — one softmax state per token per head
+// pos0: posizione del PRIMO token del chunk; il token t (blockIdx.z) sta in pos0+t e vede solo
+// celle c <= pos0+t (mask causale per-token: la selection e' unica = ultimo token, ma l'attention
+// non deve guardare il futuro dei token precedenti del chunk).
 // Same split-K, fixed smem as k_attn_sparse (kAttnChunk + Dh + 32 float).
 __global__ void k_attn_sparse_batch(const float* q, const float* kcache, const float* vcache,
                                     const int* sel_cell, const int* sel_n, float* pm, float* pl, float* pacc,
-                                    int nh, int nkv, int Dh, int kvd, int T, int ns, float scale);
+                                    int nh, int nkv, int Dh, int kvd, int T, int ns, int pos0, float scale);
 __global__ void k_attn_sparse_batch_q8(const float* q, const uint8_t* kq, const uint8_t* vq,
                                        const int* sel_cell, const int* sel_n, float* pm, float* pl, float* pacc,
-                                       int nh, int nkv, int Dh, int seg, int T, int ns, float scale);
+                                       int nh, int nkv, int Dh, int seg, int T, int ns, int pos0, float scale);
 
 __global__ void k_sel_expand(const int* sel_pool, const int* n_top_i, int kpool, int pos_arg,
                              const int* dpos, int* cells, int* n_cells);
