@@ -5,8 +5,9 @@
 //
 // forward_cuda.cu - forward GPU RESIDENTE per qwen35moe (Qwen3.6-35B-A3B): single-stream pre-norm GDN
 // hybrid. Reuses the arch-agnostic kernels in namespace gk (compiled in src/qwen/4/CUDA/forward_cuda_kernels.cu).
-// All weights uploaded to VRAM (the model fits a 24 GB RTX 4090); NO host-spill / rebalance / CUDA-graph /
-// QSA / PLE / hyper-connections. Correctness-first path; prefill = per-token loop. C++14 / CUDA 12.8.
+// All weights uploaded to VRAM (the model fits a 24 GB RTX 4090); NO host-spill / rebalance /
+// QSA / PLE / hyper-connections. CUDA-graph decode via Q4_GRAPH=1 (port da qwen4). Correctness-first
+// path; prefill = per-token loop. C++14 / CUDA 12.8.
 #include "qwen/3.6/forward_cuda.h"
 #include "cuda_rt.h"
 #include "dequant.h"
@@ -116,6 +117,16 @@ struct Q36GpuForward::Impl {
     std::function<void(int, const int32_t*, const float*, int)>* on_route = nullptr;
     std::function<void(int, const float*)>* on_layer = nullptr;
 
+    // CUDA graph per il decode (port da qwen4 Q4_GRAPH): un graph per variante (con/senza testa LM),
+    // catturato alla prima occorrenza. pos vive su device (d_pos): i kernel attention lo leggono da li',
+    // cosi' lo stesso graph vale per ogni posizione. Launch overhead ~400/token -> 1 graph launch.
+    bool graph_on = false;
+    int* d_pos = nullptr;     // posizione corrente sul device (usata solo con graph_on)
+#ifndef Q4_CUDA_EMU
+    cudaStream_t gstream = nullptr;
+    std::vector<cudaGraphExec_t> gexec;   // [0] = senza testa LM, [1] = con testa LM
+#endif
+
     Impl(const Model& mm, int ctx, bool kvh, bool kq8, bool kq4, double evp)
         : m(mm), h(mm.hp), max_ctx(ctx), kv_host(kvh), kv_q8(kq8 || kq4), kv_q4(kq4), expert_vram_pct(evp) {}
 
@@ -169,7 +180,7 @@ struct Q36GpuForward::Impl {
     // Q4_NANCHECK=1: dopo ogni blocco controlla errori CUDA, NaN/Inf e output tutto zero (lento, solo debug).
     void check(const char* what, int il, const float* dev, int n) {
         static const bool on = [] { const char* e = getenv("Q4_NANCHECK"); return e && atoi(e) != 0; }();
-        if (!on) return;
+        if (!on || graph_on) return;   // graph mode: niente dsync (romperebbe la cattura)
         std::string err;
 #ifndef Q4_CUDA_EMU
         const cudaError_t ce = cudaDeviceSynchronize();
@@ -194,7 +205,7 @@ struct Q36GpuForward::Impl {
     // Q4_DBG_RES=1: log per-layer della norma del residuo (debug collasso a zero / overflow).
     void dbg_res(const char* tag, int il) {
         static const bool on = [] { const char* e = getenv("Q4_DBG_RES"); return e && atoi(e) != 0; }();
-        if (!on) return;
+        if (!on || graph_on) return;   // graph mode: niente dsync (romperebbe la cattura)
         dsync();
         std::vector<float> v((size_t)E);
         d2h(v.data(), d_res, (size_t)E * sizeof(float));
@@ -213,6 +224,9 @@ struct Q36GpuForward::Impl {
     void full_attn(int il);
     void moe(int il);
     void body(bool head);
+#ifndef Q4_CUDA_EMU
+    void run_graph(bool head);   // CUDA graph decode (Q4_GRAPH=1): solo su build CUDA reale
+#endif
     const float* mtp_run(int token, bool want_logits);
     void reset_states_();
 
@@ -232,7 +246,14 @@ struct Q36GpuForward::Impl {
     bool state_get_(GpuForward::StateBlob& o);
     bool state_put_(const GpuForward::StateBlob& in);
 
-    ~Impl() { for (void* p : dev_allocs) dfree(p); for (void* p : host_allocs) hostfree(p); }
+    ~Impl() {
+#ifndef Q4_CUDA_EMU
+        for (cudaGraphExec_t e : gexec) if (e) cudaGraphExecDestroy(e);
+        if (gstream) cudaStreamDestroy(gstream);
+#endif
+        for (void* p : dev_allocs) dfree(p);
+        for (void* p : host_allocs) hostfree(p);
+    }
 };
 
 // ------------------------------------------------------------------ deltanet (split tensors)
@@ -253,7 +274,7 @@ void Q36GpuForward::Impl::deltanet(int il) {
     
     mv(L.attn_qkv, d_cur, d_qkv, conv_dim);
     
-    if (debug_l32 && il == 32) {
+    if (debug_l32 && il == 32 && !graph_on) {   // graph mode: dsync romperebbe la cattura
         dsync();
         std::vector<float> dbg(conv_dim);
         d2h(dbg.data(), d_qkv, conv_dim * sizeof(float));
@@ -289,6 +310,8 @@ void Q36GpuForward::Impl::full_attn(int il) {
     const LayerDev& L = ld[il];
     const int Dh = h.head_dim, nh = h.n_head, nkv = h.n_head_kv;
     if (pos >= max_ctx) throw std::runtime_error("context over max_ctx");
+    // graph mode: pos letto da device (d_pos), cosi' lo stesso graph vale per ogni posizione.
+    const int* dp = graph_on ? d_pos : nullptr;
     {
         const DevW* ws[3] = {&L.attn_q, &L.attn_k, &L.attn_v};
         float* ys[3] = {d_qf, d_kraw, d_vraw};
@@ -297,14 +320,14 @@ void Q36GpuForward::Impl::full_attn(int il) {
     if (kv_q8) {
         // KV quantizzato Q8 per segment (seg = head_dim+4 byte): kernel q8, cache in kq8/vq8 (device o host pinned).
         Q4_LAUNCH(gk::k_attn_prep_q8, nh + nkv, kSmBlock, (size_t)(2 * Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
-                  d_q, d_gattn, kq8[il], vq8[il], nh, Dh, kvd, h.rope_dim, pos, nullptr, h.rope_base, h.rms_eps, nkv, kv_seg);
+                  d_q, d_gattn, kq8[il], vq8[il], nh, Dh, kvd, h.rope_dim, pos, dp, h.rope_base, h.rms_eps, nkv, kv_seg);
         Q4_LAUNCH(gk::k_attn_part_q8, dim3(nh, attn_ns), kSmBlock, (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float), d_q, kq8[il], vq8[il],
-                  d_pm, d_pl, d_pacc, nh, nkv, Dh, pos, nullptr, attn_ns, 1.0f / sqrtf((float)Dh), kv_seg);
+                  d_pm, d_pl, d_pacc, nh, nkv, Dh, pos, dp, attn_ns, 1.0f / sqrtf((float)Dh), kv_seg);
     } else {
         Q4_LAUNCH(gk::k_attn_prep, nh + nkv, kSmBlock, (size_t)(Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
-                  d_q, d_gattn, kcache[il], vcache[il], nh, Dh, kvd, h.rope_dim, pos, nullptr, h.rope_base, h.rms_eps);
+                  d_q, d_gattn, kcache[il], vcache[il], nh, Dh, kvd, h.rope_dim, pos, dp, h.rope_base, h.rms_eps);
         Q4_LAUNCH(gk::k_attn_part, dim3(nh, attn_ns), kSmBlock, (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float), d_q, kcache[il], vcache[il],
-                  d_pm, d_pl, d_pacc, nh, nkv, Dh, kvd, pos, nullptr, attn_ns, 1.0f / sqrtf((float)Dh));
+                  d_pm, d_pl, d_pacc, nh, nkv, Dh, kvd, pos, dp, attn_ns, 1.0f / sqrtf((float)Dh));
     }
     Q4_LAUNCH(gk::k_attn_comb, nh, kSmBlock, (size_t)(attn_ns + 32) * sizeof(float), d_pm, d_pl, d_pacc, d_gattn, d_att, Dh, attn_ns);
     mv(L.attn_o, d_att, d_blk, E);
@@ -325,7 +348,7 @@ void Q36GpuForward::Impl::moe(int il) {
     // Letti ONLY aqui (on_route null di default): la d2h + dsync e' slow, but e' la only way
     // la q4_experts_cuda produce la list used.q36exp (without quest la list e' all-zero ->
     // all expert in host pinned -> PCIe-bound forward).
-    if (on_route && *on_route) {
+    if (on_route && *on_route && !graph_on) {   // graph mode: on_route gestito in step() (bulk d2h post-graph)
         dsync();
         std::vector<int32_t> hid((size_t)K);
         std::vector<float> hw((size_t)K);
@@ -374,6 +397,46 @@ void Q36GpuForward::Impl::body(bool head) {
     mv(out_w, d_cur, d_logits, h.n_vocab);
     check("lm_head", h.n_layer, d_logits, h.n_vocab);
 }
+
+#ifndef Q4_CUDA_EMU
+// Esegue il token con un CUDA graph (catturato alla prima occorrenza). Port da qwen4 GpuForward::Impl::run_graph.
+// Un graph per variante (head=0 senza testa LM, head=1 con): pos vive su d_pos, quindi lo stesso graph
+// vale per ogni posizione. Niente sync dentro body() (check/dbg_res/on_route gated da !graph_on).
+void Q36GpuForward::Impl::run_graph(bool head) {
+    if (!gstream) ck(cudaStreamCreate(&gstream), "cudaStreamCreate");   // bloccante: ordinato con h2d/d2h di default
+    const size_t bi = head ? 1 : 0;
+    if (gexec.size() <= bi) gexec.resize(bi + 1, nullptr);
+    if (!gexec[bi]) {
+        q4::cur_stream() = gstream;
+        ck(cudaStreamBeginCapture(gstream, cudaStreamCaptureModeThreadLocal), "BeginCapture");
+        try {
+            body(head);
+        } catch (...) {
+            cudaGraph_t gg = nullptr;
+            cudaStreamEndCapture(gstream, &gg);
+            if (gg) cudaGraphDestroy(gg);
+            q4::cur_stream() = nullptr;
+            throw;
+        }
+        cudaGraph_t g = nullptr;
+        const cudaError_t e = cudaStreamEndCapture(gstream, &g);
+        q4::cur_stream() = nullptr;
+        ck(e, "EndCapture");
+        const cudaError_t e2 = cudaGraphInstantiateWithFlags(&gexec[bi], g, 0);
+        cudaGraphDestroy(g);
+        if (e2 != cudaSuccess) {
+            // Niente headroom per il graph exec (daemon concorrenti / VRAM stretta): degrada gracefully.
+            cudaGetLastError();
+            fprintf(stderr, "[gpu q36] Q4_GRAPH: instantiate failed (OOM); fallback direct exec\n");
+            graph_on = false;
+            q4::cur_stream() = nullptr;
+            body(head);
+            return;
+        }
+    }
+    ck(cudaGraphLaunch(gexec[bi], gstream), "GraphLaunch");
+}
+#endif
 
 // ------------------------------------------------------------------ MTP draft block
 const float* Q36GpuForward::Impl::mtp_run(int token, bool want_logits) {
@@ -569,6 +632,11 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct
     const Hparams& h = I.h;
     I.on_route = &on_route;
     I.on_layer = &on_layer;   // senza questo il dump per layer non scattava mai
+    {
+        const char* eg = getenv("Q4_GRAPH");
+        I.graph_on = eg && atoi(eg) != 0;
+        if (I.graph_on) fprintf(stderr, "[gpu q36] Q4_GRAPH=1: CUDA graph per il decode (port da qwen4)\n");
+    }
 #ifndef Q4_CUDA_EMU
     cudaSetDeviceFlags(cudaDeviceMapHost);   // ignorato se il contesto esiste gia': serve per hostalloc_mapped (UVA)
 #endif
@@ -706,6 +774,7 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct
         I.d_sg = I.dalloc_f(1); I.d_logits = I.dalloc_f(h.n_vocab);
         I.d_wts = I.dalloc_f((size_t)NLm * K);
         I.d_ids = (int*)I.dalloc_f((size_t)NLm * K);
+        I.d_pos = (int*)I.dalloc_f(1);   // posizione su device per il graph mode
         I.attn_ns = (max_ctx + gk::kAttnChunk - 1) / gk::kAttnChunk;
         I.d_pm = I.dalloc_f((size_t)h.n_head * I.attn_ns);
         I.d_pl = I.dalloc_f((size_t)h.n_head * I.attn_ns);
@@ -752,7 +821,14 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct
             }
             // margine lasciato libero DOPO gli esperti (contesto, moduli, display); override: Q4_VRAM_MARGIN_MB
             const char* env = getenv("Q4_VRAM_MARGIN_MB");
-            const size_t margin = (size_t)(env ? atoi(env) : 256) << 20;
+            size_t margin = (size_t)(env ? atoi(env) : 256) << 20;
+            // Q4_GRAPH=1: cudaGraphInstantiateWithFlags richiede VRAM extra (graph exec + scratch interno).
+            // Riserva un budget graph se l'utente non ha gia' alzato il margin sopra (come qwen4).
+            if (I.graph_on) {
+                const char* genv = getenv("Q4_GRAPH_MARGIN_MB");
+                const size_t gm = (size_t)(genv ? atoi(genv) : 1024) << 20;
+                if (margin < gm) margin = gm;
+            }
             const size_t avail = f > margin ? f - margin : 0;
             budget = explicit_share ? (share < avail ? share : avail) : avail;
         }
@@ -896,9 +972,23 @@ const float* Q36GpuForward::step(int token, bool want_logits) {
     if (I.pos >= I.max_ctx) throw std::runtime_error("context full");
     dequant_tensor_row(*I.m.tok_embd, token, I.h_emb.data());
     h2d(I.d_emb, I.h_emb.data(), (size_t)I.E * sizeof(float));
-    I.body(want_logits);
+    if (I.graph_on) h2d(I.d_pos, &I.pos, sizeof(int));   // graph mode: pos su device (i kernel attention lo leggono)
+#ifndef Q4_CUDA_EMU
+    if (I.graph_on && !on_layer) I.run_graph(want_logits);
+    else
+#endif
+        I.body(want_logits);
     if (want_logits) {
         d2h(I.h_logits.data(), I.d_logits, (size_t)I.h.n_vocab * sizeof(float));
+    }
+    // graph mode: on_route gestito qui (bulk d2h post-graph), perche' dentro il graph non si puo' syncare.
+    // Il path non-graph resta invariato: on_route e' servito per-layer dentro moe().
+    if (I.graph_on && on_route) {
+        const int K = I.h.n_expert_used;
+        d2h(I.h_ids.data(), I.d_ids, I.h_ids.size() * sizeof(int32_t));
+        d2h(I.h_wts.data(), I.d_wts, I.h_wts.size() * sizeof(float));
+        for (int il = 0; il < I.h.n_layer; ++il)
+            on_route(il, I.h_ids.data() + (size_t)il * K, I.h_wts.data() + (size_t)il * K, K);
     }
     ++I.pos;
     return want_logits ? I.h_logits.data() : nullptr;
