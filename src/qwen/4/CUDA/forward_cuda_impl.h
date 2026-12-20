@@ -155,6 +155,12 @@ struct GpuForward::Impl {
     int *d_sel_pool = nullptr, *d_sel_cells = nullptr;
     int *d_sel_n = nullptr;   // [2]: n_top (from k_idx_topk), n_cells (from k_sel_expand)
     int attn_ns_sparse = 0;   // ns for the sparse path (n_sel ceiling, not max_ctx)
+    // QSA sparse prefill PER-TOKEN (plans/qsa-prefill-per-token-plan.md): query indexer batched
+    // [CS][nh_i*D], score sub-batchata [B][n_pool_cap] (B = budget VRAM / (n_pool_cap*4)),
+    // selection per-token [CS][kSelMax] + [CS]. Allocati lazy nel prefill (serve CS).
+    float *pb_iqraw = nullptr, *pb_iq = nullptr, *pb_iscore = nullptr;
+    int *pb_sel_pool = nullptr, *pb_sel_cells = nullptr, *pb_sel_n = nullptr;
+    int qsa_b = 0;   // sub-batch B del path sparse prefill (0 = non allocato)
     std::vector<float> h_emb, h_ple_emb, h_logits, h_wts;
     std::vector<int32_t> h_ids;
 
