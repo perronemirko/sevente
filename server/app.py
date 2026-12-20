@@ -1024,7 +1024,9 @@ def _m_end(chars, tokens, prefill_ms, decode_ms, finish, f=None):
             "tokens": tokens, "prefill_ms": prefill_ms, "decode_ms": decode_ms,
             "tps": tokens / (decode_ms / 1000) if decode_ms > 0 and tokens else None,
             "prompt_chars": chars, "prompt_tokens": pt, "prompt_exact": exact,
-            "pf_tps": pt / (prefill_ms / 1000) if prefill_ms > 0 else None, "finish": finish})
+            "pf_tps": pt / (prefill_ms / 1000) if prefill_ms > 0 else None, "finish": finish,
+            "ctx": pt + tokens, "ek": f.get("experts_k"), "el": f.get("layers"), "en": f.get("experts_total"),
+            "eu": f.get("experts_uniq"), "et": f.get("experts_tokens")})
         t = _MET["tot"]
         t["requests"] += 1
         t["tokens"] += tokens
@@ -1094,7 +1096,12 @@ def _met_snapshot():
         "tokens": {"in": T["in"], "out": T["tokens"], "cin": T["cin"], "cout": T["cout"],
                    "exact": T["requests"] > 0 and T["inexact"] == 0},
         "cost_hist": [[r["in"], r["cin"], r["out"], r["cout"]] for r in R],
-        "recent": [{"tps": r["tps"], "prefill_ms": r["prefill_ms"], "tokens": r["tokens"]} for r in R[-30:]],
+        "recent": [{"tps": r["tps"], "prefill_ms": r["prefill_ms"], "tokens": r["tokens"],
+                    "ctx": r.get("ctx"), "pt": r.get("prompt_tokens")} for r in R[-30:]],
+        "ctx": {"total": _CTX, "used": last.get("ctx"), "prompt": last.get("prompt_tokens"), "out": last.get("tokens"),
+                "exact": last.get("prompt_exact", False)},
+        "experts": next(({"k": r["ek"], "layers": r.get("el"), "total": r.get("en"), "uniq": r.get("eu"), "tokens": r.get("et")}
+                         for r in reversed(R) if r.get("ek")), None),
     }
 
 
@@ -1186,13 +1193,15 @@ async def ws_logs(ws: WebSocket):
 
 
 @app.get("/logs", response_class=HTMLResponse)
-def logs_page():
-    return _page("logs.html")
+def logs_page(request: Request):
+    # nell'iframe (?embed=1) la pagina da sola, altrimenti l'app con la scheda gia' aperta: /logs funziona anche aprendolo direttamente
+    return _page("logs.html" if "embed" in request.query_params else "index.html")
 
 
 @app.get("/dashboard", response_class=HTMLResponse)
-def dashboard():
-    return _page("dashboard.html")
+def dashboard(request: Request):
+    # nell'iframe (?embed=1) la pagina da sola, altrimenti l'app con la scheda gia' aperta: /dashboard funziona anche aprendolo direttamente
+    return _page("dashboard.html" if "embed" in request.query_params else "index.html")
 
 
 @app.get("/health")

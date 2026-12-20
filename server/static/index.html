@@ -267,6 +267,15 @@ body.noside .side{display:none}
 .msg.err .rp{white-space:pre-wrap}
 .msg.err .ft{opacity:1}
 
+.vp{position:absolute;left:0;top:0;width:100%;height:100%;max-width:100%;max-height:100%}
+.vp.sz{border:1px solid var(--line);border-radius:0 0 14px 0;box-shadow:0 10px 40px -20px #000;overflow:hidden}
+.vp iframe{position:absolute;inset:0;width:100%;height:100%;border:0;background:var(--bg)}
+.vh{position:absolute;right:0;bottom:0;z-index:3;width:24px;height:24px;cursor:nwse-resize;touch-action:none;background:linear-gradient(135deg,transparent 52%,var(--dim) 52%,var(--dim) 58%,transparent 58%,transparent 70%,var(--dim) 70%,var(--dim) 76%,transparent 76%);opacity:.7}
+.vh:hover{opacity:1}
+.vr{position:absolute;right:30px;bottom:6px;z-index:3;padding:4px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--dim);font-size:12px}
+.vr:hover{color:var(--ink);border-color:var(--dim)}
+.vdrag iframe{pointer-events:none}
+.vdrag{user-select:none;cursor:nwse-resize}
 .ci{padding:0}
 .ci .op{display:block;width:100%;padding:8px 10px;border:0;border-radius:10px;background:none;text-align:left;color:inherit;font:inherit}
 .ci .rn{display:block;width:calc(100% - 8px);margin:5px 4px;padding:6px 9px;border:1px solid var(--acc);border-radius:8px;background:var(--bg);font-size:14px}
@@ -390,6 +399,7 @@ if(!(cfg.effort in EFF))cfg.effort="high";
 const saveCfg=()=>store.set(CK,cfg);
 
 /* STATO */
+let curView="chat";
 let chat=null;                  // {id,title,pinned,effort,mcp,...}; null finche' non serve: si crea al primo invio o allegato
 let chats=[],activeIds=new Set(),query="",listSeq=0,loadSeq=0,renaming=false;
 let run=null;                   // risposta in corso di questa chat: {id,ws,n,cur,ended}
@@ -650,8 +660,10 @@ function setChat(c){
   renderMcpCount();
   try{
     const u=new URL(location.href);
-    if(c)u.searchParams.set("c",c.id);else u.searchParams.delete("c");
-    history.replaceState(null,"",u.pathname+u.search+u.hash);
+    if(curView==="chat"){
+      if(c)u.searchParams.set("c",c.id);else u.searchParams.delete("c");
+      history.replaceState(null,"",u.pathname+u.search);
+    }
   }catch{}
   if(c)store.set(CUR,c.id);else store.del(CUR);
   renderList();
@@ -1360,6 +1372,44 @@ hwConnect();
 /* SCHEDE: la chat non viene mai scaricata. Dashboard e log stanno in iframe sovrapposti, creati al primo uso e
    poi tenuti vivi: cambiando scheda la risposta in corso continua e lo stato delle altre schede resta com'e'. */
 const views={dashboard:$("v-dashboard"),logs:$("v-logs")};
+/* Dimensione di dashboard e log: si trascina l'angolo in basso a destra, la misura resta salvata in questo browser. */
+const VS="q4chat:vsize",MINW=320,MINH=240;
+const vsizes=()=>{const o=store.get(VS,{});return o&&typeof o==="object"&&!Array.isArray(o)?o:{}};
+function panel2(n,host){
+  const vp=document.createElement("div");
+  vp.className="vp";
+  vp.innerHTML='<iframe></iframe><button class="vr" type="button" title="Torna a schermo intero" hidden>Schermo intero</button><div class="vh" role="separator" aria-label="Trascina per ridimensionare" title="Trascina per ridimensionare, doppio clic per schermo intero"></div>';
+  vp.querySelector("iframe").title=host.getAttribute("aria-label");
+  host.append(vp);
+  const vr=vp.querySelector(".vr"),vh=vp.querySelector(".vh");
+  const apply=(w,h)=>{
+    if(!w||!h){vp.style.width=vp.style.height="";vp.classList.remove("sz");vr.hidden=true;return}
+    vp.style.width=Math.max(MINW,w)+"px";vp.style.height=Math.max(MINH,h)+"px";vp.classList.add("sz");vr.hidden=false;
+  };
+  const save=(w,h)=>{const o=vsizes();if(w&&h)o[n]={w,h};else delete o[n];store.set(VS,o)};
+  const sv=vsizes()[n];
+  if(sv&&sv.w>0&&sv.h>0)apply(sv.w,sv.h);
+  const full=()=>{apply(0,0);save(0,0)};
+  vr.onclick=full;vh.ondblclick=full;
+  vh.addEventListener("pointerdown",e=>{
+    e.preventDefault();
+    const w0=vp.offsetWidth,h0=vp.offsetHeight,x0=e.clientX,y0=e.clientY;
+    vh.setPointerCapture(e.pointerId);
+    document.body.classList.add("vdrag");
+    const mv=ev=>{
+      const w=Math.min(host.clientWidth,Math.max(MINW,w0+ev.clientX-x0)),h=Math.min(host.clientHeight,Math.max(MINH,h0+ev.clientY-y0));
+      // se si arriva ai bordi della scheda, torna a schermo intero
+      apply(w,h);
+    };
+    const up=()=>{
+      vh.removeEventListener("pointermove",mv);vh.removeEventListener("pointerup",up);vh.removeEventListener("pointercancel",up);
+      document.body.classList.remove("vdrag");
+      if(vp.classList.contains("sz"))save(vp.offsetWidth,vp.offsetHeight);
+    };
+    vh.addEventListener("pointermove",mv);vh.addEventListener("pointerup",up);vh.addEventListener("pointercancel",up);
+  });
+  return vp;
+}
 const railLinks={chat:$("rc"),dashboard:$("rh"),logs:$("rl")};
 function show(v){
   if(v!=="chat"&&!(v in views))v="chat";
@@ -1367,8 +1417,7 @@ function show(v){
     const el=views[n];
     if(n===v){
       const src=hwBase()+"/"+n+"?embed=1";
-      let f=el.firstElementChild;
-      if(!f){f=document.createElement("iframe");f.title=el.getAttribute("aria-label");el.append(f)}
+      const f=(el.firstElementChild||panel2(n,el)).querySelector("iframe");
       if(f.dataset.src!==src){f.dataset.src=src;f.src=src}
     }
     el.hidden=n!==v;
@@ -1378,7 +1427,11 @@ function show(v){
     if(n===v)railLinks[n].setAttribute("aria-current","page");else railLinks[n].removeAttribute("aria-current");
   }
   toggle(false);toggleMcp(false);closeSide();
-  try{history.replaceState(null,"",v==="chat"?location.pathname+location.search:"#"+v)}catch{}
+  curView=v;
+  try{
+    const root=location.pathname.replace(/\/(logs|dashboard)\/?$/,"/");
+    history.replaceState(null,"",v==="chat"?root+(chat?"?c="+encodeURIComponent(chat.id):""):root+v);
+  }catch{}
   if(v==="chat"){follow();if(matchMedia("(hover:hover)").matches)inEl.focus()}
 }
 document.querySelectorAll(".rail a[data-v],#hw").forEach(a=>a.addEventListener("click",e=>{
@@ -1386,7 +1439,9 @@ document.querySelectorAll(".rail a[data-v],#hw").forEach(a=>a.addEventListener("
   e.preventDefault();
   show(a.dataset.v||"dashboard");
 }));
-addEventListener("hashchange",()=>show(location.hash.slice(1)));
+const urlView=()=>{const m=location.pathname.match(/\/(logs|dashboard)\/?$/);return m?m[1]:location.hash.slice(1)};
+addEventListener("hashchange",()=>show(urlView()));
+addEventListener("popstate",()=>show(urlView()));
 document.addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"){e.preventDefault();newChat()}});
 
 /* AVVIO */
@@ -1406,7 +1461,7 @@ async function importLegacy(){
 }
 (async()=>{
   setBusy(false);
-  $("eff").value=cfg.effort;renderMcpCount();show(location.hash.slice(1));
+  $("eff").value=cfg.effort;renderMcpCount();show(urlView());
   try{caps=await api("/api/capabilities")}catch(e){offline=true;warn()}
   const imported=offline?null:await importLegacy();
   await loadList();
