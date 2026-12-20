@@ -138,6 +138,12 @@ if(Q4_CUDA)
   target_compile_definitions(test_q36_prefill PRIVATE Q4_GPU_FULL)
   target_link_libraries(test_q36_prefill q4gpu)
 
+  # Parity gate del QSA sparse prefill PER-TOKEN (plans/qsa-prefill-per-token-plan.md F4):
+  # sparse per-token vs dense batched vs oracle CPU. chunk > kSelMax attiva il path sparse.
+  add_executable(test_qsa_prefill tests/test_qsa_prefill.cpp)
+  target_compile_definitions(test_qsa_prefill PRIVATE Q4_GPU_FULL)
+  target_link_libraries(test_qsa_prefill q4gpu)
+
   # Direct cross-check of the qwen3.6 GPU matvec path (k_matvec -> row_dot) vs CPU matvec
   # on REAL tensors at real K (2048). Isolates the GPU-specific dequant/reduction bug.
   add_executable(test_row_dot_q36 tests/test_row_dot_q36.cu)
