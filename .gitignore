@@ -3,6 +3,7 @@ build/
 build_cuda/
 build_check/
 build*/
+q4_data/
 # stray compiled binaries at repo root
 gguf_check
 test_dequant
