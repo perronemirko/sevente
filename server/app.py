@@ -1368,12 +1368,58 @@ def _attach_text(files):
     return "\n\n".join(out)
 
 
-def _db_to_oai(chat_id, system):
+def _data_url(row):
+    # immagine -> data URL per i modelli esterni che la vedono; troppo grande = esclusa
+    path = _store.file_path(row["id"])
+    if os.path.getsize(path) > 15 * 1048576:
+        return None
+    with open(path, "rb") as fh:
+        return "data:%s;base64,%s" % (row["mime"], base64.b64encode(fh.read()).decode())
+
+
+def _native_parts(files):
+    # Per un modello esterno con visione: testo dei file + immagini vere (i video come fotogrammi in ordine).
+    notes, imgs = [], []
+    for f in files or []:
+        row = _store.get_file(f.get("id", ""))
+        if not row:
+            continue
+        if row["kind"] == "text":
+            t = _attach_text([f])
+            if t:
+                notes.append(t)
+        elif row["kind"] == "image":
+            u = _data_url(row)
+            if u:
+                imgs.append(u)
+                notes.append("[Immagine «%s» allegata]" % row["name"])
+            else:
+                notes.append("[Immagine «%s» troppo grande (oltre 15 MB), non inviata]" % row["name"])
+        elif row["kind"] == "video":
+            us = [u for u in (_data_url(fr) for fr in _store.frames_of(row["id"])) if u]
+            if us:
+                imgs += us
+                notes.append("[Video «%s»: seguono %d fotogrammi in ordine temporale]" % (row["name"], len(us)))
+            else:
+                notes.append("[Video «%s» allegato, ma non è stato possibile estrarne i fotogrammi]" % row["name"])
+    return "\n\n".join(notes), imgs
+
+
+def _db_to_oai(chat_id, system, native=False):
     # Messaggi del database -> formato OpenAI per _chat_to_prompt. Il testo grezzo salvato ("_raw") riproduce byte per
     # byte quanto generato, cosi' il daemon riusa la cache anche dopo un riavvio del server.
     msgs = [{"role": "system", "content": system}] if system else []
     for m in _store.messages(chat_id):
         if m["role"] == "user":
+            if native and m["files"]:
+                note, imgs = _native_parts(m["files"])
+                txt = (m["content"] + "\n\n" + note).strip() if note else m["content"]
+                if imgs:
+                    msgs.append({"role": "user", "content": [{"type": "text", "text": txt or " "}] +
+                                 [{"type": "image_url", "image_url": {"url": u}} for u in imgs]})
+                else:
+                    msgs.append({"role": "user", "content": txt})
+                continue
             note = _attach_text(m["files"])
             msgs.append({"role": "user", "content": (m["content"] + "\n\n" + note).strip() if note else m["content"]})
         elif m["role"] == "assistant":
@@ -1382,14 +1428,95 @@ def _db_to_oai(chat_id, system):
                 o["tool_calls"] = m["tool_calls"]
             msgs.append(o)
         elif m["role"] == "tool":
-            msgs.append({"role": "tool", "content": m["content"]})
+            msgs.append({"role": "tool", "content": m["content"], "tool_call_id": m.get("tool_call_id") or ""})
     return msgs
 
 
 # ---------------------------------------------------------------- generazione
-async def _gen_round(run, prompt, mt, temp, stops, extra, tools):
+async def _remote_stream(msgs, up, mt, temp, stops, extra, tools, eff):
+    # Modello esterno compatibile OpenAI: stessi chunk SSE del motore locale, cosi' _gen_round non cambia.
+    body = {"model": up.get("model") or "default", "messages": msgs, "stream": True, "temperature": temp,
+            "stream_options": {"include_usage": True}}
+    if mt and mt < _CTX:
+        body["max_tokens"] = mt
+    if stops:
+        body["stop"] = stops
+    if tools:
+        body["tools"] = tools
+    if eff in ("low", "high", "xhigh"):
+        body["reasoning_effort"] = "high" if eff == "xhigh" else eff
+    for k in ("top_p", "frequency_penalty", "presence_penalty", "seed"):
+        if extra.get(k) is not None:
+            body[k] = extra[k]
+    h = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+    if up.get("key"):
+        h["Authorization"] = "Bearer " + up["key"]
+    url = up["url"].rstrip("/")
+    url = url if url.endswith("/chat/completions") else url + "/chat/completions"
+    resp = None
+    try:
+        req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=h, method="POST")
+        try:
+            resp = await run_in_threadpool(urllib.request.urlopen, req, None, 600)
+        except urllib.error.HTTPError as e:
+            raise RuntimeError("Modello esterno: HTTP %d %s" % (e.code, e.read(400).decode("utf-8", "replace")))
+        calls = {}
+        usage = None
+        fin = None
+        it = iter(resp)
+        while True:
+            ln = await run_in_threadpool(next, it, None)
+            if ln is None:
+                break
+            ln = ln.decode("utf-8", "replace").strip()
+            if not ln.startswith("data:"):
+                continue
+            d = ln[5:].strip()
+            if d == "[DONE]":
+                break
+            try:
+                j = json.loads(d)
+            except ValueError:
+                continue
+            if j.get("error"):
+                raise RuntimeError("Modello esterno: %s" % (j["error"].get("message") if isinstance(j["error"], dict) else j["error"]))
+            if j.get("usage"):
+                usage = j["usage"]
+            for ch in j.get("choices") or []:
+                dl = ch.get("delta") or {}
+                r = dl.get("reasoning_content") or dl.get("reasoning")
+                if r:
+                    yield _sse({"choices": [{"index": 0, "delta": {"reasoning_content": r}}]})
+                if dl.get("content"):
+                    yield _sse({"choices": [{"index": 0, "delta": {"content": dl["content"]}}]})
+                for f in dl.get("tool_calls") or []:
+                    c = calls.setdefault(f.get("index", 0), {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                    if f.get("id"):
+                        c["id"] = f["id"]
+                    fn = f.get("function") or {}
+                    c["function"]["name"] += fn.get("name") or ""
+                    c["function"]["arguments"] += fn.get("arguments") or ""
+                if ch.get("finish_reason"):
+                    fin = ch["finish_reason"]
+        if calls:
+            tc = [dict(c, id=c["id"] or "call_" + uuid.uuid4().hex[:8]) for _, c in sorted(calls.items())]
+            yield _sse({"choices": [{"index": 0, "delta": {"tool_calls": tc}}]})
+            fin = "tool_calls"
+        yield _sse({"choices": [{"index": 0, "delta": {}, "finish_reason": fin or "stop"}]})
+        u = usage or {}
+        yield _sse({"choices": [], "usage": {"completion_tokens": u.get("completion_tokens", 0), "prefill_ms": 0, "decode_ms": 0}})
+    except Exception as e:
+        yield _sse({"error": {"message": str(e)}})
+    finally:
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+
+async def _gen_round(run, agen):
     acc = {"r": "", "c": "", "calls": [], "usage": None, "finish": None, "err": None}
-    agen = _stream(prompt, mt, temp, stops, extra, tools)
     try:
         async for chunk in agen:
             if run.cancelled:
@@ -1458,7 +1585,7 @@ async def _exec_tool(run, chat_id, tc, mcp_map):
     run.emit(t="tool", id=cid, name=name, ok=ok, denied=denied, s=text)
 
 
-async def _run_job(run, chat_id, opts, effort, mcp_names, system):
+async def _run_job(run, chat_id, opts, effort, mcp_names, system, upstream=None):
     _CHAT_CTX.set(chat_id)
     finish = "stop"
     try:
@@ -1475,13 +1602,17 @@ async def _run_job(run, chat_id, opts, effort, mcp_names, system):
         rounds = 0
         while True:
             has_files = any(m["files"] for m in _store.messages(chat_id) if m["role"] == "user")
-            if has_files and _VISION_URL:
+            if has_files and _VISION_URL and not upstream:
                 run.emit(t="status", s="Descrivo gli allegati…")
-            msgs = await run_in_threadpool(_db_to_oai, chat_id, system)
-            prompt = _chat_to_prompt(msgs, tools, eff)
+            msgs = await run_in_threadpool(_db_to_oai, chat_id, system, bool(upstream))
             run.emit(t="start")
             t0 = time.time()
-            acc = await _gen_round(run, prompt, mt, temp, stops, extra, tools)
+            if upstream:
+                oai = [{k: v for k, v in m.items() if k != "_raw"} for m in msgs]
+                acc = await _gen_round(run, _remote_stream(oai, upstream, mt, temp, stops, extra, tools, eff))
+            else:
+                prompt = _chat_to_prompt(msgs, tools, eff)
+                acc = await _gen_round(run, _stream(prompt, mt, temp, stops, extra, tools))
             if acc["err"]:
                 run.emit(t="error", s=acc["err"])
                 run.status = "error"
@@ -1493,7 +1624,7 @@ async def _run_job(run, chat_id, opts, effort, mcp_names, system):
             if not content.strip() and not acc["calls"]:
                 finish = "cancelled" if run.cancelled else "empty"
                 break
-            raw = _RAW.get((acc["c"].strip(), _render_calls(acc["calls"])))
+            raw = None if upstream else _RAW.get((acc["c"].strip(), _render_calls(acc["calls"])))
             mid = _store.add_message(chat_id, "assistant", content, raw=raw, tool_calls=acc["calls"] or None, stats=stats)
             run.emit(t="msg", id=mid, stats=stats, calls=acc["calls"])
             if run.cancelled:
@@ -1621,7 +1752,10 @@ async def api_send(cid: str, request: Request):
     _RUNS[run.id] = run
     _ACTIVE[cid] = run.id
     opts = b.get("opts") if isinstance(b.get("opts"), dict) else {}
-    run.task = asyncio.create_task(_run_job(run, cid, opts, eff, mcp_names, str(b.get("system") or "").strip()))
+    u = b.get("upstream") if isinstance(b.get("upstream"), dict) else {}
+    up = {"url": str(u.get("url") or "").strip(), "key": str(u.get("key") or "").strip(), "model": str(u.get("model") or "").strip()} \
+        if str(u.get("url") or "").strip().lower().startswith(("http://", "https://")) else None
+    run.task = asyncio.create_task(_run_job(run, cid, opts, eff, mcp_names, str(b.get("system") or "").strip(), up))
     return {"run": run.id, "base": run.base, "chat": _store.get_chat(cid)}
 
 
