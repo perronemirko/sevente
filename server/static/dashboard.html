@@ -86,6 +86,12 @@ header{position:relative}
 #cfg input{width:110px;padding:6px 9px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:inherit}
 #cfg p{margin:10px 0 0;color:var(--dim);font-size:12.5px}
 .s5{grid-column:span 5}.s7{grid-column:span 7}
+.seg{display:inline-flex}
+.seg button{margin-left:-1px;padding:5px 11px;border:1px solid var(--line);border-radius:0;background:var(--panel);color:var(--ink);font:inherit;font-size:13px;cursor:pointer}
+.seg button:first-child{margin:0;border-radius:10px 0 0 10px}.seg button:last-child{border-radius:0 10px 10px 0}
+.seg button:hover{background:var(--raise)}.seg button[aria-pressed=true]{position:relative;color:var(--a);border-color:var(--a)}
+#cfg label.ck{justify-content:flex-start;gap:10px}
+#cfg input[type=checkbox]{width:auto}
 .big{font-size:34px;font-weight:650;letter-spacing:-.02em;line-height:1.1}
 .tk{width:100%;border-collapse:collapse;font-size:13px}
 .tk th{padding:0 0 6px;color:var(--dim);font-weight:500;text-align:right}
@@ -124,6 +130,7 @@ header{position:relative}
     <span class="sub" id="gname"></span>
     <span class="sp"></span>
     <select id="gsel" hidden aria-label="Scheda video"></select>
+    <div class="seg" id="rg" role="group" aria-label="Intervallo dei grafici"></div>
     <span class="pill" id="st" role="status"><i></i><span>In attesa dei dati</span></span>
     <button class="ib" id="bset" type="button" title="Impostazioni" aria-label="Impostazioni" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9m4 0h3M4 17h3m4 0h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></button>
     <section id="cfg" hidden aria-label="Impostazioni della dashboard">
@@ -132,18 +139,21 @@ header{position:relative}
         <p>Serve a calcolare il costo della potenza assorbita dalla GPU.</p>
       </fieldset>
       <fieldset><legend>Prezzo dei token, in € per milione</legend>
-        <label>Input<input data-k="pin" type="text" inputmode="decimal" placeholder="es. 0,50" autocomplete="off" spellcheck="false"></label>
+        <label>Input<input id="pin" data-k="pin" type="text" inputmode="decimal" placeholder="es. 0,50" autocomplete="off" spellcheck="false"></label>
         <label>Output<input data-k="pout" type="text" inputmode="decimal" placeholder="es. 1,50" autocomplete="off" spellcheck="false"></label>
-        <label>Cache input<input data-k="pcin" type="text" inputmode="decimal" placeholder="es. 0,05" autocomplete="off" spellcheck="false"></label>
-        <label>Cache output<input data-k="pcout" type="text" inputmode="decimal" placeholder="es. 0,05" autocomplete="off" spellcheck="false"></label>
-        <p>Input: token del prompt letti da zero. Cache input: token del prompt riusati dalla cache. Output: token generati. Cache output: risposte del modello già in cache.</p>
+        <label>Scrittura in cache<input data-k="pcw" type="text" inputmode="decimal" placeholder="es. 0,625" autocomplete="off" spellcheck="false"></label>
+        <label>Lettura dalla cache<input data-k="pcr" type="text" inputmode="decimal" placeholder="es. 0,05" autocomplete="off" spellcheck="false"></label>
+        <label class="ck"><input data-k="cwn" type="checkbox">Conta i token nuovi come scrittura in cache</label>
+        <button class="lnk" id="mult" type="button">Calcola cache dal prezzo input (scrittura 1,25×, lettura 0,1×)</button>
+        <p>Come nel listino Claude: la scrittura si paga la prima volta che un contenuto va in cache, la lettura quando una richiesta lo recupera. Qui la lettura sono i token del prefisso già nella cache del motore. Il listino indica per la lettura da 0,025× a 0,1× del prezzo input, a seconda del modello.</p>
       </fieldset>
       <fieldset><legend>Aspetto</legend>
         <label>Tema<select data-q4="theme"></select></label>
         <p>Il tema è condiviso con la chat e con i log.</p>
       </fieldset>
       <button class="rs" type="button">Ripristina predefiniti</button>
-      <p>Le impostazioni restano salvate in questo browser.</p>
+      <button class="rs" id="rz" type="button">Azzera contatori di energia e token</button>
+      <p>Le impostazioni restano salvate in questo browser. I contatori sono salvati sul server.</p>
     </section>
   </header>
   <p class="warn" id="warn" hidden></p>
@@ -166,6 +176,12 @@ const dcfg=store.get();
 const num=k=>{const v=parseFloat(String(dcfg[k]??"").replace(",","."));return Number.isFinite(v)&&v>=0?v:null};
 const getPrice=()=>num("price");
 if(Number.isInteger(dcfg.gpu)&&dcfg.gpu>=0)sel=dcfg.gpu;
+// Le vecchie voci "cache input/output" diventano "lettura dalla cache" come nel listino.
+if(dcfg.pcin!=null&&dcfg.pcr==null){dcfg.pcr=dcfg.pcin}
+delete dcfg.pcin;delete dcfg.pcout;
+const RANGES=[[90,"Live"],[900,"15 min"],[3600,"1 ora"],[86400,"24 ore"]];
+let rangeSec=RANGES.some(r=>r[0]===dcfg.range)?dcfg.range:90;
+const rlabel=v=>v===90?"ultimi 90 secondi":v===900?"ultimi 15 minuti":v===3600?"l'ultima ora":"le ultime 24 ore";
 
 // Tutte le schede sono generate qui, nell'ordine in cui compaiono, per non ripetere il markup.
 const KV=(p,rows,cl="")=>`<dl class="kv ${cl}">${rows.map((l,i)=>`<div><dt>${l}</dt><dd id="${p}${i}">–</dd></div>`).join("")}</dl>`;
@@ -180,25 +196,25 @@ $("grid").innerHTML=[
   gauge("tp","Token al secondo"),
   `<section class="c"><h2>Generazione</h2>${KV("k",["Ultima risposta","Media","Migliore","Peggiore","Richieste","Token generati"])}</section>`,
   `<section class="c s6"><h2>Prefill <span class="pill" id="pfs">–</span></h2>${KV("p",["Ultimo prefill","Prefill medio","Più veloce","Più lento","Quota del tempo totale","Token del prompt","Velocità effettiva","Caratteri del prompt"],"two")}<p class="note" id="pfn" style="text-align:left"></p></section>`,
-  `<section class="c s8"><h2>Token al secondo, ultimi 90 secondi <small id="tsc"></small></h2>${chart("tser","Storico dei token al secondo")}${leg([["--a","Adesso","tl0"],["--w","Media","tl1"]])}</section>`,
+  `<section class="c s8"><h2><span>Token al secondo, <span class="rng">ultimi 90 secondi</span></span> <small id="tsc"></small></h2>${chart("tser","Storico dei token al secondo")}${leg([["--a","Adesso","tl0"],["--w","Media","tl1"]])}</section>`,
   `<section class="c s4"><h2>Prefill per richiesta <small id="pbn"></small></h2><div class="cores" id="pb"></div></section>`,
   `<section class="c s5"><h2>Costo dei token <small id="tkn"></small></h2>
-    <div class="big" id="tkt">–</div><p class="note" id="tks" style="text-align:left;margin:4px 0 12px">Dall'avvio del server</p>
-    <table class="tk"><thead><tr><th></th><th>Token</th><th>€ / 1M</th><th>Costo</th></tr></thead><tbody>${["Input","Output","Cache input","Cache output"].map((t,i)=>`<tr><td>${t}</td><td id="tk${i}n">–</td><td id="tk${i}p">–</td><td id="tk${i}c">–</td></tr>`).join("")}</tbody></table>
+    <div class="big" id="tkt">–</div><p class="note" id="tks" style="text-align:left;margin:4px 0 12px">Totale registrato, anche dopo i riavvii</p>
+    <table class="tk"><thead><tr><th></th><th>Token</th><th>€ / 1M</th><th>Costo</th></tr></thead><tbody>${["Input","Output","Scrittura in cache","Lettura dalla cache"].map((t,i)=>`<tr><td>${t}</td><td id="tk${i}n">–</td><td id="tk${i}p">–</td><td id="tk${i}c">–</td></tr>`).join("")}</tbody></table>
     <p class="note" id="tkx" style="text-align:left"></p></section>`,
   `<section class="c s7"><h2>Costo cumulato, da 0 alla richiesta più recente <small id="tcs"></small></h2>${chart("tcser","Costo cumulato dei token")}${leg([["--a","Totale","tc0"],["--w","Ultima richiesta","tc1"],["--b","Media a richiesta","tc2"]])}</section>`,
   gauge("gl","Carico GPU"),gauge("gt","Temperatura GPU"),gauge("cu","Carico CPU"),ring("vr","Memoria video"),
   `<section class="c s6"><h2>Potenza assorbita <button class="lnk" id="pwp" type="button"></button></h2>
-    <div class="two"><div>${arc("gp")}<p class="note" id="gpn"></p></div>${KV("e",["Costo all'ora","Stima al giorno","Stima al mese","Energia dall'avvio","Costo dall'avvio"])}</div>
-    <div class="sh"><span>Andamento, ultimi 90 secondi</span><small id="wsc"></small></div>${chart("wser","Storico della potenza assorbita",1)}
+    <div class="two"><div>${arc("gp")}<p class="note" id="gpn"></p></div>${KV("e",["Costo all'ora","Stima al giorno","Stima al mese","Energia totale","Costo totale"])}</div>
+    <div class="sh"><span>Andamento, <span class="rng">ultimi 90 secondi</span></span><small id="wsc"></small></div>${chart("wser","Storico della potenza assorbita",1)}
     ${leg([["--a","Adesso","lw0"],["--w","Media","lw1"],["--b","Costo orario","lw2"]])}
     <p class="note" id="en" style="text-align:left"></p></section>`,
   `<section class="c s6" id="pc"><h2>Banda PCIe <span class="pill" id="lk">–</span></h2>
     ${bar("rx","Verso la GPU")}${bar("tx","Dalla GPU")}
-    <div class="sh"><span>Andamento, ultimi 90 secondi</span><small id="psc"></small></div>${chart("pser","Storico della banda PCIe",1)}
+    <div class="sh"><span>Andamento, <span class="rng">ultimi 90 secondi</span></span><small id="psc"></small></div>${chart("pser","Storico della banda PCIe",1)}
     ${leg([["--a","Verso la GPU","lp0"],["--b","Dalla GPU","lp1"]])}
     <p class="note" id="pn" style="text-align:left"></p></section>`,
-  `<section class="c s6"><h2>Andamento, ultimi 90 secondi <small>scala da 0 a 100, in % e °C</small></h2>${chart("ser","Storico di carico e temperatura")}${leg([["--a","Carico GPU","lg0"],["--b","Carico CPU","lg1"],["--w","Temperatura GPU","lg2"]])}</section>`,
+  `<section class="c s6"><h2><span>Andamento, <span class="rng">ultimi 90 secondi</span></span> <small>scala da 0 a 100, in % e °C</small></h2>${chart("ser","Storico di carico e temperatura")}${leg([["--a","Carico GPU","lg0"],["--b","Carico CPU","lg1"],["--w","Temperatura GPU","lg2"]])}</section>`,
   `<section class="c"><h2>Thread della CPU <small id="cn"></small></h2><div class="cores" id="co"></div></section>`,
   ring("rm","Memoria di sistema")
 ].join("");
@@ -240,7 +256,7 @@ function draw(s){
   $("lk").textContent=P.gen?"Gen "+P.gen+" ×"+P.width:"–";
   $("pn").textContent=mx?"Banda teorica di "+mx.toFixed(1)+" GB/s per direzione. La linea chiara segna il picco da quando hai aperto la pagina."+(P.gen<P.gen_max||P.width<P.width_max?" A riposo il link può scendere sotto il massimo (Gen "+P.gen_max+" ×"+P.width_max+").":""):"Dati PCIe non disponibili.";
 
-  for(const[k,v]of[["g",G.util],["c",C.util],["t",G.temp]]){const a=H[k];a.push(nz(v)?v:0);if(a.length>N)a.shift()}
+  if(rangeSec===90)for(const[k,v]of[["g",G.util],["c",C.util],["t",G.temp]]){const a=H[k];a.push(nz(v)?v:0);if(a.length>N)a.shift()}
   $("ser").innerHTML=[["g","--a"],["c","--b"],["t","--w"]].map(([k,c])=>{
     const a=H[k],x0=(N-a.length)*300/(N-1),p=a.map((v,i)=>(x0+i*300/(N-1)).toFixed(1)+","+(100-Math.min(100,v))).join(" ");
     return `<polygon points="${p} 300,100 ${x0.toFixed(1)},100" style="fill:var(${c})"/><polyline points="${p}" style="stroke:var(${c})"/>`}).join("");
@@ -264,7 +280,7 @@ function line(a,c,mx,dash){
 }
 const NICE=[0.1,0.25,0.5,1,2,4,8,16,32,64,128];
 const eur=v=>nz(v)?v.toLocaleString("it-IT",{style:"currency",currency:"EUR",minimumFractionDigits:2,maximumFractionDigits:v<1?3:2}):"–";
-function hist(k,v){const a=H[k];a.push(nz(v)?v:0);if(a.length>N)a.shift()}
+function hist(k,v){if(rangeSec!==90)return;const a=H[k];a.push(nz(v)?v:0);if(a.length>N)a.shift()}
 function drawPcie(P){
   hist("rx",P.rx_gbs);hist("tx",P.tx_gbs);
   const m=Math.max(...H.rx,...H.tx,.05),top=NICE.find(x=>m<=x)||Math.ceil(m);
@@ -275,17 +291,20 @@ function drawPcie(P){
 function drawPower(G){
   hist("w",G.power_w);
   const m=Math.max(...H.w,G.power_limit_w||0,1),top=G.power_limit_w?Math.ceil(m/50)*50:nm(m);
-  const avg=H.w.reduce((x,y)=>x+y,0)/H.w.length;
+  const avg=H.w.length?H.w.reduce((x,y)=>x+y,0)/H.w.length:0;
   $("wsc").textContent="scala da 0 a "+top+" W";
   $("wser").innerHTML=line(H.w,"--a",top)+line(H.w.map(()=>avg),"--w",top,"4 3");
   $("lw0").textContent=nz(G.power_w)?Math.round(G.power_w)+" W":"–";
   $("lw1").textContent=Math.round(avg)+" W";
 }
-// Costo dell'energia: potenza attuale per il prezzo del kWh, piu' l'energia contata dal server dall'avvio.
+// Costo dell'energia: potenza attuale per il prezzo del kWh, piu' l'energia contata dal server (salvata nel database).
+// Con RAPL disponibile si somma anche la CPU; altrimenti conta solo la GPU.
 function drawCost(s){
-  const G=(s.gpus||[])[sel]||{},price=getPrice(),pw=G.power_w;
-  const ekwh=nz(G.energy_wh)?G.energy_wh/1000:null;
-  const h=nz(pw)&&price!=null?pw/1000*price:null;
+  const G=(s.gpus||[])[sel]||{},price=getPrice(),R=s.rapl;
+  const wh=(nz(G.energy_wh)?G.energy_wh:0)+(R&&nz(R.energy_wh)?R.energy_wh:0);
+  const ekwh=nz(G.energy_wh)||R?wh/1000:null;
+  const pw=nz(G.power_w)?G.power_w+(R&&nz(R.power_w)?R.power_w:0):null;
+  const h=pw!=null&&price!=null?pw/1000*price:null;
   [eur(h),eur(h!=null?h*24:null),eur(h!=null?h*24*30:null),
    ekwh!=null?ekwh.toLocaleString("it-IT",{minimumFractionDigits:3,maximumFractionDigits:3})+" kWh":"–",
    eur(ekwh!=null&&price!=null?ekwh*price:null)].forEach((v,i)=>{$("e"+i).textContent=v});
@@ -293,11 +312,13 @@ function drawCost(s){
   $("pwp").textContent=price!=null?price.toLocaleString("it-IT",{minimumFractionDigits:2,maximumFractionDigits:4})+" €/kWh":"Imposta il prezzo";
   const since=nz(s.since)?new Date(s.since*1000).toLocaleString("it-IT",{dateStyle:"short",timeStyle:"short"}):"";
   $("en").textContent=price==null?"Inserisci il costo del kWh nelle impostazioni (icona in alto a destra) per calcolare i costi."
-    :"Le stime moltiplicano la potenza attuale per 24 ore e per 30 giorni. Conta solo la GPU"+(since?", con i consumi misurati dall'avvio del server ("+since+")":"")+".";
+    :"Le stime moltiplicano la potenza attuale per 24 ore e per 30 giorni. "+(R?"Conta GPU e CPU (RAPL).":"Conta solo la GPU: la CPU non è misurabile (RAPL non disponibile o senza permessi).")+(since?" Energia totale misurata dal "+since+".":"");
 }
 const eurp=v=>nz(v)?v.toLocaleString("it-IT",{style:"currency",currency:"EUR",minimumFractionDigits:2,maximumFractionDigits:v>=1?2:v>=.01?4:6}):"–";
-// Quattro categorie di token con il loro prezzo (€ per milione): [campo del server, chiave delle impostazioni].
-const TK=[["in","pin"],["out","pout"],["cin","pcin"],["cout","pcout"]];
+// Come nel listino Claude: input, output, scrittura in cache, lettura dalla cache. Lettura = prefisso gia' nella cache del
+// motore (prompt e risposta precedenti). Con "conta i token nuovi come scrittura" i token nuovi del prompt vanno in scrittura.
+const TK=[["in","pin"],["out","pout"],["cw","pcw"],["cr","pcr"]];
+const split=(ni,cin,out,cout)=>({in:dcfg.cwn?0:ni,out,cw:dcfg.cwn?ni:0,cr:(cin||0)+(cout||0)});
 const spread=(a,c,mx)=>{
   if(a.length<2)return"";
   const p=a.map((v,i)=>(i*300/(a.length-1)).toFixed(1)+","+(100-Math.min(100,v/mx*100)).toFixed(1)).join(" ");
@@ -305,9 +326,10 @@ const spread=(a,c,mx)=>{
 };
 function drawTokens(s){
   const g=s.gen||{},T=g.tokens||{},reqs=(g.total||{}).requests||0,ex=T.exact||!reqs?"":"~";
+  const V=split(T.in||0,T.cin,T.out||0,T.cout);
   let tot=0,n=0,anyp=false;
   TK.forEach(([k,p],i)=>{
-    const c=nz(T[k])?T[k]:0,pr=num(p);
+    const c=nz(V[k])?V[k]:0,pr=num(p);
     if(pr!=null)anyp=true;
     const cost=pr!=null?c*pr/1e6:null;
     if(cost!=null)tot+=cost;
@@ -320,10 +342,10 @@ function drawTokens(s){
   $("tkn").textContent="da 0 a "+fn(n)+" token";
   $("tkx").textContent=!anyp?"Imposta i prezzi per milione di token nelle impostazioni (icona in alto a destra)."
     :reqs&&!T.exact?"Il motore non comunica ancora i token del prompt e della cache: l'input è stimato dai caratteri (~) e la cache vale 0. Ricompila q4_serve per misure esatte."
-    :"Cache input e cache output sono i token riusati dalla cache invece di essere rielaborati.";
+    :"La lettura dalla cache sono i token del prefisso già elaborati e riusati, invece di essere rielaborati.";
   // curva cumulata, richiesta dopo richiesta, a partire da 0
-  const Pr={in:num("pin")||0,out:num("pout")||0,cin:num("pcin")||0,cout:num("pcout")||0},cum=[0],costs=[];
-  for(const r of g.cost_hist||[]){const c=(r[0]*Pr.in+r[1]*Pr.cin+r[2]*Pr.out+r[3]*Pr.cout)/1e6;costs.push(c);cum.push(cum[cum.length-1]+c)}
+  const Pr={in:num("pin")||0,out:num("pout")||0,cw:num("pcw")||0,cr:num("pcr")||0},cum=[0],costs=[];
+  for(const r of g.cost_hist||[]){const q=split(r[0],r[1],r[2],r[3]);const c=(q.in*Pr.in+q.out*Pr.out+q.cw*Pr.cw+q.cr*Pr.cr)/1e6;costs.push(c);cum.push(cum[cum.length-1]+c)}
   const top=Math.max(cum[cum.length-1],1e-9),last=costs.length?costs[costs.length-1]:null;
   $("tcser").innerHTML=anyp?spread(cum,"--a",top):"";
   $("tcs").textContent=anyp&&costs.length?"ultime "+costs.length+" richieste, scala da 0 a "+eurp(cum[cum.length-1]):"";
@@ -343,8 +365,7 @@ function drawGen(s){
   $("pfn").textContent=!tot.requests?"Il prefill è il tempo che il motore impiega a leggere il prompt prima del primo token."
     :F.exact?"La velocità effettiva include la parte di prompt già in cache."
     :"Il motore non comunica i token del prompt: il numero è stimato dai caratteri (~). La velocità effettiva include la parte di prompt già in cache, quindi sale quando il prefill viene riusato.";
-  H.s.push(cur??0);H.m.push(T.avg||0);
-  if(H.s.length>N){H.s.shift();H.m.shift()}
+  if(rangeSec===90){H.s.push(cur??0);H.m.push(T.avg||0);if(H.s.length>N){H.s.shift();H.m.shift()}}
   const top=nm(Math.max(...H.s,...H.m,1));
   $("tsc").textContent="scala da 0 a "+top+" tok/s";
   $("tser").innerHTML=line(H.s,"--a",top)+line(H.m,"--w",top,"4 3");
@@ -388,15 +409,50 @@ $("gsel").onchange=e=>{sel=+e.target.value;dcfg.gpu=sel;store.set(dcfg);H.g.leng
 // Impostazioni: il prezzo del kWh si salva a ogni modifica e aggiorna subito i costi.
 const panel=$("cfg"),bset=$("bset");
 const toggle=v=>{panel.hidden=!v;bset.setAttribute("aria-expanded",v)};
-const fill=()=>panel.querySelectorAll("[data-k]").forEach(e=>{e.value=dcfg[e.dataset.k]??""});
+const fill=()=>panel.querySelectorAll("[data-k]").forEach(e=>{if(e.type==="checkbox")e.checked=!!dcfg[e.dataset.k];else e.value=dcfg[e.dataset.k]??""});
 const redraw=()=>{if(lastS){drawCost(lastS);drawTokens(lastS)}};
 fill();
-panel.addEventListener("input",e=>{const k=e.target.dataset.k;if(!k)return;dcfg[k]=e.target.value;store.set(dcfg);redraw()});
-panel.querySelector(".rs").onclick=()=>{for(const k of["price","pin","pout","pcin","pcout"])delete dcfg[k];store.set(dcfg);fill();redraw()};
+panel.addEventListener("input",e=>{const k=e.target.dataset.k;if(!k)return;dcfg[k]=e.target.type==="checkbox"?e.target.checked:e.target.value;store.set(dcfg);redraw()});
+panel.querySelector(".rs").onclick=()=>{for(const k of["price","pin","pout","pcw","pcr","cwn"])delete dcfg[k];store.set(dcfg);fill();redraw()};
+const it=v=>String(Math.round(v*1e6)/1e6).replace(".",",");
+$("mult").onclick=()=>{const p=num("pin");if(p==null){$("pin")?.focus();return}dcfg.pcw=it(p*1.25);dcfg.pcr=it(p*.1);store.set(dcfg);fill();redraw()};
+$("rz").onclick=async()=>{
+  if(!confirm("Azzerare i contatori di energia e di token salvati sul server?"))return;
+  try{await fetch("/api/counters/reset",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({energy:true,tokens:true})})}catch{}
+};
 bset.onclick=()=>toggle(panel.hidden);
 $("pwp").onclick=()=>{toggle(true);$("price").focus()};
 document.addEventListener("pointerdown",e=>{if(!panel.hidden&&!e.target.closest("#cfg,#bset,#pwp"))toggle(false)});
 document.addEventListener("keydown",e=>{if(e.key==="Escape"&&!panel.hidden){toggle(false);bset.focus()}});
+// Intervallo dei grafici: "Live" usa i campioni in arrivo dal WebSocket; gli altri leggono lo storico salvato dal server.
+let hTimer=0;
+function setLabels(){document.querySelectorAll(".rng").forEach(e=>{e.textContent=rlabel(rangeSec)})}
+async function loadHist(){
+  if(sel!==0)return;                       // il server campiona la GPU 0
+  try{
+    const r=await fetch("/api/history?seconds="+rangeSec+"&points="+N,{cache:"no-store"});
+    if(!r.ok)return;
+    const h=await r.json(),map={g:"gu",c:"cu",t:"gt",w:"pw",rx:"rx",tx:"tx",s:"tps"};
+    for(const k in map){
+      let a=h[map[k]]||[];const i=a.findIndex(nz);
+      H[k]=i<0?[]:a.slice(i).map(v=>nz(v)?v:0);
+    }
+    const nzs=H.s.filter(v=>v>0),avg=nzs.length?nzs.reduce((x,y)=>x+y,0)/nzs.length:0;
+    H.m=H.s.map(()=>avg);
+    if(lastS&&rangeSec!==90)draw(lastS);
+  }catch{}
+}
+function setRange(v){
+  rangeSec=v;dcfg.range=v;store.set(dcfg);
+  $("rg").querySelectorAll("button").forEach(b=>b.setAttribute("aria-pressed",+b.dataset.v===v));
+  setLabels();clearInterval(hTimer);hTimer=0;
+  for(const k in H)H[k]=[];
+  loadHist();
+  if(v!==90)hTimer=setInterval(loadHist,5000);
+}
+$("rg").innerHTML=RANGES.map(([v,l])=>`<button type="button" data-v="${v}" aria-pressed="false">${l}</button>`).join("");
+$("rg").onclick=e=>{const b=e.target.closest("button");if(b)setRange(+b.dataset.v)};
+setRange(rangeSec);
 connect();
 </script>
 </body>
