@@ -1459,7 +1459,33 @@ async def _remote_stream(msgs, up, mt, temp, stops, extra, tools, eff):
         try:
             resp = await run_in_threadpool(urllib.request.urlopen, req, None, 600)
         except urllib.error.HTTPError as e:
-            raise RuntimeError("Modello esterno: HTTP %d %s" % (e.code, e.read(400).decode("utf-8", "replace")))
+            if e.code in (400, 404, 422) and "stream_options" in body:
+                # alcuni server non conoscono stream_options: riprovo senza
+                del body["stream_options"]
+                req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=h, method="POST")
+                try:
+                    resp = await run_in_threadpool(urllib.request.urlopen, req, None, 600)
+                except urllib.error.HTTPError as e2:
+                    raise RuntimeError("Modello esterno (%s): HTTP %d %s" % (url, e2.code, e2.read(400).decode("utf-8", "replace")))
+            else:
+                raise RuntimeError("Modello esterno (%s): HTTP %d %s" % (url, e.code, e.read(400).decode("utf-8", "replace")))
+        if resp.headers.get_content_type() != "text/event-stream":
+            # il server non fa streaming: risposta unica
+            j = json.loads(await run_in_threadpool(resp.read))
+            ch = (j.get("choices") or [{}])[0]
+            ms = ch.get("message") or {}
+            r = ms.get("reasoning_content") or ms.get("reasoning")
+            if r:
+                yield _sse({"choices": [{"index": 0, "delta": {"reasoning_content": r}}]})
+            if ms.get("content"):
+                yield _sse({"choices": [{"index": 0, "delta": {"content": ms["content"]}}]})
+            tcs = [dict(t, id=t.get("id") or "call_" + uuid.uuid4().hex[:8]) for t in ms.get("tool_calls") or []]
+            if tcs:
+                yield _sse({"choices": [{"index": 0, "delta": {"tool_calls": tcs}}]})
+            yield _sse({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if tcs else "stop"}]})
+            u = j.get("usage") or {}
+            yield _sse({"choices": [], "usage": {"completion_tokens": u.get("completion_tokens", 0), "prefill_ms": 0, "decode_ms": 0}})
+            return
         calls = {}
         usage = None
         fin = None
