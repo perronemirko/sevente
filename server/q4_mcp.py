@@ -22,7 +22,9 @@ MAX_RESULT = 20000          # caratteri del risultato di un tool che finiscono n
 
 
 class McpError(Exception):
-    pass
+    def __init__(self, msg="", code=None):
+        super().__init__(msg)
+        self.code = code
 
 
 class _Client:
@@ -150,7 +152,7 @@ class HttpClient(_Client):
         try:
             r = urllib.request.urlopen(req, timeout=timeout)
         except urllib.error.HTTPError as e:
-            raise McpError("HTTP %d da %s" % (e.code, self.cfg["url"]))
+            raise McpError("HTTP %d da %s" % (e.code, self.cfg["url"]), e.code)
         except (urllib.error.URLError, OSError) as e:
             raise McpError("connessione non riuscita: %s" % getattr(e, "reason", e))
         with r:
@@ -178,7 +180,33 @@ class HttpClient(_Client):
             except ValueError:
                 raise McpError("risposta non valida dal server MCP")
 
+    def _reinit(self):
+        # Sessione scaduta sul server (timeout di inattivita'): se ne apre una nuova, come prevede il protocollo MCP.
+        self.sid = None
+        self.ver = None
+        res = self._rpc("initialize", {"protocolVersion": PROTO, "capabilities": {},
+                                       "clientInfo": {"name": "sevente", "version": "1.0"}}, 30)
+        self.ver = res.get("protocolVersion") or PROTO
+        self._post({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}, 15)
+
+    def _rpc(self, method, params, timeout):
+        m = self._post({"jsonrpc": "2.0", "id": self._next(), "method": method, "params": params}, timeout)
+        if m is None:
+            raise McpError("nessuna risposta per " + method)
+        if "error" in m:
+            raise McpError(str((m["error"] or {}).get("message", m["error"])))
+        return m.get("result") or {}
+
     def request(self, method, params, timeout):
+        try:
+            return self._request(method, params, timeout)
+        except McpError as e:
+            if e.code == 404 and self.sid and method != "initialize":
+                self._reinit()
+                return self._request(method, params, timeout)
+            raise
+
+    def _request(self, method, params, timeout):
         m = self._post({"jsonrpc": "2.0", "id": self._next(), "method": method, "params": params}, timeout)
         if m is None:
             raise McpError("nessuna risposta per " + method)
