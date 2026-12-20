@@ -251,6 +251,11 @@ body.noside .side{display:none}
 .sv .st{width:8px;height:8px;border-radius:50%;background:var(--dim)}.sv .st.on{background:var(--acc)}.sv .st.bad{background:var(--err)}
 .sv .sp{flex:1}
 .sv .tl{margin-top:6px;color:var(--dim);font:12px/1.5 var(--mono)}
+.sv details.tl{margin-top:6px}
+.sv .tl summary{cursor:pointer;color:var(--dim);font:12px var(--mono)}
+.sv .ta{display:flex;gap:6px;margin:6px 0}
+.sv .tt{display:flex;align-items:center;gap:8px;padding:2px 0;font:12.5px var(--mono);cursor:pointer}
+.sv .tt span{overflow-wrap:anywhere}
 .sv .er{margin-top:6px;color:var(--err);font-size:12.5px}
 .sv button,#mcp .add button{padding:4px 10px;border:1px solid var(--line);border-radius:8px;background:none;color:var(--dim);font-size:12.5px}
 .sv button:hover,#mcp .add button:hover{color:var(--ink);border-color:var(--dim)}
@@ -376,9 +381,10 @@ const store={
   set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){console.warn("Salvataggio non riuscito",e)}},
   del(k){try{localStorage.removeItem(k)}catch{}}
 };
-const DEF={url:"",sys:"",temp:"0",max:"4096",top_p:"",top_k:"",min_p:"",seed:"",fp:"",pp:"",rp:"",stop:"",json:false,tools:"",ext_url:"",ext_key:"",ext_model:"",effort:"high",mcp:[]};
+const DEF={url:"",sys:"",temp:"0",max:"4096",top_p:"",top_k:"",min_p:"",seed:"",fp:"",pp:"",rp:"",stop:"",json:false,tools:"",ext_url:"",ext_key:"",ext_model:"",effort:"high",mcp:[],mcp_off:{}};
 const cfg=Object.assign({},DEF,store.get(CK,{}));
 if(!Array.isArray(cfg.mcp))cfg.mcp=[];
+if(!cfg.mcp_off||typeof cfg.mcp_off!=="object"||Array.isArray(cfg.mcp_off))cfg.mcp_off={};
 const EFF={off:"spento",low:"basso",high:"alto",xhigh:"molto alto"};
 if(!(cfg.effort in EFF))cfg.effort="high";
 const saveCfg=()=>store.set(CK,cfg);
@@ -959,7 +965,7 @@ async function post(body,restore){
   setBusy(true);
   try{
     await ensureChat();
-    const r=await api(`/api/chats/${chat.id}/send`,{method:"POST",json:Object.assign({effort:$("eff").value,mcp:[...mcpOn],opts:opts(),system:String(cfg.sys||"").trim(),upstream:{url:cfg.ext_url,key:cfg.ext_key,model:cfg.ext_model}},body)});
+    const r=await api(`/api/chats/${chat.id}/send`,{method:"POST",json:Object.assign({effort:$("eff").value,mcp:[...mcpOn],opts:opts(),system:String(cfg.sys||"").trim(),upstream:{url:cfg.ext_url,key:cfg.ext_key,model:cfg.ext_model},mcp_off:cfg.mcp_off},body)});
     chat=r.chat;activeIds.add(chat.id);
     return r;
   }catch(e){
@@ -1200,7 +1206,7 @@ function renderMcp(keep){
       `<div class="r" style="margin-top:6px"><label title="Esegue gli strumenti di questo server senza chiedere ogni volta"><input type="checkbox" data-m="auto"${s.auto?" checked":""}> Sempre consenti</label><span class="sp"></span>`+
       `<button type="button" data-m="conn">${s.connected?"Aggiorna":"Connetti"}</button>${s.kind==="http"&&s.src==="ui"?'<button type="button" data-m="rm">Rimuovi</button>':""}</div>`+
       (s.error?`<div class="er">${esc(s.error)}</div>`:"")+
-      (s.connected?`<div class="tl">${s.tools.length?esc(tl):"Nessuno strumento esposto"}</div>`:"")+`</div>`;
+      (s.connected?(s.tools.length?`<details class="tl"><summary>Strumenti: ${s.tools.length-(cfg.mcp_off[s.name]||[]).filter(x=>s.tools.some(t=>t.name===x)).length} attivi su ${s.tools.length}</summary><div class="ta"><button type="button" data-m="tall">Tutti</button><button type="button" data-m="tnone">Nessuno</button></div>${s.tools.map(t=>`<label class="tt" title="${esc(t.description||"")}"><input type="checkbox" data-m="tool" data-t="${esc(t.name)}"${(cfg.mcp_off[s.name]||[]).includes(t.name)?"":" checked"}> <span>${esc(t.name)}</span></label>`).join("")}</details>`:'<div class="tl">Nessuno strumento esposto</div>'):"")+`</div>`;
   }
   h+='<form class="add" autocomplete="off"><b>Aggiungi un server HTTP</b><input name="name" placeholder="Nome (lettere e numeri)" required maxlength="40"><input name="url" type="url" placeholder="https://esempio.it/mcp" required><input name="token" type="password" placeholder="Token Bearer (facoltativo)" autocomplete="new-password"><button type="submit">Aggiungi</button><p>I server che avviano programmi (stdio) si definiscono solo nel file mcp.json sul server, non da qui.</p></form>';
   const y=mcpPop.scrollTop,form=keep?mcpPop.querySelector("form"):null,vals=form?[...form.elements].map(x=>x.value):null;
@@ -1218,6 +1224,13 @@ mcpPop.addEventListener("change",async e=>{
     cfg.mcp=[...mcpOn];saveCfg();
     if(chat)try{await api("/api/chats/"+chat.id,{method:"PATCH",json:{mcp:cfg.mcp}})}catch{}
     if(e.target.checked){try{const r=await api(`/api/mcp/${encodeURIComponent(n)}/connect`,{method:"POST"});if(!r.ok)toast(r.error||"Connessione non riuscita","err")}catch(er){toast(er.message,"err")}loadMcp()}
+  }else if(k==="tool"){
+    const off=new Set(cfg.mcp_off[n]||[]),t=e.target.dataset.t;
+    if(e.target.checked)off.delete(t);else off.add(t);
+    if(off.size)cfg.mcp_off[n]=[...off];else delete cfg.mcp_off[n];
+    saveCfg();
+    const d=e.target.closest("details"),srv=mcpSrv.find(x=>x.name===n);
+    if(d&&srv)d.querySelector("summary").textContent=`Strumenti: ${srv.tools.length-off.size} attivi su ${srv.tools.length}`;
   }else if(k==="auto"){
     try{await api(`/api/mcp/${encodeURIComponent(n)}/auto`,{method:"POST",json:{auto:e.target.checked}})}catch(er){toast(er.message,"err")}
     loadMcp();
@@ -1227,6 +1240,17 @@ mcpPop.addEventListener("click",async e=>{
   const b=e.target.closest("button[data-m]");
   if(!b)return;
   const n=b.closest(".sv").dataset.n;
+  if(b.dataset.m==="tall"||b.dataset.m==="tnone"){
+    const srv=mcpSrv.find(x=>x.name===n);
+    if(srv){
+      if(b.dataset.m==="tall")delete cfg.mcp_off[n];else cfg.mcp_off[n]=srv.tools.map(t=>t.name);
+      saveCfg();
+      const d=b.closest("details");
+      d.querySelectorAll('input[data-m=tool]').forEach(i=>i.checked=b.dataset.m==="tall");
+      d.querySelector("summary").textContent=`Strumenti: ${b.dataset.m==="tall"?srv.tools.length:0} attivi su ${srv.tools.length}`;
+    }
+    return;
+  }
   b.disabled=true;
   try{
     if(b.dataset.m==="conn"){const r=await api(`/api/mcp/${encodeURIComponent(n)}/connect`,{method:"POST"});if(!r.ok)toast(r.error||"Connessione non riuscita","err")}
@@ -1297,7 +1321,7 @@ panel.addEventListener("input",e=>{
   cfg[k]=e.target.type==="checkbox"?e.target.checked:e.target.value;
   saveCfg();
 });
-panel.querySelector(".rs").onclick=()=>{Object.assign(cfg,DEF,{mcp:cfg.mcp,effort:cfg.effort});saveCfg();fill()};
+panel.querySelector(".rs").onclick=()=>{Object.assign(cfg,DEF,{mcp:cfg.mcp,effort:cfg.effort,mcp_off:cfg.mcp_off});saveCfg();fill()};
 
 /* HARDWARE: pillola in alto, apre /dashboard */
 const hw=$("hw");

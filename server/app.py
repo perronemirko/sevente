@@ -1611,7 +1611,7 @@ async def _exec_tool(run, chat_id, tc, mcp_map):
     run.emit(t="tool", id=cid, name=name, ok=ok, denied=denied, s=text)
 
 
-async def _run_job(run, chat_id, opts, effort, mcp_names, system, upstream=None):
+async def _run_job(run, chat_id, opts, effort, mcp_names, system, upstream=None, mcp_off=None):
     _CHAT_CTX.set(chat_id)
     finish = "stop"
     try:
@@ -1619,6 +1619,9 @@ async def _run_job(run, chat_id, opts, effort, mcp_names, system, upstream=None)
         mcp_tools, mcp_map = ([], {})
         if mcp_names:
             mcp_tools, mcp_map = await run_in_threadpool(_MCPM.tools, mcp_names)
+            if mcp_off:                    # strumenti che l'utente ha escluso dall'elenco del server
+                mcp_map = {k: v for k, v in mcp_map.items() if v[1] not in (mcp_off.get(v[0]) or [])}
+                mcp_tools = [t for t in mcp_tools if t["function"]["name"] in mcp_map]
             missing = [n for n in mcp_names if n not in {v[0] for v in mcp_map.values()}]
             if missing:
                 run.emit(t="note", s="Server MCP non raggiungibili: " + ", ".join(missing))
@@ -1778,10 +1781,12 @@ async def api_send(cid: str, request: Request):
     _RUNS[run.id] = run
     _ACTIVE[cid] = run.id
     opts = b.get("opts") if isinstance(b.get("opts"), dict) else {}
+    off = {str(k): [str(x) for x in v] for k, v in (b.get("mcp_off") or {}).items() if isinstance(v, list)} \
+        if isinstance(b.get("mcp_off"), dict) else {}
     u = b.get("upstream") if isinstance(b.get("upstream"), dict) else {}
     up = {"url": str(u.get("url") or "").strip(), "key": str(u.get("key") or "").strip(), "model": str(u.get("model") or "").strip()} \
         if str(u.get("url") or "").strip().lower().startswith(("http://", "https://")) else None
-    run.task = asyncio.create_task(_run_job(run, cid, opts, eff, mcp_names, str(b.get("system") or "").strip(), up))
+    run.task = asyncio.create_task(_run_job(run, cid, opts, eff, mcp_names, str(b.get("system") or "").strip(), up, off))
     return {"run": run.id, "base": run.base, "chat": _store.get_chat(cid)}
 
 
