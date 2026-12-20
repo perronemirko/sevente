@@ -1897,8 +1897,15 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
                         Q4_LAUNCH(gk::k_idx_pool, p1 - p0 + 1, kSmBlock, (size_t)(2 * D + 32) * sizeof(float),
                                   I.idx_raw[il], L.ikn, I.idx_pool[il], p0, h.rope_base, h.rms_eps, D, h.rope_dim, kp, nullptr);
                 }
-                // Sparse attention gate: quando pos+T > kSelMax, il dense scan e' piu' lavoro del necessario.
-                const bool sparse_on = I.qsa_on && I.idx_kpool > 0 && I.idx_top_k > 0 && I.pos + T > gk::kSelMax;
+                // Sparse attention prefill DISATTIVATO (fix loop): il path batched qui sotto usa UNA sola
+                // selection (query dell'ultimo token, pos+T-1) per tutti i T token del chunk. I token
+                // non-ultimi attendono quindi alle celle rilevanti per l'ultimo token e spesso a nessuna
+                // delle proprie -> hidden state e KV cache corrotti -> generazione degenere/ripetitiva (loop).
+                // La selection corretta e' per-token (vedi ref/qwen4exp.cpp: pool_mask[n_pool, n_tokens]);
+                // finche' non e' implementata si usa il dense scan (bit-identico all'oracle). La cache
+                // indexer (idx_raw/idx_pool) viene comunque popolata sopra, cosi' la QSA per-token del
+                // decode resta corretta.
+                const bool sparse_on = false;
                 if (I.kv_q8) {
                     // KV quantizzato Q8 per segment: k_attn_prep_q8_b quantizza e scrive kq8/vq8; attention letta by
                     // flash (tile, tensor-core optional) o k_attn_pf_q8 (online softmax).

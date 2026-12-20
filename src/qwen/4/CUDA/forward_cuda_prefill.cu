@@ -469,9 +469,15 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                         Q4_LAUNCH(gk::k_idx_pool, p1 - p0 + 1, kSmBlock, (size_t)(2 * D + 32) * sizeof(float),
                                   I.idx_raw[il], L.ikn, I.idx_pool[il], p0, h.rope_base, h.rms_eps, D, h.rope_dim, kp, nullptr);
                 }
-                // Sparse attention gate: quando pos+T > kSelMax, il dense scan e' piu' lavoro del necessario.
-                // Lae lae token del chunk sopra kSelMax: usa sparse attention (stessi sel_cell per tutti i T token).
-                const bool sparse_on = I.qsa_on && I.idx_kpool > 0 && I.idx_top_k > 0 && I.pos + T > gk::kSelMax;
+                // Sparse attention prefill DISATTIVATO (fix loop): il path batched qui sotto usa UNA sola
+                // selection (query dell'ultimo token, pos+T-1) per tutti i T token del chunk. I token
+                // non-ultimi attendono quindi alle celle rilevanti per l'ultimo token e spesso a nessuna
+                // delle proprie -> hidden state e KV cache corrotti -> generazione degenere/ripetitiva (loop).
+                // La selection corretta e' per-token (vedi ref/qwen4exp.cpp: pool_mask[n_pool, n_tokens]);
+                // finche' non e' implementata si usa il dense scan (bit-identico all'oracle, come a 677a439).
+                // La cache indexer (idx_raw/idx_pool) viene comunque popolata sopra, cosi' la QSA per-token
+                // del decode resta corretta.
+                const bool sparse_on = false;
                 // Attention parallela sui token: 1) K/V (e query/gate) di tutti i T token in cache con un lancio, 2) attention
                 // causale di tutti i token con un lancio (token t -> posizione I.pos + t, vede le chiavi [0..I.pos+t]).
                 // Un blocco = (kv-head, token): le G teste GQA condividono la lettura della cache. Niente split-K/scratch per token.
