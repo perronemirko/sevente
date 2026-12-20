@@ -376,7 +376,7 @@ const store={
   set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){console.warn("Salvataggio non riuscito",e)}},
   del(k){try{localStorage.removeItem(k)}catch{}}
 };
-const DEF={url:"",sys:"",temp:"0",max:"4096",top_p:"",top_k:"",min_p:"",seed:"",fp:"",pp:"",rp:"",stop:"",json:false,tools:"",effort:"high",mcp:[]};
+const DEF={url:"",sys:"",temp:"0",max:"4096",top_p:"",top_k:"",min_p:"",seed:"",fp:"",pp:"",rp:"",stop:"",json:false,tools:"",ext_url:"",ext_key:"",ext_model:"",effort:"high",mcp:[]};
 const cfg=Object.assign({},DEF,store.get(CK,{}));
 if(!Array.isArray(cfg.mcp))cfg.mcp=[];
 const EFF={off:"spento",low:"basso",high:"alto",xhigh:"molto alto"};
@@ -801,7 +801,7 @@ function setBusy(v){
 function warn(){
   const a=[];
   if(offline)a.push("Server non raggiungibile: le conversazioni non possono essere caricate né salvate.");
-  if(!caps.vision&&pending.some(p=>p.kind==="image"||p.kind==="video"))a.push("Il motore legge solo testo: immagini e video vengono allegati ma il modello non li vedrà. Per descriverli in automatico, sul server serve un modello di visione (variabile Q4_VISION_URL).");
+  if(!caps.vision&&!String(cfg.ext_url||"").trim()&&pending.some(p=>p.kind==="image"||p.kind==="video"))a.push("Il motore legge solo testo: immagini e video vengono allegati ma il modello non li vedrà. Per descriverli in automatico, sul server serve un modello di visione (variabile Q4_VISION_URL).");
   const w=$("pw");
   w.hidden=!a.length;w.textContent=a.join(" ");
 }
@@ -959,7 +959,7 @@ async function post(body,restore){
   setBusy(true);
   try{
     await ensureChat();
-    const r=await api(`/api/chats/${chat.id}/send`,{method:"POST",json:Object.assign({effort:$("eff").value,mcp:[...mcpOn],opts:opts(),system:String(cfg.sys||"").trim()},body)});
+    const r=await api(`/api/chats/${chat.id}/send`,{method:"POST",json:Object.assign({effort:$("eff").value,mcp:[...mcpOn],opts:opts(),system:String(cfg.sys||"").trim(),upstream:{url:cfg.ext_url,key:cfg.ext_key,model:cfg.ext_model}},body)});
     chat=r.chat;activeIds.add(chat.id);
     return r;
   }catch(e){
@@ -1134,7 +1134,7 @@ async function up(f,p){
       p.pct=pc;const n=performance.now();if(n-t0>120){t0=n;renderPending()}
     });
     p.id=j.id;p.pct=null;
-    if(p.kind==="video"&&caps.vision){
+    if(p.kind==="video"&&(caps.vision||String(cfg.ext_url||"").trim())){
       // Il motore e' solo testo: i fotogrammi vengono descritti dal modello di visione configurato sul server.
       const tot=6;
       try{
@@ -1274,6 +1274,7 @@ document.addEventListener("keydown",e=>{
 });
 const F=[
   ["Connessione",[["url","text","URL base","vuoto = questo server"]]],
+  ["Modello esterno (facoltativo)",[["ext_url","text","URL OpenAI","vuoto = motore locale q4"],["ext_key","password","Chiave API","solo in questo browser"],["ext_model","text","Modello","es. gpt-4o"]]],
   ["Campionamento",[["temp","number","Temperatura","0"],["top_p","number","Top P"],["top_k","number","Top K"],["min_p","number","Min P"],["seed","number","Seed"]]],
   ["Penalità",[["fp","number","Penalità di frequenza"],["pp","number","Penalità di presenza"],["rp","number","Penalità di ripetizione"]]],
   ["Output",[["max","number","Token massimi (0 = illimitati)","4096"],["stop","area","Sequenze di stop, una per riga (\\n per l'a capo)"],["json","check","Risposta in JSON"]]],
