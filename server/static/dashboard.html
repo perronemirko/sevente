@@ -380,6 +380,9 @@ function drawCtx(s){
     w("ex",[fn(X.k),fn(X.layers),fn(X.total),nz(X.uniq)?X.uniq.toFixed(1).replace(".",","):"–",nz(X.uniq)&&X.total?(X.uniq/X.total*100).toFixed(0)+"%":"–",fn(X.tokens)]);
     $("exn").textContent=X.total?X.k+" su "+X.total:"";
     $("exq").textContent="Ogni token attiva "+X.k+" esperti in ognuno dei "+fn(X.layers)+" layer. «Diversi usati» conta, nell'ultima risposta, quanti esperti distinti sono stati toccati in media per layer.";
+  }else if(X){
+    w("ex",["–",fn(X.layers),fn(X.total),"–","–","–"]);$("exn").textContent=X.total?X.total+" per layer":"";
+    $("exq").textContent="Il motore comunica layer ed esperti totali ma non il routing per token: in decodifica l'hook on_route non viene chiamato (modalità graph, fused o MTP?). Controlla nel log la riga [experts].";
   }else{
     w("ex",["–","–","–","–","–","–"]);$("exn").textContent="";
     $("exq").textContent="Il motore non comunica ancora il routing degli esperti (serve la nuova versione di q4_serve.cpp, e un modello MoE).";

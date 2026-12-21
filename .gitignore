@@ -10,6 +10,8 @@ test_dequant
 test_model
 run_cpu
 test_forward
+q4_serve
+q4_experts
 # generated diff/patch artifacts
 *.patch
 # model blobs / fixtures (fetched or generated, not source)

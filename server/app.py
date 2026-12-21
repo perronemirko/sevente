@@ -57,6 +57,7 @@ import atexit
 import base64
 import urllib.request
 import contextvars
+import html
 import json
 import time
 import uuid
@@ -95,6 +96,7 @@ else:
 # dalla cronologia, quindi il prefisso si romperebbe a ogni turno: qui ricordiamo il testo grezzo generato e lo reinseriamo.
 # Costo: il ragionamento resta nel contesto (con Q4_CTX piccolo conviene Q4_KEEP_THINK=0).
 _KEEP_THINK = os.environ.get("Q4_KEEP_THINK", "1") == "1"
+_CHAT_TEMPLATE = os.environ.get("Q4_TEMPLATE", "qwen").strip().lower()   # "qwen" (default) o "llama" (to=self/commentary/tool/user)
 _RAW = OrderedDict()          # (contenuto, tool_calls) -> turno assistant ESATTO come generato (stessi token del daemon)
 _EXPERT_LIST = os.environ.get("Q4_EXPERT_LIST", "")
 _EXPERT_VRAM_PCT = os.environ.get("Q4_EXPERT_VRAM_PCT", "")
@@ -445,6 +447,161 @@ _FN_RE = re.compile(r"(?:<tool_call>\s*)?<function=([^>\n]+)>(.*?)</function>(?:
 _PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.DOTALL)
 _MARKS = ("<tool_call>", "<function=")
 
+# --- Formato Llama (template Jinja: < |start|>assistant to=self/commentary/tool/user< |message|>...< |eom|>/< |eot|>, tool call in <atem:function_calls>) ---
+# The model emits the markers with or without inner spaces (<|message|> vs < |message|>): accept both.
+_LLAMA_SP = r"\s*\|\s*"
+_LLAMA_HDR_RE = re.compile(r"(?:<%sstart%s>assistant\s*)?to=([^\s<]+)\s*<%smessage%s>" % (_LLAMA_SP, _LLAMA_SP, _LLAMA_SP, _LLAMA_SP))
+_LLAMA_END_RE = re.compile(r"<%seom%s>|<%seot%s>" % (_LLAMA_SP, _LLAMA_SP, _LLAMA_SP, _LLAMA_SP))
+_LLAMA_START_RE = re.compile(r"<%sstart%s>" % (_LLAMA_SP, _LLAMA_SP))
+_LLAMA_PATCH_RE = re.compile(r"<%spatch%s>|<%svideo%s>" % (_LLAMA_SP, _LLAMA_SP, _LLAMA_SP, _LLAMA_SP))
+_LLAMA_ATEM_RE = re.compile(r"<atem:function_calls>(.*?)</atem:function_calls>", re.DOTALL)
+_LLAMA_INVOKE_RE = re.compile(r'<atem:invoke\s+name="([^"]+)"\s*>(.*?)</atem:invoke>', re.DOTALL)
+_LLAMA_PARAM_RE = re.compile(r'<atem:parameter\s+name="([^"]+)"\s*>(.*?)</atem:parameter', re.DOTALL)
+
+
+def _is_llama_prompt(prompt):
+    return bool(_LLAMA_START_RE.search(prompt or "")) or (prompt or "").rstrip().endswith("< |start|>assistant")
+
+
+def _is_llama_raw(raw):
+    return bool(_LLAMA_START_RE.search(raw)) or "<atem:function_calls>" in raw or bool(_LLAMA_HDR_RE.search(raw))
+
+
+def _llama_segments(raw):
+    # [(recipient, body, completed)] - completed = terminato da < |eom|>/< |eot|> o seguito da un altro header.
+    headers = list(_LLAMA_HDR_RE.finditer(raw))
+    segs = []
+    for i, h in enumerate(headers):
+        end = headers[i + 1].start() if i + 1 < len(headers) else len(raw)
+        body = raw[h.end():end]
+        m = _LLAMA_END_RE.search(body)
+        if m:
+            body = body[:m.start()]
+        segs.append((h.group(1), body, bool(m) or i + 1 < len(headers)))
+    return segs
+
+
+def _clean_llama_text(s):
+    s = _LLAMA_HDR_RE.sub("", s)
+    s = _LLAMA_END_RE.sub("", s)
+    return _LLAMA_PATCH_RE.sub("", s).strip()
+
+
+def _atem_value(v, schema):
+    v = html.unescape(v)
+    if v.startswith("\n"):
+        v = v[1:]
+    if v.endswith("\n"):
+        v = v[:-1]
+    types = (schema or {}).get("type") if isinstance(schema, dict) else None
+    types = types if isinstance(types, list) else [types]
+    if "string" in types:
+        return v
+    if schema is not None:
+        try:
+            return json.loads(v)
+        except ValueError:
+            return v
+    if v[:1] in ("{", "["):
+        try:
+            return json.loads(v)
+        except ValueError:
+            pass
+    return v
+
+
+def _extract_atem(text, schemas, default_name=None):
+    # schemas None = estrai tutto; dict = solo nomi dichiarati (gli altri blocchi restano testo).
+    if "<atem:function_calls>" not in text:
+        return text, []
+    calls, out, last = [], [], 0
+    for m in _LLAMA_ATEM_RE.finditer(text):
+        block_calls = []
+        for inv in _LLAMA_INVOKE_RE.finditer(m.group(1)):
+            name = html.unescape(inv.group(1))
+            if schemas is not None and name not in schemas:
+                continue
+            props = ((schemas or {}).get(name) or {}).get("properties", {}) if schemas else {}
+            args = {}
+            for pm in _LLAMA_PARAM_RE.finditer(inv.group(2)):
+                args[html.unescape(pm.group(1))] = _atem_value(pm.group(2), props.get(html.unescape(pm.group(1))))
+            block_calls.append({"id": "call_" + uuid.uuid4().hex[:8], "type": "function",
+                               "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}})
+        out.append(text[last:m.start()])
+        if block_calls:
+            calls.extend(block_calls)
+        else:
+            out.append(m.group(0))
+        last = m.end()
+    out.append(text[last:])
+    return "".join(out), calls
+
+
+def _parse_llama(raw, tools=None):
+    # (ragionamento, testo visibile, tool_calls) da un testo in formato Llama.
+    schemas = None if tools is None else {_fn(t).get("name"): _fn(t).get("parameters") for t in tools or []}
+    segs = _llama_segments(raw)
+    if not segs:
+        if "<think>" in raw:   # prompt Llama ma risposta in stile Qwen: fallback <think>
+            if "</think>" in raw:
+                r, c = raw.split("</think>", 1)
+                r = r.replace("<think>", "")
+            else:
+                r, c = raw.replace("<think>", ""), ""
+            vis, calls = _extract_atem(c, schemas)
+            return r.strip(), _clean_llama_text(vis), calls
+        vis, calls = _extract_atem(raw, schemas)
+        return "", _clean_llama_text(vis), calls
+    reasoning, visible, calls = [], [], []
+    for recipient, body, _done in segs:
+        if recipient == "self":
+            if body.strip():
+                reasoning.append(body.strip())
+        elif recipient in ("commentary", "user"):
+            vis, c = _extract_atem(body, schemas)
+            calls.extend(c)
+            if vis.strip():
+                visible.append(_clean_llama_text(vis))
+        else:  # destinatario = nome della funzione: solo la chiamata, niente testo visibile
+            _vis, c = _extract_atem(body, schemas, default_name=recipient)
+            calls.extend(c)
+    return "\n\n".join(reasoning).strip(), "\n\n".join(visible).strip(), calls
+
+
+def _split_llama(raw, final, tools=None):
+    # Come _split ma per segmenti Llama: in streaming si mostra solo il segmento completato.
+    schemas = None if tools is None else {_fn(t).get("name"): _fn(t).get("parameters") for t in tools or []}
+    segs = _llama_segments(raw)
+    if not segs:
+        if "<think>" in raw:   # prompt Llama ma risposta in stile Qwen: fallback <think>
+            i = raw.find("</think>")
+            if i < 0:
+                return raw[:len(raw) - (0 if final else _hold(raw, ("</think>",)))].lstrip(), ""
+            return raw[:i].lstrip(), raw[i + len("</think>"):].lstrip()
+        if final:
+            vis, _c = _extract_atem(raw, schemas)
+            return "", _clean_llama_text(vis)
+        # Header incompleto (es. solo "< |start|>assistant"): trattieni tutto da qui in poi.
+        cuts = [m.start() for m in _LLAMA_START_RE.finditer(raw)]
+        cuts += [i for i in (raw.find("<atem:function_calls>"),) if i >= 0]
+        if raw.lstrip().startswith("to="):
+            cuts.append(0)
+        if cuts:
+            return "", _clean_llama_text(raw[:min(cuts)])
+        return "", _clean_llama_text(raw[:len(raw) - _hold(raw, ("< |start|>", "<|start|>", "<atem:function_calls>", "to="))])
+    reasoning, visible = [], []
+    for recipient, body, completed in segs:
+        if not completed and not final:
+            continue
+        if recipient == "self":
+            if body.strip():
+                reasoning.append(body.strip())
+        elif recipient in ("commentary", "user"):
+            vis, _c = _extract_atem(body, schemas)
+            if vis.strip():
+                visible.append(_clean_llama_text(vis))
+    return "\n\n".join(reasoning).strip(), "\n\n".join(visible).strip()
+
 
 def _fn(t):
     return t.get("function", t) if isinstance(t, dict) else {}
@@ -482,7 +639,36 @@ def _render_calls(calls):
 
 def _head(prompt):
     # come finisce il prompt: il testo generato comincia subito dopo
-    return "<think>" if prompt.endswith("<think>") else "<think></think>" if prompt.endswith("<think></think>") else ""
+    if prompt.endswith("<think></think>"):
+        return "<think></think>"
+    if prompt.endswith("<think>"):
+        return "<think>"
+    if prompt.endswith("< |start|>assistant"):
+        return "< |start|>assistant"
+    return ""
+
+
+def _render_calls_llama(calls):
+    out = ""
+    for tc in calls or []:
+        f = _fn(tc)
+        out += '<atem:function_calls>\n<atem:invoke name="%s">\n' % html.escape(str(f.get("name", "")), quote=True)
+        for k, v in _json_args(f.get("arguments", "{}")).items():
+            if isinstance(v, bool):
+                s = "true" if v else "false"
+            elif v is None:
+                s = "null"
+            elif isinstance(v, (dict, list)):
+                s = json.dumps(v, ensure_ascii=False)
+            else:
+                s = str(v)
+            out += '<atem:parameter name="%s">%s</atem:parameter\n' % (html.escape(str(k), quote=True), html.escape(s, quote=False))
+        out += "</atem:invoke>\n</atem:function_calls>"
+    return out
+
+
+def _render_calls_for(prompt, calls):
+    return _render_calls_llama(calls) if _is_llama_prompt(prompt) else _render_calls(calls)
 
 
 def _remember(prompt, raw, content, calls):
@@ -490,7 +676,7 @@ def _remember(prompt, raw, content, calls):
     # byte per byte, cosi' il daemon riusa il prefisso (stato + KV) invece di rifare il prefill di ragionamento e risposta.
     if not _KEEP_THINK:
         return
-    k = (content.strip(), _render_calls(calls))
+    k = (content.strip(), _render_calls_for(prompt, calls))
     _RAW.pop(k, None)
     _RAW[k] = _head(prompt) + raw
     while len(_RAW) > 256:
@@ -498,6 +684,8 @@ def _remember(prompt, raw, content, calls):
 
 
 def _chat_to_prompt(messages, tools=None, effort="high"):
+    if _CHAT_TEMPLATE == "llama":
+        return _chat_to_prompt_llama(messages, tools, effort)
     tb = _render_tools(tools)
     parts = ["<|im_start|>system\nReasoning effort is set to %s.%s<|im_end|>\n" % (effort, "\n\n" + tb if tb else "")]
     for m in messages:
@@ -522,6 +710,131 @@ def _chat_to_prompt(messages, tools=None, effort="high"):
             parts.append("<|im_start|>%s\n%s<|im_end|>\n" % (role, c))
     parts.append("<|im_start|>assistant\n<think>" + ("</think>" if effort == "off" else ""))
     return "".join(parts)
+
+
+def _llama_fn_line(name, fn, deferred):
+    desc = fn.get("description") or ""
+    p = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+    if deferred:
+        desc = (desc + " " if desc else "") + "[deferred: use tool_search to load full schema]"
+        return '\n{"name": %s, "description": %s, "defer_loading": true}' % (json.dumps(name, ensure_ascii=False), json.dumps(desc, ensure_ascii=False))
+    if not p:
+        p = {"type": "object", "properties": {}, "additionalProperties": False}
+    elif "additionalProperties" not in p:
+        p = dict(p)
+        p["additionalProperties"] = False
+    return '\n{"name": %s, "description": %s, "parameters": %s}' % (
+        json.dumps(name, ensure_ascii=False), json.dumps(desc, ensure_ascii=False), json.dumps(p, ensure_ascii=False))
+
+
+def _render_llama_tools(tools):
+    if not tools:
+        return ""
+    lines = []
+    for tool in tools:
+        if isinstance(tool, dict) and tool.get("type") == "namespace":
+            lines.append('\n{"name": %s, "description": %s}' % (json.dumps(tool.get("name", ""), ensure_ascii=False),
+                                                                json.dumps(tool.get("description") or "", ensure_ascii=False)))
+            for m in tool.get("tools") or []:
+                mfn = _fn(m)
+                lines.append(_llama_fn_line(tool.get("name", "") + "." + mfn.get("name", ""), mfn, bool(mfn.get("defer_loading"))))
+        else:
+            fn = _fn(tool)
+            lines.append(_llama_fn_line(fn.get("name", ""), fn, bool(fn.get("defer_loading"))))
+    head = ("In this environment you have access to a set of tools you can use to answer the user's question.\n\n"
+            "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n"
+            "<atem:function_calls>\n<atem:invoke=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter\n...\n</atem:invoke>\n</atem:function_calls>\n\n"
+            "String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n"
+            "Here are the functions available in JSONSchema format:\n")
+    tail = ("\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n"
+            "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n"
+            "to=example_tool_name_1.example_function_name_1\n\n"
+            "<atem:function_calls>\n<atem:invoke=\"example_tool_name_1.example_function_name_1\">\n"
+            "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter\n</atem:invoke>\n</atem:function_calls>\n\n"
+            "to=example_tool_name_2.example_function_name_2\n\n"
+            "<atem:function_calls>\n<atem:invoke=\"example_tool_name_2.example_function_name_2\">\n"
+            "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter\n</atem:invoke>\n</atem:function_calls>\n\n"
+            "Tool Use Constraints:\n"
+            "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.")
+    return head + "".join(lines) + tail
+
+
+def _chat_to_prompt_llama(messages, tools=None, effort="high"):
+    # Port del template Jinja Llama: system con istruzioni + tools + reasoning strength + destinatari validi,
+    # poi un segmento per messaggio. Il ragionamento va in to=self, il testo con tool call in to=commentary,
+    # le chiamate in to=<nome> con <atem:function_calls>, la risposta finale in to=user.
+    effort_map = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}
+    eff = effort if effort in effort_map else "high"
+    instructions, rest = "", list(messages or [])
+    if rest and rest[0].get("role") in ("system", "developer"):
+        instructions = _text(rest[0].get("content", ""))
+        for a, b in (("Reasoning effort", "Reasoning strength"), ("Reasoning Effort", "Reasoning Strength"),
+                     ("reasoning effort", "reasoning strength"), ("REASONING EFFORT", "REASONING STRENGTH")):
+            instructions = instructions.replace(a, b)
+        rest = rest[1:]
+    parts = ["You are an open source large language model trained by Meta Superintelligence Labs",
+             "Knowledge cutoff: 2026-02-28.", "Current date: %s." % time.strftime("%Y-%m-%d")]
+    if instructions:
+        parts.append(instructions)
+    tb = _render_llama_tools(tools)
+    if tb:
+        parts.append(tb)
+    if eff != "off":
+        parts.append("Reasoning strength: %d." % effort_map[eff])
+    recips, names = ["self", "commentary"], []
+    for tool in tools or []:
+        if isinstance(tool, dict) and tool.get("type") == "namespace":
+            names.append(tool.get("name", "") + ".*")
+        elif not names:
+            names.append("[func_name] (e.g., %s)" % (_fn(tool).get("name", "") or "function"))
+    for n in sorted(set(names)):
+        recips.append(n)
+    recips.append("user")
+    parts.append("Use the appropriate recipient for each message:\n\n"
+                 "- \"self\": private reasoning and tool planning.\n"
+                 "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n"
+                 + ("- \"tool\" or \"[tool name]\": the name of the tool to call.\n" if tools else "")
+                 + "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+                 + "# Valid recipients: %s." % ", ".join('"%s"' % r for r in recips))
+    out = ["< |start|>system< |message|>" + "\n\n".join(parts) + "< |eot|>\n"]
+    by_id = {}
+    for m in messages or []:
+        for tc in m.get("tool_calls") or []:
+            if tc.get("id"):
+                by_id[tc["id"]] = _fn(tc).get("name", "")
+    for m in rest:
+        role, c = m.get("role", "user"), _text(m.get("content", ""))
+        if role in ("system", "developer"):
+            out.append("< |start|>%s< |message|>%s< |eot|>\n" % (role, c))
+        elif role == "user":
+            out.append("< |start|>user< |message|>%s< |eot|>\n" % c)
+        elif role == "tool":
+            name = m.get("name") or by_id.get(m.get("tool_call_id") or "") or "tool"
+            out.append('< |start|>tool %s< |message|><tool_output name="%s">\n%s\n</tool_output>< |eot|>\n' % (name, html.escape(name, quote=True), c))
+        elif role == "assistant":
+            r = m.get("reasoning_content") or m.get("reasoning") or ""
+            if "</think>" in c:
+                r, c = c.split("</think>", 1)
+                r = r.replace("<think>", "")
+            c, calls = c.strip(), m.get("tool_calls") or []
+            saved = (m.get("_raw") or _RAW.get((c, _render_calls_llama(calls)))) if _KEEP_THINK else None
+            if saved is not None:   # esattamente quello che il modello aveva generato
+                out.append(saved + "< |eot|>\n")
+                continue
+            segs = []
+            if r.strip():
+                segs.append(("self", r.strip()))
+            if calls:
+                if c:
+                    segs.append(("commentary", c))
+                for tc in calls:
+                    segs.append((_fn(tc).get("name", ""), _render_calls_llama([tc])))
+            elif c:
+                segs.append(("user", c))
+            for i, (rec, body) in enumerate(segs):
+                out.append("< |start|>assistant to=%s< |message|>%s%s\n" % (rec, body, "< |eot|>" if i == len(segs) - 1 else "< |eom|>"))
+    out.append("< |start|>assistant")
+    return "".join(out)
 
 
 def _parse_args(body, schema):
@@ -574,8 +887,10 @@ def _hold(s, marks):
     return 0
 
 
-def _split(raw, thinking, tools, final):
+def _split(raw, thinking, tools, final, llama=False):
     # (ragionamento, contenuto) mostrabili finora
+    if llama or _is_llama_raw(raw):
+        return _split_llama(raw, final, tools)
     r, c = "", raw
     if thinking:
         i = raw.find("</think>")
@@ -591,9 +906,14 @@ def _split(raw, thinking, tools, final):
     return r, c.lstrip()
 
 
-def _result(raw, thinking, tools, finished=True):
+def _result(raw, thinking, tools, finished=True, llama=False):
     if tools is None:                  # /v1/completions: testo grezzo, intatto
         return "", raw, []
+    if llama or _is_llama_raw(raw):
+        if not finished:                # troncato dentro un segmento: niente tool call finche' non e' completo
+            r, c = _split_llama(raw, False, tools)
+            return r, c, []
+        return _parse_llama(raw, tools)
     r, c = "", raw
     if thinking and "</think>" in raw:
         r, c = raw.split("</think>", 1)
@@ -700,7 +1020,7 @@ async def _complete(prompt, mt, temp, stops, extra, tools=None):
     raw = st.feed(res.get("text", "")) + st.flush()
     finish = "stop" if st.hit else _finish(res.get("finish_reason"))
     thinking = prompt.endswith("<think>")
-    reasoning, text, tool_calls = _result(raw, thinking, tools, finish != "length")
+    reasoning, text, tool_calls = _result(raw, thinking, tools, finish != "length", llama=_is_llama_prompt(prompt))
     if tools is not None:
         _remember(prompt, raw, text, tool_calls)
     if tool_calls:
@@ -730,10 +1050,11 @@ async def _stream(prompt, mt, temp, stops, extra, tools=None):
         n = 0
         raw = ""
         thinking = prompt.endswith("<think>")
+        llama = _is_llama_prompt(prompt)
         sent = {"reasoning_content": 0, "content": 0}
 
         def deltas(last=False):
-            r, c = _split(raw, thinking, tools, last)
+            r, c = _split(raw, thinking, tools, last, llama=llama)
             out = []
             for key, val in (("reasoning_content", r), ("content", c)):
                 if len(val) > sent[key]:
@@ -762,11 +1083,11 @@ async def _stream(prompt, mt, temp, stops, extra, tools=None):
             yield ch
         f = final or {}
         fin = "stop" if st.hit else _finish(f.get("finish_reason"))
-        reasoning, text, tool_calls = _result(raw, thinking, tools, fin != "length")
+        reasoning, text, tool_calls = _result(raw, thinking, tools, fin != "length", llama=llama)
         _m_end(len(prompt), f.get("tokens", n), f.get("prefill_ms", 0.0), f.get("decode_ms", 0.0), fin, f)
         _remember(prompt, raw, text, tool_calls)
         # testo trattenuto per un marker che poi non era una chiamata valida: non perderlo
-        shown = _split(raw, thinking, tools, True)[1]
+        shown = _split(raw, thinking, tools, True, llama=llama)[1]
         if not tool_calls and len(text) > len(shown):
             yield _chunk(cid, [{"index": 0, "delta": {"content": text[len(shown):]}, "finish_reason": None}])
         if tool_calls:
@@ -1101,7 +1422,7 @@ def _met_snapshot():
         "ctx": {"total": _CTX, "used": last.get("ctx"), "prompt": last.get("prompt_tokens"), "out": last.get("tokens"),
                 "exact": last.get("prompt_exact", False)},
         "experts": next(({"k": r["ek"], "layers": r.get("el"), "total": r.get("en"), "uniq": r.get("eu"), "tokens": r.get("et")}
-                         for r in reversed(R) if r.get("ek")), None),
+                         for r in reversed(R) if r.get("ek") or r.get("el")), None),
     }
 
 
@@ -1552,6 +1873,19 @@ async def _remote_stream(msgs, up, mt, temp, stops, extra, tools, eff):
 
 async def _gen_round(run, agen):
     acc = {"r": "", "c": "", "calls": [], "usage": None, "finish": None, "err": None}
+    # Upstream raw in formato Llama (to=self/commentary/tool/user): si bufferizza finche' non si capisce
+    # il formato, poi si emettono solo i segmenti completati (ragionamento e testo visibile).
+    llama_mode, llama_buf, llama_sent = None, "", {"r": 0, "c": 0}
+
+    def llama_emit(final=False):
+        r, c = _split_llama(llama_buf, final, None)
+        if len(r) > llama_sent["r"]:
+            run.emit(t="d", k="r", s=r[llama_sent["r"]:])
+            llama_sent["r"] = len(r)
+        if len(c) > llama_sent["c"]:
+            run.emit(t="d", k="c", s=c[llama_sent["c"]:])
+            llama_sent["c"] = len(c)
+
     try:
         async for chunk in agen:
             if run.cancelled:
@@ -1578,14 +1912,40 @@ async def _gen_round(run, agen):
                     acc["r"] += dl["reasoning_content"]
                     run.emit(t="d", k="r", s=dl["reasoning_content"])
                 if dl.get("content"):
-                    acc["c"] += dl["content"]
-                    run.emit(t="d", k="c", s=dl["content"])
+                    if llama_mode is None:
+                        llama_buf += dl["content"]
+                        if _is_llama_raw(llama_buf):
+                            llama_mode = True
+                            llama_emit()
+                        elif len(llama_buf) > 64:
+                            llama_mode = False
+                            acc["c"] += llama_buf
+                            run.emit(t="d", k="c", s=llama_buf)
+                            llama_buf = ""
+                    elif llama_mode:
+                        llama_buf += dl["content"]
+                        llama_emit()
+                    else:
+                        acc["c"] += dl["content"]
+                        run.emit(t="d", k="c", s=dl["content"])
                 if dl.get("tool_calls"):
                     acc["calls"] = [{k: v for k, v in tc.items() if k != "index"} for tc in dl["tool_calls"]]
                 if ch.get("finish_reason"):
                     acc["finish"] = ch["finish_reason"]
     finally:
         await agen.aclose()
+    if llama_mode:
+        llama_emit(True)
+        r, c = _split_llama(llama_buf, True, None)
+        acc["c"] = c
+        if r:
+            acc["r"] = (acc["r"] + "\n\n" + r).strip() if acc["r"] else r
+        if not acc["calls"]:
+            acc["calls"] = _parse_llama(llama_buf, None)[2]
+    elif llama_mode is None and llama_buf:
+        # Formato mai rilevato (risposta corta): il buffer e' testo normale, non va perso.
+        acc["c"] += llama_buf
+        run.emit(t="d", k="c", s=llama_buf)
     return acc
 
 

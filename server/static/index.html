@@ -267,7 +267,6 @@ body.noside .side{display:none}
 .msg.err .rp{white-space:pre-wrap}
 .msg.err .ft{opacity:1}
 
-#empty{position:relative}
 .vp{position:absolute;left:0;top:0;width:100%;height:100%;max-width:100%;max-height:100%}
 .vp.sz{border:1px solid var(--line);border-radius:0 0 14px 0;box-shadow:0 10px 40px -20px #000;overflow:hidden}
 .vp iframe{position:absolute;inset:0;width:100%;height:100%;border:0;background:var(--bg)}
@@ -460,6 +459,41 @@ const stripThink=s=>s.replace(/<think>[\s\S]*?(<\/think>|$)/g,"").trim();
 const partialTag=/<\/?(t(h(i(n(k)?)?)?)?)?$/;
 const fmtSize=n=>n<1024?n+" B":n<1048576?(n/1024).toFixed(0)+" KB":(n/1048576).toFixed(1)+" MB";
 
+/* LLAMA: < |start|>assistant to=self/commentary/user< |message|>…< |eom|>/< |eot|>; model may emit markers WITHOUT inner spaces (<|message|>): accept both. */
+const LLAMA_SP="\\s*\\|\\s*";
+function llamaVisible(raw,live){
+  const SP=LLAMA_SP;
+  const HDR=`(?:<${SP}start${SP}>assistant\\s*)?to=([^\\s<]+)\\s*<${SP}message${SP}>`;
+  const END=`<${SP}eom${SP}>|<${SP}eot${SP}>`;
+  const PATCH=`<${SP}patch${SP}>|<${SP}video${SP}>`;
+  const START=`<${SP}start${SP}>`;
+  if(!new RegExp(HDR).test(raw)&&!new RegExp(START).test(raw)&&!/<atem:function_calls>/.test(raw))return null;
+  const strip=s=>s.replace(new RegExp(HDR,"g"),"").replace(new RegExp(END,"g"),"")
+    .replace(new RegExp(PATCH,"g"),"").replace(/<atem:function_calls>[\s\S]*?<\/atem:function_calls>/g,"").trim();
+  const hs=[...raw.matchAll(new RegExp(HDR,"g"))];
+  if(!hs.length){
+    if(/<think>/.test(raw))return null;   // prompt Llama, resposta Qwen style: paint handles it
+    if(!live)return {th:"",ans:strip(raw)};
+    let cut=raw.search(new RegExp(START));
+    const at=raw.indexOf("<atem:function_calls>");
+    if(at>=0)cut=cut<0?at:Math.min(cut,at);
+    if(raw.trim().startsWith("to="))cut=0;
+    if(cut<0)return {th:"",ans:strip(raw.replace(/(?:<\s*\|?\s*(?:s(t(a(r(t?)?)?)?)?)?|t(o(=?)?)?)$/,""))};
+    return {th:"",ans:strip(raw.slice(0,cut))};
+  }
+  const th=[],ans=[];
+  for(let i=0;i<hs.length;i++){
+    let b=raw.slice(hs[i].index+hs[i][0].length,i+1<hs.length?hs[i+1].index:raw.length),done=i+1<hs.length;
+    const em=new RegExp(END).exec(b);
+    if(em){b=b.slice(0,em.index);done=true}
+    if(!done&&live)continue;   // streaming: segmenti non completati restan hidden; final/storia: show
+    const r=hs[i][1];
+    if(r==="self"){const v=strip(b);if(v)th.push(v)}
+    else if(r==="commentary"||r==="user"){const v=strip(b);if(v)ans.push(v)}
+  }
+  return {th:th.join("\n\n"),ans:ans.join("\n\n")};
+}
+
 /* MARKDOWN: INLINE */
 function inline(t){
   const K=[],hold=h=>"\uE000"+(K.push(h)-1)+"\uE001";
@@ -554,6 +588,8 @@ function caret(root){
 }
 function paint(m,raw,live){
   raw=clean(raw);
+  const lv=llamaVisible(raw,live);
+  if(lv)raw=(lv.th?"<think>"+lv.th+"</think>":"")+lv.ans,m.raw=raw;
   const a=raw.indexOf("<think>");
   let th=null,ans=raw;
   if(a>-1){
@@ -1463,6 +1499,8 @@ const urlView=()=>{const m=location.pathname.match(/\/(logs|dashboard)\/?$/);ret
 addEventListener("hashchange",()=>show(urlView()));
 addEventListener("popstate",()=>show(urlView()));
 document.addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"){e.preventDefault();newChat()}});
+
+store.del("q4chat:esize");   // misura salvata dalla versione precedente, non piu' usata
 
 /* La pagina non deve mai scorrere (neanche per un focus() o uno scrollIntoView): scorre solo la chat. */
 const lockScroll=()=>{
