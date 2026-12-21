@@ -36,13 +36,26 @@ input{flex:1;min-width:180px;max-width:360px;padding:7px 12px;border:1px solid v
 .seg button:first-child{border-radius:10px 0 0 10px;margin:0}.seg button:last-child{border-radius:0 10px 10px 0}
 .seg b{font-weight:600;color:var(--dim);margin-left:4px}
 .box{position:relative;flex:1;min-height:0;display:flex}
-.pane{flex:1;min-width:0;overflow:auto;padding:8px 0;border:1px solid var(--line);border-radius:14px;background:var(--panel);font:12.5px/1.55 var(--mono)}
+.pane{flex:1;min-width:0;overflow:auto;padding:8px 0;border:1px solid var(--line);border-radius:14px;background:var(--lg-bg,var(--panel));color:var(--lg-fg,var(--ink));font:12.5px/1.55 var(--mono)}
 .ln{display:flex;gap:14px;padding:0 14px;white-space:pre}
-.ln::before{content:attr(data-n);flex:none;min-width:5ch;text-align:right;color:var(--dim);opacity:.5;user-select:none}
+.ln::before{content:attr(data-n);flex:none;min-width:5ch;text-align:right;color:var(--lg-dim,var(--dim));opacity:.7;user-select:none}
 .pane.wrap .ln{white-space:pre-wrap;word-break:break-word}
-.ln.a{color:var(--b)}
-.ln.w{color:var(--w)}
-.ln.e{color:var(--h);background:color-mix(in oklab,var(--h) 9%,transparent)}
+.ln.w{color:var(--lg-warn,var(--w))}
+.ln.e{color:var(--lg-err,var(--h));background:color-mix(in oklab,var(--lg-err,var(--h)) 11%,transparent)}
+.ln>span{min-width:0}
+.ln .t{color:var(--lg-ts,var(--dim))}
+.ln .g{color:var(--lg-tag,var(--w))}
+.ln .ga{color:var(--lg-app,var(--b));font-weight:600}
+.ln .k{color:var(--lg-key,var(--b))}
+.ln .n{color:var(--lg-num,var(--w))}
+.ln .s{color:var(--lg-str,var(--a))}
+.ln .p{color:var(--lg-path,var(--a))}
+.ln .v{color:var(--lg-err,var(--h));font-weight:700}
+.ln.w .v{color:var(--lg-warn,var(--w))}
+#ap{position:absolute;right:0;top:calc(100% + 8px);z-index:20;display:grid;gap:10px;width:min(320px,calc(100vw - 32px));padding:14px;background:var(--panel);border:1px solid var(--line);border-radius:14px;box-shadow:0 20px 50px rgba(0,0,0,.35)}
+#ap label{display:flex;align-items:center;justify-content:space-between;gap:12px;color:var(--dim)}
+#ap select{max-width:180px;padding:6px 9px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:inherit;font-size:13px}
+.bar{position:relative}
 .jump{position:absolute;right:18px;bottom:14px;box-shadow:0 6px 20px -8px #000}
 .foot{color:var(--dim);font-size:13px;font-variant-numeric:tabular-nums}
 @media(max-width:700px){
@@ -51,7 +64,10 @@ input{flex:1;min-width:180px;max-width:360px;padding:7px 12px;border:1px solid v
   nav .mk{margin:0 8px 0 0}
   main{padding:14px 16px 14px}
 }
+.embed nav{display:none!important}
 </style>
+<script src="/static/themes.js"></script>
+<script>if(window.top!==window)document.documentElement.classList.add("embed")</script>
 </head>
 <body>
 <nav aria-label="Navigazione">
@@ -76,7 +92,8 @@ input{flex:1;min-width:180px;max-width:360px;padding:7px 12px;border:1px solid v
       <button data-v="all" aria-pressed="true">Tutte</button><button data-v="m" aria-pressed="false">Motore</button><button data-v="a" aria-pressed="false">App</button>
     </div>
     <span class="sp"></span>
-    <button class="btn" id="pz">Pausa</button><button class="btn" id="wr">A capo</button><button class="btn" id="dl">Scarica</button><button class="btn" id="cl">Svuota</button>
+    <button class="btn" id="pz">Pausa</button><button class="btn" id="wr">A capo</button><button class="btn" id="dl">Scarica</button><button class="btn" id="cl">Svuota</button><button class="btn" id="apb" aria-expanded="false" aria-controls="ap">Aspetto</button>
+    <section id="ap" hidden aria-label="Aspetto"><label>Tema<select data-q4="theme"></select></label><label>Colori dei log<select data-q4="logpal"></select></label></section>
   </div>
   <div class="box">
     <div class="pane" id="pane" role="log" aria-live="off" tabindex="0"></div>
@@ -87,12 +104,31 @@ input{flex:1;min-width:180px;max-width:360px;padding:7px 12px;border:1px solid v
 <script>
 "use strict";
 const $=i=>document.getElementById(i),pane=$("pane"),MAX=5000,SHOW=2000,C={w:0,e:0};
-let L=[],n=0,seq=0,q="",lv="all",sr="all",paused=false,follow=true,queue=[],opened=false,delay=1000,tm=0;
+const CK="q4logs:cfg";
+const store={get(){try{return JSON.parse(localStorage.getItem(CK))||{}}catch{return{}}},set(v){try{localStorage.setItem(CK,JSON.stringify(v))}catch{}}};
+const sv=store.get();
+let L=[],n=0,seq=0,q=String(sv.q||"").trim().toLowerCase(),lv=["all","w","e"].includes(sv.lv)?sv.lv:"all",sr=["all","m","a"].includes(sv.sr)?sv.sr:"all",paused=false,follow=true,queue=[],opened=false,delay=1000,tm=0;
 const lvOf=t=>/\b(error|errore|fatal|panic|traceback|exception|segfault|abort|failed)\b/i.test(t)?"e":/\b(warn|warning|avviso|deprecated)\b/i.test(t)?"w":"i";
 const srOf=t=>t.includes("[app]")?"a":"m";
 const pass=r=>(lv==="all"||r.l===lv)&&(sr==="all"||r.s===sr)&&(!q||r.t.toLowerCase().includes(q));
-const row=r=>{const d=document.createElement("div");d.className="ln "+r.s+" "+r.l;d.dataset.n=r.n;d.textContent=r.t;return d};
+// Colorazione: data e ora, tag [..], chiave=, stringhe, percorsi, numeri con unità, parole di livello.
+const esc=s=>s.replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+const TOK=/(\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?Z?\b)|(\[app\])|(\[[\w .:-]{1,24}\])|(\b[A-Za-z_][\w.]*(?==))|("[^"\n]*"|'[^'\n]*')|((?:\.{0,2}\/|[A-Za-z]:\\)[\w.\-\/\\]+)|(\b\d+(?:[.,]\d+)?(?:ms|us|s|KB|MB|GB|MiB|GiB|tok\/s|%)?(?![\w]))|(\b(?:error|errore|fatal|panic|traceback|exception|segfault|abort|failed|warn|warning|avviso|deprecated)\b)/gi;
+const CL=["","t","ga","g","k","s","p","n","v"];
+function paint(t){
+  if(t.length>1500)return esc(t);
+  let o="",i=0,m;
+  TOK.lastIndex=0;
+  while((m=TOK.exec(t))){
+    const k=m.findIndex((x,j)=>j&&x!==undefined);
+    o+=esc(t.slice(i,m.index))+'<span class="'+CL[k]+'">'+esc(m[0])+"</span>";
+    i=m.index+m[0].length;
+  }
+  return o+esc(t.slice(i));
+}
+const row=r=>{const d=document.createElement("div");d.className="ln "+r.s+" "+r.l;d.dataset.n=r.n;d.innerHTML="<span>"+paint(r.t)+"</span>";return d};
 const fmt=v=>v.toLocaleString("it-IT");
+const save=()=>store.set({q:$("q").value,lv,sr,wrap:pane.classList.contains("wrap")});
 
 function stats(){
   $("cw").textContent=C.w;$("ce").textContent=C.e;
@@ -114,19 +150,19 @@ function ingest(lines){
 function add(lines){if(paused){queue.push(...lines);stats()}else ingest(lines)}
 function render(){pane.replaceChildren(...L.filter(pass).slice(-SHOW).map(row));bottom();stats()}
 
-$("q").oninput=e=>{clearTimeout(tm);tm=setTimeout(()=>{q=e.target.value.trim().toLowerCase();render()},120)};
+$("q").oninput=e=>{clearTimeout(tm);tm=setTimeout(()=>{q=e.target.value.trim().toLowerCase();save();render()},120)};
 document.querySelectorAll(".seg button").forEach(b=>b.onclick=()=>{
   const g=b.parentElement;
   g.querySelectorAll("button").forEach(x=>x.setAttribute("aria-pressed",x===b));
   if(g.id==="slv")lv=b.dataset.v;else sr=b.dataset.v;
-  render();
+  save();render();
 });
 $("pz").onclick=()=>{
   paused=!paused;$("pz").textContent=paused?"Riprendi":"Pausa";$("pz").classList.toggle("on",paused);
   if(!paused&&queue.length){const k=queue;queue=[];ingest(k)}
   stats();
 };
-$("wr").onclick=e=>{pane.classList.toggle("wrap");e.currentTarget.classList.toggle("on")};
+$("wr").onclick=e=>{pane.classList.toggle("wrap");e.currentTarget.classList.toggle("on");save()};
 $("cl").onclick=()=>{L=[];queue=[];C.w=C.e=0;pane.replaceChildren();stats()};
 $("dl").onclick=()=>{
   const a=document.createElement("a");
@@ -158,6 +194,13 @@ function connect(){
     setTimeout(connect,delay=Math.min(delay*2,15000));
   };
 }
+// Ripristina filtri e "a capo" salvati.
+$("q").value=sv.q||"";
+document.querySelectorAll(".seg button").forEach(b=>b.setAttribute("aria-pressed",b.dataset.v===(b.parentElement.id==="slv"?lv:sr)));
+if(sv.wrap){pane.classList.add("wrap");$("wr").classList.add("on")}
+const ap=$("ap"),apb=$("apb");
+apb.onclick=()=>{ap.hidden=!ap.hidden;apb.setAttribute("aria-expanded",!ap.hidden)};
+document.addEventListener("pointerdown",e=>{if(!ap.hidden&&!e.target.closest("#ap,#apb")){ap.hidden=true;apb.setAttribute("aria-expanded","false")}});
 stats();connect();
 </script>
 </body>

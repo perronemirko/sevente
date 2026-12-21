@@ -42,9 +42,22 @@
 #   Env:  Q4_LOGS=engine.log  (alias of Q4_LOG). The /logs page streams this file plus the app's own
 #         lines over WebSocket (/ws/logs); the dashboard and the chat pill read /ws/stats.
 #         WebSocket needs the "websockets" package: pip install websockets (or uvicorn[standard]).
+#   Env:  Q4_DATA=q4_data  Q4_DB=q4_data/q4.db  (database SQLite: chat, ricerca, storico hardware, energia, token, upload)
+#   Env:  Q4_HISTORY_DAYS=14  (giorni di storico dei campioni hardware)
+#   Env:  Q4_MCP_CONFIG=q4_data/mcp.json  (server MCP in formato Claude Desktop; quelli con "command" solo da file)
+#   Env:  Q4_MAX_TOOL_ROUNDS=8  Q4_APPROVAL_TIMEOUT=600  Q4_MCP_TIMEOUT=60  (giri di tool per risposta, attesa del consenso)
+#   Env:  Q4_MAX_UPLOAD_MB=256  (limite degli upload)
+#   Env:  Q4_VISION_URL=http://host:port/v1  Q4_VISION_MODEL=...  Q4_VISION_KEY=...  (facoltativo: modello con visione che
+#         descrive immagini e fotogrammi video; il motore q4 e' solo testo)
+#   Env:  Q4_ORIGINS=http://host:port,...  (origini extra ammesse su /api e /ws; di default solo la stessa origine)
 import os
 import re
 import sys
+import atexit
+import base64
+import urllib.request
+import contextvars
+import html
 import json
 import time
 import uuid
@@ -52,6 +65,14 @@ import asyncio
 import threading
 import subprocess
 from collections import OrderedDict, deque
+
+try:                                   # uvicorn server.app:app  oppure  python app.py
+    from . import q4_store as _store, q4_mcp as _mcp
+except ImportError:
+    import q4_store as _store
+    import q4_mcp as _mcp
+_store.init()
+_CHAT_CTX = contextvars.ContextVar("q4_chat", default=None)   # chat della generazione in corso (per i conteggi)
 
 _MODEL = os.environ.get("Q4_MODEL", "")
 _BIN = os.environ.get("Q4_SERVE_BIN", "./build_cuda/q4_serve_cuda")
@@ -462,7 +483,11 @@ def _render_calls(calls):
 
 def _head(prompt):
     # come finisce il prompt: il testo generato comincia subito dopo
-    return "<think>" if prompt.endswith("<think>") else "<think></think>" if prompt.endswith("<think></think>") else ""
+    if prompt.endswith("<think></think>"):
+        return "<think></think>"
+    if prompt.endswith("<think>"):
+        return "<think>"
+    return ""
 
 
 def _remember(prompt, raw, content, calls):
@@ -493,7 +518,7 @@ def _chat_to_prompt(messages, tools=None, effort="high"):
                 r = r.replace("<think>", "")
             c = c.strip()
             calls = _render_calls(m.get("tool_calls"))
-            saved = _RAW.get((c, calls)) if _KEEP_THINK else None
+            saved = (m.get("_raw") or _RAW.get((c, calls))) if _KEEP_THINK else None
             if saved is not None:   # esattamente quello che il modello aveva generato
                 parts.append("<|im_start|>assistant\n%s<|im_end|>\n" % saved)
             else:
@@ -772,7 +797,8 @@ async def _stream(prompt, mt, temp, stops, extra, tools=None):
             _alock.release()
 
 
-from fastapi import FastAPI, Request, Response
+from urllib.parse import urlparse
+from fastapi import FastAPI, Request, Response, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
@@ -782,12 +808,37 @@ app = FastAPI()
 app.add_middleware(CORSMiddleware, allow_origins=_CORS, allow_methods=["*"],
                    allow_headers=["*"], expose_headers=["*"])
 _STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+_ORIGINS = {o.strip() for o in os.environ.get("Q4_ORIGINS", "").split(",") if o.strip()}
+
+
+def _origin_ok(headers):
+    # Un sito qualsiasi aperto nel browser non deve poter leggere log, chat o lanciare tool: /api e /ws accettano solo la
+    # stessa origine (o Q4_ORIGINS). Le richieste senza Origin (curl, app native) passano.
+    o = headers.get("origin")
+    if not o:
+        return True
+    n = urlparse(o).netloc
+    return n == headers.get("host", "") or n in _ORIGINS or o in _ORIGINS
+
+
+def _guard(request: Request):
+    if not _origin_ok(request.headers):
+        raise HTTPException(403, "origine non consentita (vedi Q4_ORIGINS)")
+
+
+G = [Depends(_guard)]
+
+
+def _page(name):
+    # Le pagine HTML non vanno mai prese dalla cache del browser: una scheda con una versione
+    # vecchia continuerebbe a fare polling su /api/stats invece di usare il WebSocket.
+    return FileResponse(os.path.join(_STATIC, name), media_type="text/html",
+                        headers={"Cache-Control": "no-store"})
 
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-    path = os.path.join(_STATIC, "index.html")
-    return FileResponse(path, media_type="text/html")
+    return _page("index.html")
 
 
 @app.get("/favicon.ico")
@@ -829,6 +880,56 @@ def _q(fn, *a):
         return None
 
 
+# Energia: un thread campiona la potenza ogni secondo anche a pagine chiuse e salva i totali nel database, cosi' i
+# contatori sopravvivono ai riavvii. La CPU si legge da RAPL (Linux, spesso solo da root); senza RAPL conta solo la GPU.
+_RAPL = _store.Rapl()
+_EN = {"wh": {}, "cpu_wh": 0.0, "cpu_w": None, "since": time.time()}
+_saved_en = _store.kv_get("energy")
+if isinstance(_saved_en, dict):
+    _EN["wh"] = {int(k): float(v) for k, v in (_saved_en.get("wh") or {}).items()}
+    _EN["cpu_wh"] = float(_saved_en.get("cpu_wh") or 0.0)
+    _EN["since"] = float(_saved_en.get("since") or _EN["since"])
+
+
+def _energy_save():
+    try:
+        _store.kv_set("energy", {"wh": {str(k): v for k, v in _EN["wh"].items()}, "cpu_wh": _EN["cpu_wh"], "since": _EN["since"]})
+    except Exception:
+        pass
+
+
+def _energy_loop():
+    last_t, last_p, saved_t = None, {}, time.monotonic()
+    while True:
+        try:
+            now = time.monotonic()
+            cur = {}
+            if _nv is not None:
+                for i in range(_q(_nv.nvmlDeviceGetCount) or 0):
+                    pw = _q(_nv.nvmlDeviceGetPowerUsage, _nv.nvmlDeviceGetHandleByIndex(i))   # mW
+                    if pw is not None:
+                        cur[i] = pw / 1000.0
+            j = _RAPL.joules()
+            if last_t is not None:
+                dt = now - last_t
+                for i, p in cur.items():
+                    _EN["wh"][i] = _EN["wh"].get(i, 0.0) + (p + last_p.get(i, p)) / 2.0 * dt / 3600.0
+                if j is not None and dt > 0:
+                    _EN["cpu_wh"] += j / 3600.0
+                    _EN["cpu_w"] = j / dt
+            last_t, last_p = now, cur
+            if now - saved_t > 30:
+                saved_t = now
+                _energy_save()
+        except Exception:
+            pass
+        time.sleep(1.0)
+
+
+threading.Thread(target=_energy_loop, daemon=True, name="q4-energy").start()
+atexit.register(_energy_save)
+
+
 def _gpu_stats():
     if _nv is None:
         return []
@@ -852,6 +953,7 @@ def _gpu_stats():
             "power_w": pw / 1000 if pw is not None else None,
             "power_limit_w": pl / 1000 if pl is not None else None,
             "clock_sm": _q(_nv.nvmlDeviceGetClockInfo, h, _nv.NVML_CLOCK_SM),
+            "energy_wh": _EN["wh"].get(i),
             "pcie": {"gen": gen, "width": wid, "gen_max": gmax, "width_max": wmax,
                      "rx_gbs": rx / 1e6 if rx is not None else None,
                      "tx_gbs": tx / 1e6 if tx is not None else None,
@@ -883,7 +985,9 @@ def _cpu_stats():
 
 # ---- Metriche di generazione: token/s e prefill (alimentano /api/stats -> "gen") ----
 from collections import deque
-_MET = {"live": None, "reqs": deque(maxlen=120), "tot": {"requests": 0, "tokens": 0, "decode_ms": 0.0, "prefill_ms": 0.0}}
+_MET = {"live": None, "reqs": deque(maxlen=120), "prev": (0, 0),
+        "tot": {"requests": 0, "tokens": 0, "decode_ms": 0.0, "prefill_ms": 0.0,
+                "in": 0, "cin": 0, "cout": 0, "inexact": 0}}
 _MLOCK = threading.Lock()
 _EST_CHARS_PER_TOK = 3.8   # il daemon non comunica i token del prompt: li stimiamo dai caratteri
 
@@ -911,18 +1015,62 @@ def _m_end(chars, tokens, prefill_ms, decode_ms, finish, f=None):
     pt = f.get("prompt_tokens") or f.get("prefill_tokens") or f.get("n_prompt")   # se un domani il daemon li invia
     exact = bool(pt)
     pt = pt or max(1, round(chars / _EST_CHARS_PER_TOK))
+    # Cache: "cached_tokens" = prefisso riusato dal daemon. Si divide in cache input (token del prompt
+    # precedente) e cache output (risposta del modello gia' in cache). Senza il dato (motore vecchio) vale 0.
+    ct = f.get("cached_tokens")
+    cache_known = ct is not None
+    ct = max(0, min(int(ct or 0), pt))
     with _MLOCK:
-        _MET["reqs"].append({
+        prev_p, prev_g = _MET["prev"]
+        cout = max(0, min(ct - prev_p, prev_g))
+        cin, fresh = ct - cout, pt - ct
+        _MET["prev"] = (pt, tokens)
+        _MET["reqs"].append({"in": fresh, "cin": cin, "out": tokens, "cout": cout,
             "tokens": tokens, "prefill_ms": prefill_ms, "decode_ms": decode_ms,
             "tps": tokens / (decode_ms / 1000) if decode_ms > 0 and tokens else None,
             "prompt_chars": chars, "prompt_tokens": pt, "prompt_exact": exact,
-            "pf_tps": pt / (prefill_ms / 1000) if prefill_ms > 0 else None, "finish": finish})
+            "pf_tps": pt / (prefill_ms / 1000) if prefill_ms > 0 else None, "finish": finish,
+            "ctx": pt + tokens, "ek": f.get("experts_k"), "el": f.get("layers"), "en": f.get("experts_total"),
+            "eu": f.get("experts_uniq"), "et": f.get("experts_tokens")})
         t = _MET["tot"]
         t["requests"] += 1
         t["tokens"] += tokens
         t["decode_ms"] += decode_ms
         t["prefill_ms"] += prefill_ms
+        t["in"] += fresh
+        t["cin"] += cin
+        t["cout"] += cout
+        if not (exact and cache_known):
+            t["inexact"] += 1
         _MET["live"] = None
+    try:
+        _store.add_request({"chat_id": _CHAT_CTX.get(), "tokens": tokens, "prefill_ms": prefill_ms, "decode_ms": decode_ms,
+                            "prompt_chars": chars, "prompt_tokens": pt, "exact": exact and cache_known,
+                            "in": fresh, "cin": cin, "cout": cout, "finish": finish})
+    except Exception as e:
+        _log("db: request not saved: %s" % e)
+
+
+def _met_load():
+    # al riavvio riprende i totali e le ultime richieste dal database
+    try:
+        rows, tot = _store.recent_requests(120), _store.request_totals()
+    except Exception as e:
+        _log("db: cannot load requests: %s" % e)
+        return
+    with _MLOCK:
+        for r in rows:
+            _MET["reqs"].append({
+                "tokens": r["tokens"], "prefill_ms": r["prefill_ms"], "decode_ms": r["decode_ms"],
+                "tps": r["tokens"] / (r["decode_ms"] / 1000) if r["decode_ms"] > 0 and r["tokens"] else None,
+                "prompt_chars": r["prompt_chars"], "prompt_tokens": r["prompt_tokens"], "prompt_exact": bool(r["exact"]),
+                "pf_tps": r["prompt_tokens"] / (r["prefill_ms"] / 1000) if r["prefill_ms"] > 0 else None,
+                "finish": r["finish"], "in": r["fresh"], "cin": r["cin"], "out": r["tokens"], "cout": r["cout"]})
+        if rows:
+            _MET["prev"] = (rows[-1]["prompt_tokens"], rows[-1]["tokens"])
+        t = _MET["tot"]
+        t.update(requests=tot["requests"], tokens=tot["tokens"], decode_ms=tot["decode_ms"], prefill_ms=tot["prefill_ms"],
+                 **{"in": tot["fresh"], "cin": tot["cin"], "cout": tot["cout"], "inexact": tot["inexact"]})
 
 
 def _met_snapshot():
@@ -950,7 +1098,15 @@ def _met_snapshot():
                     "share": T["prefill_ms"] / busy if busy > 0 else None,
                     "prompt_tokens": last.get("prompt_tokens"), "exact": last.get("prompt_exact", False),
                     "tps": last.get("pf_tps"), "chars": last.get("prompt_chars")},
-        "recent": [{"tps": r["tps"], "prefill_ms": r["prefill_ms"], "tokens": r["tokens"]} for r in R[-30:]],
+        "tokens": {"in": T["in"], "out": T["tokens"], "cin": T["cin"], "cout": T["cout"],
+                   "exact": T["requests"] > 0 and T["inexact"] == 0},
+        "cost_hist": [[r["in"], r["cin"], r["out"], r["cout"]] for r in R],
+        "recent": [{"tps": r["tps"], "prefill_ms": r["prefill_ms"], "tokens": r["tokens"],
+                    "ctx": r.get("ctx"), "pt": r.get("prompt_tokens")} for r in R[-30:]],
+        "ctx": {"total": _CTX, "used": last.get("ctx"), "prompt": last.get("prompt_tokens"), "out": last.get("tokens"),
+                "exact": last.get("prompt_exact", False)},
+        "experts": next(({"k": r["ek"], "layers": r.get("el"), "total": r.get("en"), "uniq": r.get("eu"), "tokens": r.get("et")}
+                         for r in reversed(R) if r.get("ek") or r.get("el")), None),
     }
 
 
@@ -964,13 +1120,18 @@ def _snapshot():
     with _SNAPLOCK:
         now = time.time()
         if _SNAP["v"] is None or now - _SNAP["t"] > 0.8:
-            _SNAP["v"] = {"t": now, "nvml": _nv is not None, "psutil": _ps is not None,
+            _SNAP["v"] = {"t": now, "since": _EN["since"],
+                          "rapl": ({"power_w": _EN["cpu_w"], "energy_wh": _EN["cpu_wh"]} if _RAPL.available else None),
+                          "nvml": _nv is not None, "psutil": _ps is not None,
                           "gpus": _gpu_stats(), "cpu": _cpu_stats(), "gen": _met_snapshot()}
             _SNAP["t"] = now
         return _SNAP["v"]
 
 
-@app.get("/api/stats")
+_met_load()
+
+
+@app.get("/api/stats", dependencies=G)
 async def api_stats():
     # Resta disponibile come ripiego se il WebSocket non si apre.
     snap = await run_in_threadpool(_snapshot)
@@ -990,6 +1151,9 @@ async def _idle(ws, secs):
 
 @app.websocket("/ws/stats")
 async def ws_stats(ws: WebSocket):
+    if not _origin_ok(ws.headers):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     try:
         while True:
@@ -1004,6 +1168,9 @@ async def ws_stats(ws: WebSocket):
 
 @app.websocket("/ws/logs")
 async def ws_logs(ws: WebSocket):
+    if not _origin_ok(ws.headers):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     try:
         after = int(ws.query_params.get("after", "0"))
@@ -1031,13 +1198,15 @@ async def ws_logs(ws: WebSocket):
 
 
 @app.get("/logs", response_class=HTMLResponse)
-def logs_page():
-    return FileResponse(os.path.join(_STATIC, "logs.html"), media_type="text/html")
+def logs_page(request: Request):
+    # nell'iframe (?embed=1) la pagina da sola, altrimenti l'app con la scheda gia' aperta: /logs funziona anche aprendolo direttamente
+    return _page("logs.html" if "embed" in request.query_params else "index.html")
 
 
 @app.get("/dashboard", response_class=HTMLResponse)
-def dashboard():
-    return FileResponse(os.path.join(_STATIC, "dashboard.html"), media_type="text/html")
+def dashboard(request: Request):
+    # nell'iframe (?embed=1) la pagina da sola, altrimenti l'app con la scheda gia' aperta: /dashboard funziona anche aprendolo direttamente
+    return _page("dashboard.html" if "embed" in request.query_params else "index.html")
 
 
 @app.get("/health")
@@ -1109,3 +1278,729 @@ async def chat(request: Request):
             "created": int(time.time()), "model": _MODEL_ID,
             "choices": [{"index": 0, "finish_reason": r["finish"], "message": msg}],
             "usage": r["usage"]}
+
+# ===========================================================================
+# CRONOLOGIA (SQLite), GENERAZIONE IN BACKGROUND, FILE E MCP
+#   Una risposta e' un "run" che vive sul server: non dipende dalla pagina. Il browser si collega a /ws/runs/<id> e puo'
+#   scollegarsi (ricarica, cambio dispositivo) e riagganciarsi ripartendo da qualunque evento.
+# ===========================================================================
+import functools
+from starlette.responses import FileResponse as _FR
+
+_MCPM = _mcp.Manager(os.environ.get("Q4_MCP_CONFIG", os.path.join(_store.DATA, "mcp.json")), _store)
+atexit.register(_MCPM.close_all)
+_MAX_ROUNDS = int(os.environ.get("Q4_MAX_TOOL_ROUNDS", "8"))
+_APPROVAL_S = float(os.environ.get("Q4_APPROVAL_TIMEOUT", "600"))
+_MAX_UP = int(float(os.environ.get("Q4_MAX_UPLOAD_MB", "256")) * 1048576)
+_VISION_URL = os.environ.get("Q4_VISION_URL", "").rstrip("/")
+_VISION_MODEL = os.environ.get("Q4_VISION_MODEL", "")
+_VISION_KEY = os.environ.get("Q4_VISION_KEY", "")
+_THINK_RE = re.compile(r"<think>[\s\S]*?(</think>|$)")
+_EFFORTS = ("off", "low", "high", "xhigh")
+
+
+class _Run:
+    def __init__(self, chat_id, base):
+        self.id = uuid.uuid4().hex[:12]
+        self.chat_id = chat_id
+        self.base = base            # ultimo id di messaggio gia' nel database quando il run parte
+        self.events = []
+        self.status = "running"
+        self.cancelled = False
+        self.approvals = {}
+        self.t_end = None
+        self.task = None
+
+    def emit(self, **ev):
+        ev["ts"] = round(time.time(), 3)            # il browser ricava da qui i token al secondo, anche dopo un ricollegamento
+        self.events.append(ev)
+
+
+_RUNS = {}
+_ACTIVE = {}                        # chat_id -> run id
+
+
+def _prune_runs():
+    now = time.time()
+    for rid, r in list(_RUNS.items()):
+        if r.t_end and now - r.t_end > 600:
+            _RUNS.pop(rid, None)
+
+
+# ---------------------------------------------------------------- allegati -> testo per il modello
+def _caption(row):
+    if row.get("caption"):
+        return row["caption"]
+    if not _VISION_URL:
+        return None
+    try:
+        with open(_store.file_path(row["id"]), "rb") as fh:
+            b64 = base64.b64encode(fh.read()).decode()
+        body = {"model": _VISION_MODEL or "default", "max_tokens": 400, "temperature": 0,
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "Descrivi questa immagine in modo dettagliato e fedele, in italiano. Trascrivi ogni testo visibile."},
+                    {"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (row["mime"], b64)}}]}]}
+        h = {"Content-Type": "application/json"}
+        if _VISION_KEY:
+            h["Authorization"] = "Bearer " + _VISION_KEY
+        req = urllib.request.Request(_VISION_URL + "/chat/completions", data=json.dumps(body).encode(), headers=h, method="POST")
+        with urllib.request.urlopen(req, timeout=180) as r:
+            txt = (json.loads(r.read())["choices"][0]["message"]["content"] or "").strip()
+        _store.set_caption(row["id"], txt)
+        return txt
+    except Exception as e:
+        return "(descrizione non riuscita: %s)" % e
+
+
+def _attach_text(files):
+    out = []
+    for f in files or []:
+        row = _store.get_file(f.get("id", ""))
+        if not row:
+            continue
+        name, kind = row["name"], row["kind"]
+        if kind == "text":
+            try:
+                with open(_store.file_path(row["id"]), "r", encoding="utf-8", errors="replace") as fh:
+                    txt = fh.read(60001)
+            except OSError:
+                continue
+            cut = len(txt) > 60000
+            out.append("[File «%s»]\n%s%s" % (name, txt[:60000], "\n[... troncato]" if cut else ""))
+        elif kind == "image":
+            cap = _caption(row)
+            out.append("[Immagine «%s»: %s]" % (name, cap) if cap else
+                       "[Immagine «%s» allegata, ma questo modello non può vedere le immagini]" % name)
+        elif kind == "video":
+            frames = _store.frames_of(row["id"])
+            caps = [_caption(fr) for fr in frames] if _VISION_URL else []
+            if caps:
+                out.append("[Video «%s», %d fotogrammi in ordine: %s]" % (
+                    name, len(caps), " ".join("%d) %s" % (i + 1, c) for i, c in enumerate(caps))))
+            else:
+                out.append("[Video «%s» allegato, ma questo modello non può vedere i video]" % name)
+    return "\n\n".join(out)
+
+
+def _data_url(row):
+    # immagine -> data URL per i modelli esterni che la vedono; troppo grande = esclusa
+    path = _store.file_path(row["id"])
+    if os.path.getsize(path) > 15 * 1048576:
+        return None
+    with open(path, "rb") as fh:
+        return "data:%s;base64,%s" % (row["mime"], base64.b64encode(fh.read()).decode())
+
+
+def _native_parts(files):
+    # Per un modello esterno con visione: testo dei file + immagini vere (i video come fotogrammi in ordine).
+    notes, imgs = [], []
+    for f in files or []:
+        row = _store.get_file(f.get("id", ""))
+        if not row:
+            continue
+        if row["kind"] == "text":
+            t = _attach_text([f])
+            if t:
+                notes.append(t)
+        elif row["kind"] == "image":
+            u = _data_url(row)
+            if u:
+                imgs.append(u)
+                notes.append("[Immagine «%s» allegata]" % row["name"])
+            else:
+                notes.append("[Immagine «%s» troppo grande (oltre 15 MB), non inviata]" % row["name"])
+        elif row["kind"] == "video":
+            us = [u for u in (_data_url(fr) for fr in _store.frames_of(row["id"])) if u]
+            if us:
+                imgs += us
+                notes.append("[Video «%s»: seguono %d fotogrammi in ordine temporale]" % (row["name"], len(us)))
+            else:
+                notes.append("[Video «%s» allegato, ma non è stato possibile estrarne i fotogrammi]" % row["name"])
+    return "\n\n".join(notes), imgs
+
+
+def _db_to_oai(chat_id, system, native=False):
+    # Messaggi del database -> formato OpenAI per _chat_to_prompt. Il testo grezzo salvato ("_raw") riproduce byte per
+    # byte quanto generato, cosi' il daemon riusa la cache anche dopo un riavvio del server.
+    msgs = [{"role": "system", "content": system}] if system else []
+    for m in _store.messages(chat_id):
+        if m["role"] == "user":
+            if native and m["files"]:
+                note, imgs = _native_parts(m["files"])
+                txt = (m["content"] + "\n\n" + note).strip() if note else m["content"]
+                if imgs:
+                    msgs.append({"role": "user", "content": [{"type": "text", "text": txt or " "}] +
+                                 [{"type": "image_url", "image_url": {"url": u}} for u in imgs]})
+                else:
+                    msgs.append({"role": "user", "content": txt})
+                continue
+            note = _attach_text(m["files"])
+            msgs.append({"role": "user", "content": (m["content"] + "\n\n" + note).strip() if note else m["content"]})
+        elif m["role"] == "assistant":
+            o = {"role": "assistant", "content": _THINK_RE.sub("", m["content"]).strip(), "_raw": m["raw"]}
+            if m["tool_calls"]:
+                o["tool_calls"] = m["tool_calls"]
+            msgs.append(o)
+        elif m["role"] == "tool":
+            msgs.append({"role": "tool", "content": m["content"], "tool_call_id": m.get("tool_call_id") or ""})
+    return msgs
+
+
+# ---------------------------------------------------------------- generazione
+async def _remote_stream(msgs, up, mt, temp, stops, extra, tools, eff):
+    # Modello esterno compatibile OpenAI: stessi chunk SSE del motore locale, cosi' _gen_round non cambia.
+    body = {"model": up.get("model") or "default", "messages": msgs, "stream": True, "temperature": temp,
+            "stream_options": {"include_usage": True}}
+    if mt and mt < _CTX:
+        body["max_tokens"] = mt
+    if stops:
+        body["stop"] = stops
+    if tools:
+        body["tools"] = tools
+    if eff in ("low", "high", "xhigh"):
+        body["reasoning_effort"] = "high" if eff == "xhigh" else eff
+    for k in ("top_p", "frequency_penalty", "presence_penalty", "seed"):
+        if extra.get(k) is not None:
+            body[k] = extra[k]
+    h = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+    if up.get("key"):
+        h["Authorization"] = "Bearer " + up["key"]
+    url = up["url"].rstrip("/")
+    url = url if url.endswith("/chat/completions") else url + "/chat/completions"
+    resp = None
+    try:
+        req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=h, method="POST")
+        try:
+            resp = await run_in_threadpool(urllib.request.urlopen, req, None, 600)
+        except urllib.error.HTTPError as e:
+            if e.code in (400, 404, 422) and "stream_options" in body:
+                # alcuni server non conoscono stream_options: riprovo senza
+                del body["stream_options"]
+                req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=h, method="POST")
+                try:
+                    resp = await run_in_threadpool(urllib.request.urlopen, req, None, 600)
+                except urllib.error.HTTPError as e2:
+                    raise RuntimeError("Modello esterno (%s): HTTP %d %s" % (url, e2.code, e2.read(400).decode("utf-8", "replace")))
+            else:
+                raise RuntimeError("Modello esterno (%s): HTTP %d %s" % (url, e.code, e.read(400).decode("utf-8", "replace")))
+        if resp.headers.get_content_type() != "text/event-stream":
+            # il server non fa streaming: risposta unica
+            j = json.loads(await run_in_threadpool(resp.read))
+            ch = (j.get("choices") or [{}])[0]
+            ms = ch.get("message") or {}
+            r = ms.get("reasoning_content") or ms.get("reasoning")
+            if r:
+                yield _sse({"choices": [{"index": 0, "delta": {"reasoning_content": r}}]})
+            if ms.get("content"):
+                yield _sse({"choices": [{"index": 0, "delta": {"content": ms["content"]}}]})
+            tcs = [dict(t, id=t.get("id") or "call_" + uuid.uuid4().hex[:8]) for t in ms.get("tool_calls") or []]
+            if tcs:
+                yield _sse({"choices": [{"index": 0, "delta": {"tool_calls": tcs}}]})
+            yield _sse({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if tcs else "stop"}]})
+            u = j.get("usage") or {}
+            yield _sse({"choices": [], "usage": {"completion_tokens": u.get("completion_tokens", 0), "prefill_ms": 0, "decode_ms": 0}})
+            return
+        calls = {}
+        usage = None
+        fin = None
+        it = iter(resp)
+        while True:
+            ln = await run_in_threadpool(next, it, None)
+            if ln is None:
+                break
+            ln = ln.decode("utf-8", "replace").strip()
+            if not ln.startswith("data:"):
+                continue
+            d = ln[5:].strip()
+            if d == "[DONE]":
+                break
+            try:
+                j = json.loads(d)
+            except ValueError:
+                continue
+            if j.get("error"):
+                raise RuntimeError("Modello esterno: %s" % (j["error"].get("message") if isinstance(j["error"], dict) else j["error"]))
+            if j.get("usage"):
+                usage = j["usage"]
+            for ch in j.get("choices") or []:
+                dl = ch.get("delta") or {}
+                r = dl.get("reasoning_content") or dl.get("reasoning")
+                if r:
+                    yield _sse({"choices": [{"index": 0, "delta": {"reasoning_content": r}}]})
+                if dl.get("content"):
+                    yield _sse({"choices": [{"index": 0, "delta": {"content": dl["content"]}}]})
+                for f in dl.get("tool_calls") or []:
+                    c = calls.setdefault(f.get("index", 0), {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                    if f.get("id"):
+                        c["id"] = f["id"]
+                    fn = f.get("function") or {}
+                    c["function"]["name"] += fn.get("name") or ""
+                    c["function"]["arguments"] += fn.get("arguments") or ""
+                if ch.get("finish_reason"):
+                    fin = ch["finish_reason"]
+        if calls:
+            tc = [dict(c, id=c["id"] or "call_" + uuid.uuid4().hex[:8]) for _, c in sorted(calls.items())]
+            yield _sse({"choices": [{"index": 0, "delta": {"tool_calls": tc}}]})
+            fin = "tool_calls"
+        yield _sse({"choices": [{"index": 0, "delta": {}, "finish_reason": fin or "stop"}]})
+        u = usage or {}
+        yield _sse({"choices": [], "usage": {"completion_tokens": u.get("completion_tokens", 0), "prefill_ms": 0, "decode_ms": 0}})
+    except Exception as e:
+        yield _sse({"error": {"message": str(e)}})
+    finally:
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+
+async def _gen_round(run, agen):
+    acc = {"r": "", "c": "", "calls": [], "usage": None, "finish": None, "err": None}
+    try:
+        async for chunk in agen:
+            if run.cancelled:
+                break
+            for line in chunk.split("\n"):
+                if not line.startswith("data:"):
+                    continue
+                d = line[5:].strip()
+                if not d or d == "[DONE]":
+                    continue
+                try:
+                    j = json.loads(d)
+                except ValueError:
+                    continue
+                if j.get("error"):
+                    acc["err"] = (j["error"] or {}).get("message", "errore del motore")
+                    continue
+                if j.get("usage") and not j.get("choices"):
+                    acc["usage"] = j["usage"]
+                    continue
+                ch = (j.get("choices") or [{}])[0]
+                dl = ch.get("delta") or {}
+                if dl.get("reasoning_content"):
+                    acc["r"] += dl["reasoning_content"]
+                    run.emit(t="d", k="r", s=dl["reasoning_content"])
+                if dl.get("content"):
+                    acc["c"] += dl["content"]
+                    run.emit(t="d", k="c", s=dl["content"])
+                if dl.get("tool_calls"):
+                    acc["calls"] = [{k: v for k, v in tc.items() if k != "index"} for tc in dl["tool_calls"]]
+                if ch.get("finish_reason"):
+                    acc["finish"] = ch["finish_reason"]
+    finally:
+        await agen.aclose()
+    return acc
+
+
+async def _exec_tool(run, chat_id, tc, mcp_map):
+    f = tc.get("function") or {}
+    name, cid = f.get("name", ""), tc.get("id") or "call_" + uuid.uuid4().hex[:8]
+    args = _json_args(f.get("arguments", "{}"))
+    ok, text, denied = False, "", False
+    if name in mcp_map:
+        server, tool = mcp_map[name]
+        allow = server in _MCPM.auto()
+        if not allow:
+            fut = asyncio.get_running_loop().create_future()
+            run.approvals[cid] = fut
+            run.emit(t="approve", id=cid, name=name, server=server, tool=tool, args=args)
+            try:
+                allow = await asyncio.wait_for(fut, _APPROVAL_S)
+            except asyncio.TimeoutError:
+                allow, denied, text = False, True, "Nessuna risposta entro il tempo massimo: esecuzione negata."
+            finally:
+                run.approvals.pop(cid, None)
+        if allow:
+            run.emit(t="running", id=cid, name=name)
+            ok, text = await run_in_threadpool(_MCPM.call, server, tool, args)
+        else:
+            denied = True
+            if not text:
+                text = "Esecuzione negata dall'utente."
+    else:
+        text = "La funzione «%s» non può essere eseguita da questo server." % name
+    _store.add_message(chat_id, "tool", text, tool_call_id=cid, name=name, stats={"ok": ok, "denied": denied})
+    run.emit(t="tool", id=cid, name=name, ok=ok, denied=denied, s=text)
+
+
+async def _run_job(run, chat_id, opts, effort, mcp_names, system, upstream=None, mcp_off=None):
+    _CHAT_CTX.set(chat_id)
+    finish = "stop"
+    try:
+        user_tools = opts.get("tools") if isinstance(opts.get("tools"), list) else []
+        mcp_tools, mcp_map = ([], {})
+        if mcp_names:
+            mcp_tools, mcp_map = await run_in_threadpool(_MCPM.tools, mcp_names)
+            if mcp_off:                    # strumenti che l'utente ha escluso dall'elenco del server
+                mcp_map = {k: v for k, v in mcp_map.items() if v[1] not in (mcp_off.get(v[0]) or [])}
+                mcp_tools = [t for t in mcp_tools if t["function"]["name"] in mcp_map]
+            missing = [n for n in mcp_names if n not in {v[0] for v in mcp_map.values()}]
+            if missing:
+                run.emit(t="note", s="Server MCP non raggiungibili: " + ", ".join(missing))
+        tools = [t for t in user_tools if isinstance(t, dict)] + mcp_tools
+        mt, temp, stops, extra, _t = _opts(opts)
+        eff = effort if effort in _EFFORTS else "high"
+        rounds = 0
+        while True:
+            has_files = any(m["files"] for m in _store.messages(chat_id) if m["role"] == "user")
+            if has_files and _VISION_URL and not upstream:
+                run.emit(t="status", s="Descrivo gli allegati…")
+            msgs = await run_in_threadpool(_db_to_oai, chat_id, system, bool(upstream))
+            run.emit(t="start")
+            t0 = time.time()
+            if upstream:
+                oai = [{k: v for k, v in m.items() if k != "_raw"} for m in msgs]
+                acc = await _gen_round(run, _remote_stream(oai, upstream, mt, temp, stops, extra, tools, eff))
+            else:
+                prompt = _chat_to_prompt(msgs, tools, eff)
+                acc = await _gen_round(run, _stream(prompt, mt, temp, stops, extra, tools))
+            if acc["err"]:
+                run.emit(t="error", s=acc["err"])
+                run.status = "error"
+                return
+            content = ("<think>%s</think>" % acc["r"] if acc["r"] else "") + acc["c"]
+            u = acc["usage"] or {}
+            stats = {"tok": u.get("completion_tokens", 0), "prefill_ms": u.get("prefill_ms", 0), "decode_ms": u.get("decode_ms", 0),
+                     "s": round(time.time() - t0, 1), "effort": eff, "cancelled": run.cancelled}
+            if not content.strip() and not acc["calls"]:
+                finish = "cancelled" if run.cancelled else "empty"
+                break
+            raw = None if upstream else _RAW.get((acc["c"].strip(), _render_calls(acc["calls"])))
+            mid = _store.add_message(chat_id, "assistant", content, raw=raw, tool_calls=acc["calls"] or None, stats=stats)
+            run.emit(t="msg", id=mid, stats=stats, calls=acc["calls"])
+            if run.cancelled:
+                finish = "cancelled"
+                break
+            if not acc["calls"]:
+                break
+            if rounds >= _MAX_ROUNDS:
+                finish = "tool_limit"
+                run.emit(t="note", s="Raggiunto il limite di %d giri di strumenti." % _MAX_ROUNDS)
+                break
+            for tc in acc["calls"]:
+                await _exec_tool(run, chat_id, tc, mcp_map)
+                if run.cancelled:
+                    break
+            rounds += 1
+        run.emit(t="done", finish=finish)
+    except asyncio.CancelledError:
+        run.emit(t="error", s="Interrotto")
+        run.status = "error"
+        raise
+    except Exception as e:
+        _log("run %s failed: %s" % (run.id, e))
+        run.emit(t="error", s=str(e))
+        run.status = "error"
+    finally:
+        if run.status == "running":
+            run.status = "done"
+        run.t_end = time.time()
+        if _ACTIVE.get(chat_id) == run.id:
+            _ACTIVE.pop(chat_id, None)
+        for fut in list(run.approvals.values()):
+            if not fut.done():
+                fut.set_result(False)
+
+
+# ---------------------------------------------------------------- API: chat
+@app.get("/api/capabilities", dependencies=G)
+def api_caps():
+    return {"vision": bool(_VISION_URL), "max_upload_mb": _MAX_UP // 1048576, "efforts": list(_EFFORTS)}
+
+
+@app.get("/api/chats", dependencies=G)
+async def api_chats(q: str = ""):
+    return {"chats": await run_in_threadpool(_store.search_chats, q) if q.strip() else await run_in_threadpool(_store.list_chats),
+            "active": list(_ACTIVE)}
+
+
+@app.post("/api/chats", dependencies=G)
+async def api_chat_new(request: Request):
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    c = _store.create_chat(str(body.get("title") or "")[:120], body.get("effort") or "", body.get("mcp") or [])
+    for m in body.get("messages") or []:               # importazione della vecchia cronologia del browser
+        if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str):
+            _store.add_message(c["id"], m["role"], m["content"])
+    return _store.get_chat(c["id"])
+
+
+@app.get("/api/chats/{cid}", dependencies=G)
+def api_chat(cid: str):
+    c = _store.get_chat(cid)
+    if not c:
+        raise HTTPException(404, "chat non trovata")
+    rid = _ACTIVE.get(cid)
+    run = _RUNS.get(rid) if rid else None
+    return {"chat": c, "messages": _store.messages(cid), "run": {"id": run.id, "base": run.base} if run else None}
+
+
+@app.patch("/api/chats/{cid}", dependencies=G)
+async def api_chat_patch(cid: str, request: Request):
+    if not _store.get_chat(cid):
+        raise HTTPException(404, "chat non trovata")
+    b = await request.json()
+    title = b.get("title")
+    eff = b.get("effort")
+    return _store.update_chat(cid, title=str(title)[:120] if isinstance(title, str) else None, pinned=b.get("pinned"),
+                              effort=eff if eff in _EFFORTS + ("",) else None,
+                              mcp=[str(x) for x in b["mcp"]] if isinstance(b.get("mcp"), list) else None)
+
+
+@app.delete("/api/chats/{cid}", dependencies=G)
+def api_chat_del(cid: str):
+    if cid in _ACTIVE:
+        raise HTTPException(409, "risposta in corso")
+    for fid in _store.delete_chat(cid):
+        try:
+            os.remove(_store.file_path(fid))
+        except OSError:
+            pass
+    return {"ok": True}
+
+
+@app.post("/api/chats/{cid}/send", dependencies=G)
+async def api_send(cid: str, request: Request):
+    chat = _store.get_chat(cid)
+    if not chat:
+        raise HTTPException(404, "chat non trovata")
+    if cid in _ACTIVE:
+        raise HTTPException(409, "c'è già una risposta in corso")
+    b = await request.json()
+    text = str(b.get("text") or "").strip()
+    if b.get("regenerate"):
+        _store.delete_messages_after_last_user(cid)
+    elif text or b.get("files"):
+        fl = []
+        for fid in b.get("files") or []:
+            r = _store.get_file(str(fid))
+            if r and r["chat_id"] == cid and r["kind"] in ("image", "video", "text"):
+                fl.append({"id": r["id"], "name": r["name"], "mime": r["mime"], "kind": r["kind"], "size": r["size"]})
+        _store.add_message(cid, "user", text, files=fl)
+        if not chat["title"]:
+            t = (text or (fl[0]["name"] if fl else "")).splitlines()[0][:48] if (text or fl) else ""
+            _store.update_chat(cid, title=t or "Nuova chat")
+    else:
+        raise HTTPException(400, "messaggio vuoto")
+    eff = b.get("effort") if b.get("effort") in _EFFORTS else ""
+    mcp_names = [str(x) for x in (b.get("mcp") or [])]
+    _store.update_chat(cid, effort=eff, mcp=mcp_names)
+    msgs = _store.messages(cid)
+    _prune_runs()
+    run = _Run(cid, msgs[-1]["id"] if msgs else 0)
+    _RUNS[run.id] = run
+    _ACTIVE[cid] = run.id
+    opts = b.get("opts") if isinstance(b.get("opts"), dict) else {}
+    off = {str(k): [str(x) for x in v] for k, v in (b.get("mcp_off") or {}).items() if isinstance(v, list)} \
+        if isinstance(b.get("mcp_off"), dict) else {}
+    u = b.get("upstream") if isinstance(b.get("upstream"), dict) else {}
+    up = {"url": str(u.get("url") or "").strip(), "key": str(u.get("key") or "").strip(), "model": str(u.get("model") or "").strip()} \
+        if str(u.get("url") or "").strip().lower().startswith(("http://", "https://")) else None
+    run.task = asyncio.create_task(_run_job(run, cid, opts, eff, mcp_names, str(b.get("system") or "").strip(), up, off))
+    return {"run": run.id, "base": run.base, "chat": _store.get_chat(cid)}
+
+
+@app.post("/api/runs/{rid}/cancel", dependencies=G)
+async def api_run_cancel(rid: str):
+    run = _RUNS.get(rid)
+    if not run:
+        raise HTTPException(404, "run non trovato")
+    run.cancelled = True
+    for fut in list(run.approvals.values()):
+        if not fut.done():
+            fut.set_result(False)
+    await run_in_threadpool(_cancel)
+    return {"ok": True}
+
+
+@app.post("/api/runs/{rid}/approve", dependencies=G)
+async def api_run_approve(rid: str, request: Request):
+    run = _RUNS.get(rid)
+    b = await request.json()
+    fut = run.approvals.get(str(b.get("id"))) if run else None
+    if not fut or fut.done():
+        raise HTTPException(404, "nessuna richiesta di consenso in attesa")
+    if b.get("always") and b.get("allow") and b.get("server"):
+        _MCPM.set_auto(str(b["server"]), True)
+    fut.set_result(bool(b.get("allow")))
+    return {"ok": True}
+
+
+@app.websocket("/ws/runs/{rid}")
+async def ws_run(ws: WebSocket, rid: str):
+    if not _origin_ok(ws.headers):
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    run = _RUNS.get(rid)
+    if not run:
+        await ws.send_json({"t": "gone"})
+        await ws.close()
+        return
+    try:
+        i = int(ws.query_params.get("after", "0"))
+    except ValueError:
+        i = 0
+    try:
+        while True:
+            if i < len(run.events):
+                ch = run.events[i:i + 400]
+                await ws.send_json({"t": "events", "from": i, "events": ch})
+                i += len(ch)
+                continue
+            if run.status != "running":
+                await ws.send_json({"t": "end", "status": run.status})
+                break
+            await _idle(ws, 0.05)
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+
+
+# ---------------------------------------------------------------- API: file
+_IMG = {"image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif"}
+_VID = {"video/mp4", "video/webm", "video/ogg", "video/quicktime", "video/x-matroska"}
+_TXT_EXT = {".txt", ".md", ".csv", ".json", ".log", ".py", ".js", ".ts", ".html", ".css", ".c", ".cpp", ".h", ".java", ".go",
+            ".rs", ".sh", ".yaml", ".yml", ".toml", ".xml", ".sql", ".ini", ".tsv"}
+
+
+def _kind(mime, name):
+    m = (mime or "").lower().split(";")[0].strip()
+    if m in _IMG:
+        return "image"
+    if m in _VID:
+        return "video"
+    if m.startswith("text/") or m in ("application/json", "application/xml") or os.path.splitext(name.lower())[1] in _TXT_EXT:
+        return "text"
+    return None
+
+
+@app.post("/api/files", dependencies=G)
+async def api_upload(request: Request, chat: str, name: str = "file", type: str = "", parent: str = ""):
+    if not _store.get_chat(chat):
+        raise HTTPException(404, "chat non trovata")
+    name = os.path.basename(name.replace("\\", "/"))[:120] or "file"
+    kind = _kind(type, name)
+    if kind is None:
+        raise HTTPException(415, "tipo di file non supportato (immagini, video e file di testo)")
+    if parent:                       # fotogramma estratto da un video
+        p = _store.get_file(parent)
+        if not p or p["kind"] != "video" or p["chat_id"] != chat or kind != "image":
+            raise HTTPException(400, "fotogramma non valido")
+        kind = "frame"
+    try:
+        if int(request.headers.get("content-length") or 0) > _MAX_UP:
+            raise HTTPException(413, "file troppo grande (limite %d MB)" % (_MAX_UP // 1048576))
+    except ValueError:
+        pass
+    fid = _store.new_id()
+    path, size = _store.file_path(fid), 0
+    try:
+        with open(path, "wb") as f:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > _MAX_UP:
+                    raise HTTPException(413, "file troppo grande (limite %d MB)" % (_MAX_UP // 1048576))
+                f.write(chunk)
+    except BaseException:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise
+    _store.add_file(fid, chat, name, (type or "").split(";")[0].strip().lower() or "application/octet-stream", size, kind, parent or None)
+    return {"id": fid, "name": name, "mime": type, "kind": kind, "size": size}
+
+
+@app.get("/api/files/{fid}", dependencies=G)
+def api_file(fid: str):
+    r = _store.get_file(fid)
+    if not r or not os.path.isfile(_store.file_path(fid)):
+        raise HTTPException(404, "file non trovato")
+    media = r["mime"] if r["kind"] in ("image", "video", "frame") else "text/plain; charset=utf-8"
+    return _FR(_store.file_path(fid), media_type=media,
+               headers={"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox"})
+
+
+# ---------------------------------------------------------------- API: MCP
+@app.get("/api/mcp", dependencies=G)
+async def api_mcp():
+    return {"servers": await run_in_threadpool(_MCPM.status)}
+
+
+@app.post("/api/mcp/http", dependencies=G)
+async def api_mcp_add(request: Request):
+    b = await request.json()
+    tok = str(b.get("token") or "").strip()
+    try:
+        n = _MCPM.add_http(str(b.get("name") or ""), str(b.get("url") or ""), {"Authorization": "Bearer " + tok} if tok else {})
+    except _mcp.McpError as e:
+        raise HTTPException(400, str(e))
+    return {"name": n}
+
+
+@app.delete("/api/mcp/http/{name}", dependencies=G)
+async def api_mcp_del(name: str):
+    _MCPM.remove_http(name)
+    return {"ok": True}
+
+
+@app.post("/api/mcp/{name}/connect", dependencies=G)
+async def api_mcp_connect(name: str):
+    try:
+        await run_in_threadpool(_MCPM.client, name)
+    except _mcp.McpError as e:
+        return {"ok": False, "error": str(e)}
+    return {"ok": True}
+
+
+@app.post("/api/mcp/{name}/auto", dependencies=G)
+async def api_mcp_auto(name: str, request: Request):
+    _MCPM.set_auto(name, bool((await request.json()).get("auto")))
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- API: storico e contatori
+@app.get("/api/history", dependencies=G)
+async def api_history(seconds: float = 90, points: int = 90):
+    return await run_in_threadpool(_store.history, seconds, points)
+
+
+@app.post("/api/counters/reset", dependencies=G)
+async def api_counters_reset(request: Request):
+    b = await request.json()
+    if b.get("energy"):
+        _EN["wh"].clear()
+        _EN["cpu_wh"] = 0.0
+        _EN["since"] = time.time()
+        _energy_save()
+    if b.get("tokens"):
+        _store.reset_requests()
+        with _MLOCK:
+            _MET["reqs"].clear()
+            _MET["prev"] = (0, 0)
+            _MET["tot"].update(requests=0, tokens=0, decode_ms=0.0, prefill_ms=0.0, **{"in": 0, "cin": 0, "cout": 0, "inexact": 0})
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- campionatore dello storico hardware
+def _sampler():
+    while True:
+        try:
+            s = _snapshot()
+            g = (s["gpus"] or [{}])[0]
+            c = s["cpu"] or {}
+            p = g.get("pcie") or {}
+            lv = (s["gen"] or {}).get("live")
+            tps = lv["tps"] if lv and lv.get("phase") == "decode" and lv.get("tps") else None
+            _store.add_sample(time.time(), (g.get("util"), g.get("temp"), g.get("power_w"), c.get("util"),
+                                            p.get("rx_gbs"), p.get("tx_gbs"), tps))
+        except Exception as e:
+            _log("sampler: %s" % e)
+        time.sleep(1.0 - (time.time() % 1.0))
+
+
+threading.Thread(target=_sampler, daemon=True, name="q4-sampler").start()
