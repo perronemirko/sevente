@@ -7,8 +7,7 @@
 // hybrid. Reuses the arch-agnostic kernels in namespace gk (compiled in src/qwen/4/CUDA/forward_cuda_kernels.cu).
 // All weights uploaded to VRAM (the model fits a 24 GB RTX 4090); experts that do not fit the
 // Q4_EXPERT_VRAM_PCT/GB budget stay in host pinned RAM (zero-copy via UVA) and can be rebalanced at
-// runtime via rebalance_experts() (port da qwen4). QSA indexer stage 1-5 via Q4_QSA=1 (port da qwen4,
-// richiede i tensori attention.indexer.* nel GGUF). NO PLE / hyper-connections.
+// runtime via rebalance_experts() (port da qwen4). NO QSA / PLE / hyper-connections.
 // CUDA-graph decode via Q4_GRAPH=1 (port da qwen4). Correctness-first
 // path; prefill = per-token loop. C++14 / CUDA 12.8.
 #include "qwen/3.6/forward_cuda.h"
@@ -58,9 +57,6 @@ struct Q36GpuForward::Impl {
         // attention
         DevW attn_q, attn_k, attn_v, attn_o;
         float *qn = nullptr, *kn = nullptr;
-        // QSA indexer (solo layer full-attn, solo se qsa_on e il modello ha i tensori indexer)
-        DevW idx_q, idx_k;
-        float *iqn = nullptr, *ikn = nullptr;
         // moe
         DevW gate_inp, gate_shexp, up_shexp, down_shexp, gate_inp_shexp;
         const uint8_t** gtab = nullptr, * *utab = nullptr, **dtab = nullptr;
@@ -109,8 +105,6 @@ struct Q36GpuForward::Impl {
     int *pb_ids = nullptr;
     // MoE raggruppato per esperto (k_moe_bucket/k_moe_gate_up_grp/k_moe_down_grp): bucket scratch
     int *pb_moe = nullptr;
-    // QSA sparse prefill: partial softmax state per token per head (split-K)
-    float *pb_pm = nullptr, *pb_pl = nullptr, *pb_pacc = nullptr;
 
     // MTP
     bool mtp_on = false;
@@ -131,55 +125,13 @@ struct Q36GpuForward::Impl {
     bool graph_on = false;
     int* d_pos = nullptr;     // posizione corrente sul device (usata solo con graph_on)
     bool fuse = false;        // Q4_FUSE=1: fonde matvec indipendenti (stesso x, stesso K) in un k_matvec_multi
-    // QSA indexer (port da qwen4): Q4_QSA=1 + modello con attention.indexer.* (idx_q_proj/idx_k_proj/
-    // idx_q_norm/idx_k_norm per layer full-attn). Cache: raw key per token (idx_raw) + pooled key per
-    // block (idx_pool, mean -> norm -> rope sul primo membro). Selection: top-k pool -> celle (k_idx_topk
-    // + k_sel_expand) + attention sparsa sulle celle (k_attn_sparse[_q8]). Costo CONSTANT in ctx sopra
-    // kSelMax. Senza i tensori indexer nel GGUF qsa_on resta false (warning al ctor).
-    std::vector<float*> idx_raw, idx_pool;   // per layer full-attn: [max_ctx*idx_dim], [n_pool_cap*idx_dim]
-    int idx_dim = 0, idx_n_head = 0, idx_kpool = 0, idx_top_k = 0;
-    int idx_pool_cap = 0;   // ceil(max_ctx / idx_kpool): grid fissa di k_idx_score (graph mode)
-    size_t idx_bytes = 0;
-    bool qsa_on = false;
-    // scratch QSA: raw key (idx_dim), query (idx_n_head*idx_dim), score (idx_pool_cap), selection list
-    float *d_iqraw = nullptr, *d_iq = nullptr, *d_iscore = nullptr;
-    int *d_sel_pool = nullptr, *d_sel_cells = nullptr, *d_sel_n = nullptr;
-    int attn_ns_sparse = 0;   // ns del path sparse (tetto n_sel, non max_ctx)
-    // Bulk-upload --mmap (port da qwen4): UN cudaMemcpyAsync dell'intero GGUF in un device buffer,
-    // poi repoint di ogni tensore quantizzato. bulk_dev = device buffer che mirrorano ogni mmap
-    // (per dev_ptr test). bulk_host_reg = host mmap registrati con cudaHostRegister (unregister al dtor).
-    bool bulk_vram = false;
-    std::vector<std::pair<const uint8_t*, size_t>> bulk_dev;
-    std::vector<std::pair<void*, size_t>> bulk_host_reg;
-    bool dev_ptr(const void* p) const {
-        for (size_t i = 0; i < bulk_dev.size(); ++i) {
-            const uintptr_t a = (uintptr_t)bulk_dev[i].first;
-            const uintptr_t b = a + bulk_dev[i].second;
-            if ((uintptr_t)p >= a && (uintptr_t)p < b) return true;
-        }
-        return false;
-    }
-    // Expert ring prefill (port da qwen4, implementazione CORRETTA): gli expert spill (host pinned)
-    // di ogni layer vengono streammati UNA volta in slot VRAM a 3 regioni (gate|up|down) e le tabelle
-    // ring-aware (gtab/utab/dtab) vengono uploadate su device: il MoE di prefill legge da VRAM invece
-    // che via PCIe/UVA. Dietro Q4_PF_RING (default off => path dense bit-identico).
-    // Differenze dallo stub qwen4: (1) slot a 3 regioni distinte (gate/up/down hanno offset propri,
-    // lo stub usava lo stesso ptr per tutti e tre); (2) la tabella ring-aware e' h2d'da su device
-    // (lo stub passava un vector host pageable al kernel); (3) slot fissi, niente event/LRU: o tutti
-    // gli expert spill di un layer ci stanno nel budget, o il ring resta disattivato.
-    bool exp_ring_on = false;
-    bool ring_init_done = false;
-    int ring_slots = 0;
-    size_t ring_slot_bytes = 0;
-    std::vector<void*> ring_dev;                                  // [ring_slots] slot VRAM (slot_bytes ciascuno)
-    std::vector<const uint8_t**> ring_gtab, ring_utab, ring_dtab; // [NL] tabelle puntatori su device
 #ifndef Q4_CUDA_EMU
     cudaStream_t gstream = nullptr;
     std::vector<cudaGraphExec_t> gexec;   // [0] = senza testa LM, [1] = con testa LM
 #endif
 
-    Impl(const Model& mm, int ctx, bool kvh, bool kq8, bool kq4, double evp, bool bulk)
-        : m(mm), h(mm.hp), max_ctx(ctx), kv_host(kvh), kv_q8(kq8 || kq4), kv_q4(kq4), expert_vram_pct(evp), bulk_vram(bulk) {}
+    Impl(const Model& mm, int ctx, bool kvh, bool kq8, bool kq4, double evp)
+        : m(mm), h(mm.hp), max_ctx(ctx), kv_host(kvh), kv_q8(kq8 || kq4), kv_q4(kq4), expert_vram_pct(evp) {}
 
     // ---------------------------------------------------------------- helpers
     float* dalloc_f(size_t n) {
@@ -204,17 +156,11 @@ struct Q36GpuForward::Impl {
     }
     DevW up(const TensorInfo* t) {
         DevW d;
-        // bulk-upload --mmap (port da qwen4): la tensor data e' gia' in VRAM (repointed by the single
-        // cudaMemcpyAsync del ctor). Wrap it directly: no new alloc, no H2D copy.
-        if (bulk_vram && dev_ptr(t->data)) {
-            d.p = (uint8_t*)t->data;
-        } else {
-            void* p = dmalloc(t->nbytes);
-            dev_allocs.push_back(p);
-            h2d(p, t->data, t->nbytes);
-            dense_bytes += t->nbytes;
-            d.p = (uint8_t*)p;
-        }
+        void* p = dmalloc(t->nbytes);
+        dev_allocs.push_back(p);
+        h2d(p, t->data, t->nbytes);
+        dense_bytes += t->nbytes;
+        d.p = (uint8_t*)p;
         d.type = (int)t->type;
         d.K = (int)t->ne[0];
         d.rows = t->nelems() / t->ne[0];
@@ -303,7 +249,6 @@ struct Q36GpuForward::Impl {
 
     void deltanet(int il);
     void full_attn(int il);
-    void qsa_indexer(int il);   // QSA stage 1: raw key + pooled key + score (layer full-attn)
     void moe(int il);
     void body(bool head);
 #ifndef Q4_CUDA_EMU
@@ -317,14 +262,11 @@ struct Q36GpuForward::Impl {
     // tokens (same contract as GpuForward). qwen3.6 has NO PLE and NO QSA: the blob is only the
     // recurrent state + pos/mtp_pos.
     std::vector<float*> sn_conv, sn_ssm;
-    std::vector<std::vector<float>> sn_idx_raw, sn_idx_pool;   // snapshot cache QSA (host)
     bool sn_allocated = false;
     int sn_pos = -1, sn_mtp_pos = 0;
     size_t conv_elems() const;
     size_t ssm_elems() const;
     size_t state_base_floats() const;
-    size_t qsa_raw_live_floats() const;
-    size_t qsa_pool_live_floats() const;
     bool allocate_snapshot_();
     bool save_state_();
     bool restore_state_(int n);
@@ -338,11 +280,6 @@ struct Q36GpuForward::Impl {
 #endif
         for (void* p : dev_allocs) dfree(p);
         for (void* p : host_allocs) hostfree(p);
-        // bulk-upload --mmap: unpin the registered host mmaps (the GGUFFile munmaps them later).
-        // Real CUDA only: the emulator has no pinned-memory runtime (bulk_host_reg stays empty).
-#ifndef Q4_CUDA_EMU
-        for (auto& r : bulk_host_reg) cudaHostUnregister(r.first);
-#endif
     }
 };
 
@@ -395,45 +332,6 @@ void Q36GpuForward::Impl::deltanet(int il) {
     check("deltanet.ssm_out", il, d_blk, E);
 }
 
-// ------------------------------------------------------------------ QSA indexer (stage 1, port da qwen4)
-// Raw key per token (idx_raw, no norm/rope) + pooled key per block (idx_pool: mean -> norm -> rope sul
-// primo membro) + score dei pool live contro la query. Side path: la selection/attention restano
-// gestite da full_attn (stage 4/5). Graph mode: offset/branching da device (d_pos).
-void Q36GpuForward::Impl::qsa_indexer(int il) {
-    const LayerDev& L = ld[il];
-    const int D = idx_dim, nh_i = idx_n_head, kp = idx_kpool;
-    // graph mode: pos vive su device (d_pos), tutti gli offset/branching dipendono da device.
-    const int* dp = graph_on ? d_pos : nullptr;
-    // raw key: proietta cur e scrive DIRETTAMENTE nella cella di cache (no norm, no rope).
-    // graph mode: k_matvec_pos scrive a idx_raw[*dpos*D + r] (offset da device, non da pos host).
-    if (dp) {
-        const int nl = pick_nl(L.idx_k.type, L.idx_k.K), blk = mv_block(D, nl, kMvBlock), rpb = (blk / 32) * (32 / nl);
-        Q4_LAUNCH(gk::k_matvec_pos, cdiv(D, rpb), blk, xs_bytes(L.idx_k.K), L.idx_k.type, L.idx_k.p, L.idx_k.rb,
-                  L.idx_k.K, D, d_cur, idx_raw[il], nl, dp, (int64_t)D);
-    } else {
-        mv(L.idx_k, d_cur, idx_raw[il] + (size_t)pos * D, D);
-    }
-    // build della pooled key solo quando un block di kp celle si e' completato (pos+1 == multiplo di kp).
-    // graph mode: il kernel decide da d_pos (early-exit se non boundary); grid fissa = 1.
-    if (dp) {
-        Q4_LAUNCH(gk::k_idx_pool, 1, kSmBlock, (size_t)(2 * D + 32) * sizeof(float), idx_raw[il], L.ikn,
-                  idx_pool[il], 0, h.rope_base, h.rms_eps, D, h.rope_dim, kp, dp);
-    } else if ((pos + 1) % kp == 0) {
-        const int p = pos / kp;
-        Q4_LAUNCH(gk::k_idx_pool, 1, kSmBlock, (size_t)(2 * D + 32) * sizeof(float), idx_raw[il], L.ikn,
-                  idx_pool[il], p, h.rope_base, h.rms_eps, D, h.rope_dim, kp, nullptr);
-    }
-    // query: proietta cur in scratch, poi per-head RMS-norm + rope a pos.
-    mv(L.idx_q, d_cur, d_iqraw, (int64_t)nh_i * D);
-    Q4_LAUNCH(gk::k_idx_q, nh_i, kSmBlock, (size_t)(D + 32) * sizeof(float), d_iqraw, L.iqn, d_iq,
-              pos, dp, h.rope_base, h.rms_eps, D, h.rope_dim);
-    // score di ogni pool live contro la query (causal self-mask dentro il kernel).
-    // graph mode: grid fissa = idx_pool_cap (i pool invisibili scrivono -inf, k_idx_topk li clampa).
-    const int n_pool = graph_on ? idx_pool_cap : (pos + kp) / kp;   // ceil((pos+1)/kp)
-    Q4_LAUNCH(gk::k_idx_score, n_pool, kSmBlock, (size_t)(D + 32) * sizeof(float), d_iq, idx_pool[il],
-              d_iscore, pos, dp, nh_i, D, kp, 1.0f / sqrtf((float)D));
-}
-
 // ------------------------------------------------------------------ full attention
 void Q36GpuForward::Impl::full_attn(int il) {
     const LayerDev& L = ld[il];
@@ -441,43 +339,10 @@ void Q36GpuForward::Impl::full_attn(int il) {
     if (pos >= max_ctx) throw std::runtime_error("context over max_ctx");
     // graph mode: pos letto da device (d_pos), cosi' lo stesso graph vale per ogni posizione.
     const int* dp = graph_on ? d_pos : nullptr;
-    if (qsa_on) qsa_indexer(il);
     {
         // fused: 3 matvec indipendenti su d_cur (stesso K=E): attn_q | attn_k | attn_v
         const Seg sg[3] = {{&L.attn_q, d_qf, L.attn_q.rows}, {&L.attn_k, d_kraw, L.attn_k.rows}, {&L.attn_v, d_vraw, L.attn_v.rows}};
         mv_group(sg, 3, d_cur);
-    }
-    // QSA stage 4/5 (port da qwen4): attention sparsa sulle celle selezionate. La decisione e' host-side
-    // e deterministica: quando il CEILING della selection (kSelMax = kpool*(top_k/kpool)+kpool-1) e'
-    // sotto il contesto, la scan densa costa meno di quella sparsa. Sotto ctx <= 2048 la selection
-    // copre tutto, quindi il path DENSO resta bit-identico all'oracolo CPU. Sotto CUDA graph il path
-    // sparse e' SEMPRE usato (il graph e' catturato una volta, pos e' device-driven, il gate host
-    // pos+1>kSelMax non puo' funzionare).
-    const bool sparse = qsa_on && idx_kpool > 0 && idx_top_k > 0 &&
-                        (graph_on || pos + 1 > gk::kSelMax);
-    if (sparse) {
-        // graph mode: n_pool/n_top calcolati device-side da k_idx_topk da d_pos (grid fissa).
-        const int n_pool = graph_on ? idx_pool_cap : (pos + idx_kpool) / idx_kpool;
-        const int n_top = graph_on ? (idx_top_k / idx_kpool) : std::min(n_pool, idx_top_k / idx_kpool);
-        Q4_LAUNCH(gk::k_idx_topk, 1, kSmBlock, gk::kIdxTopkSmem, d_iscore, n_pool, n_top, d_sel_pool, d_sel_n,
-                  dp, idx_kpool, idx_pool_cap);
-        Q4_LAUNCH(gk::k_sel_expand, 1, kSmBlock, 0, d_sel_pool, d_sel_n, idx_kpool, pos, dp, d_sel_cells, d_sel_n + 1);
-        if (kv_q8) {
-            Q4_LAUNCH(gk::k_attn_prep_q8, nh + nkv, kSmBlock, (size_t)(2 * Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
-                      d_q, d_gattn, kq8[il], vq8[il], nh, Dh, kvd, h.rope_dim, pos, dp, h.rope_base, h.rms_eps, nkv, kv_seg);
-            Q4_LAUNCH(gk::k_attn_sparse_q8, dim3(nh, attn_ns_sparse), kSmBlock, (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float),
-                      d_q, kq8[il], vq8[il], d_sel_cells, d_sel_n + 1, d_pm, d_pl, d_pacc,
-                      nh, nkv, Dh, kv_seg, attn_ns_sparse, 1.0f / sqrtf((float)Dh));
-        } else {
-            Q4_LAUNCH(gk::k_attn_prep, nh + nkv, kSmBlock, (size_t)(Dh + 32) * sizeof(float), d_qf, d_kraw, d_vraw, L.qn, L.kn,
-                      d_q, d_gattn, kcache[il], vcache[il], nh, Dh, kvd, h.rope_dim, pos, dp, h.rope_base, h.rms_eps);
-            Q4_LAUNCH(gk::k_attn_sparse, dim3(nh, attn_ns_sparse), kSmBlock, (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float),
-                      d_q, kcache[il], vcache[il], d_sel_cells, d_sel_n + 1, d_pm, d_pl, d_pacc,
-                      nh, nkv, Dh, kvd, attn_ns_sparse, 1.0f / sqrtf((float)Dh));
-        }
-        Q4_LAUNCH(gk::k_attn_comb, nh, kSmBlock, (size_t)(attn_ns_sparse + 32) * sizeof(float), d_pm, d_pl, d_pacc, d_gattn, d_att, Dh, attn_ns_sparse);
-        mv(L.attn_o, d_att, d_blk, E);
-        return;
     }
     if (kv_q8) {
         // KV quantizzato Q8 per segment (seg = head_dim+4 byte): kernel q8, cache in kq8/vq8 (device o host pinned).
@@ -683,9 +548,8 @@ void Q36GpuForward::Impl::reset_states_() {
 
 // ------------------------------------------------------------------ state snapshot (prefix reuse)
 // The ONLY recurrent state of qwen3.6 is the DeltaNet one (conv window + ssm matrix) per recurrent
-// layer: there is NO PLE ring. The KV cache is positional: restoring the recurrent state at position n
-// is enough, because the K/V rows [0..n) belong to the same tokens. With Q4_QSA=1 the indexer caches
-// (idx_raw/idx_pool) are part of the state too (port da qwen4): they are snapshot/restored alongside.
+// layer: there is NO PLE ring and NO QSA indexer cache. The KV cache is positional: restoring the
+// recurrent state at position n is enough, because the K/V rows [0..n) belong to the same tokens.
 size_t Q36GpuForward::Impl::conv_elems() const {
     return (size_t)(kc - 1) * conv_dim;
 }
@@ -698,19 +562,6 @@ size_t Q36GpuForward::Impl::state_base_floats() const {
         if (st_conv[i]) n += conv_elems();
         if (st_ssm[i]) n += ssm_elems();
     }
-    return n;
-}
-size_t Q36GpuForward::Impl::qsa_raw_live_floats() const {
-    if (!qsa_on || pos <= 0 || idx_dim <= 0) return 0;
-    size_t n = 0;
-    for (float* p : idx_raw) if (p) n += (size_t)pos * idx_dim;
-    return n;
-}
-size_t Q36GpuForward::Impl::qsa_pool_live_floats() const {
-    if (!qsa_on || pos <= 0 || idx_dim <= 0 || idx_kpool <= 0) return 0;
-    const size_t pools = (size_t)pos / (size_t)idx_kpool;
-    size_t n = 0;
-    for (float* p : idx_pool) if (p) n += pools * idx_dim;
     return n;
 }
 bool Q36GpuForward::Impl::allocate_snapshot_() {
@@ -732,25 +583,6 @@ bool Q36GpuForward::Impl::save_state_() {
         if (st_conv[i]) d2d(sn_conv[i], st_conv[i], conv_elems() * sizeof(float));
         if (st_ssm[i]) d2d(sn_ssm[i], st_ssm[i], ssm_elems() * sizeof(float));
     }
-    // QSA indexer caches (port da qwen4): snapshot su host (vettori), non serve device scratch.
-    if (qsa_on) {
-        const size_t raw_n = (size_t)pos * idx_dim;
-        const size_t pool_n = idx_kpool > 0 ? (size_t)pos / idx_kpool * idx_dim : 0;
-        sn_idx_raw.assign(idx_raw.size(), {});
-        sn_idx_pool.assign(idx_pool.size(), {});
-        for (size_t i = 0; i < idx_raw.size(); ++i) {
-            if (idx_raw[i] && raw_n) {
-                sn_idx_raw[i].resize(raw_n);
-                d2h(sn_idx_raw[i].data(), idx_raw[i], raw_n * sizeof(float));
-            }
-        }
-        for (size_t i = 0; i < idx_pool.size(); ++i) {
-            if (idx_pool[i] && pool_n) {
-                sn_idx_pool[i].resize(pool_n);
-                d2h(sn_idx_pool[i].data(), idx_pool[i], pool_n * sizeof(float));
-            }
-        }
-    }
     dsync();
     sn_pos = pos;
     sn_mtp_pos = mtp_pos;
@@ -758,31 +590,9 @@ bool Q36GpuForward::Impl::save_state_() {
 }
 bool Q36GpuForward::Impl::restore_state_(int n) {
     if (!sn_allocated || sn_pos < 0 || sn_pos != n) return false;
-    // Validazione completa QSA prima di modificare lo stato GPU (come qwen4).
-    if (qsa_on) {
-        if (sn_idx_raw.size() != idx_raw.size() || sn_idx_pool.size() != idx_pool.size()) return false;
-        const size_t raw_n = (size_t)sn_pos * idx_dim;
-        const size_t pool_n = idx_kpool > 0 ? (size_t)sn_pos / idx_kpool * idx_dim : 0;
-        for (size_t i = 0; i < idx_raw.size(); ++i) {
-            const size_t expected = idx_raw[i] ? raw_n : 0;
-            if (sn_idx_raw[i].size() != expected) return false;
-        }
-        for (size_t i = 0; i < idx_pool.size(); ++i) {
-            const size_t expected = idx_pool[i] ? pool_n : 0;
-            if (sn_idx_pool[i].size() != expected) return false;
-        }
-    }
     for (size_t i = 0; i < st_conv.size(); ++i) {
         if (st_conv[i]) d2d(st_conv[i], sn_conv[i], conv_elems() * sizeof(float));
         if (st_ssm[i]) d2d(st_ssm[i], sn_ssm[i], ssm_elems() * sizeof(float));
-    }
-    if (qsa_on) {
-        const size_t raw_n = (size_t)sn_pos * idx_dim;
-        const size_t pool_n = idx_kpool > 0 ? (size_t)sn_pos / idx_kpool * idx_dim : 0;
-        for (size_t i = 0; i < idx_raw.size(); ++i)
-            if (idx_raw[i] && raw_n) h2d(idx_raw[i], sn_idx_raw[i].data(), raw_n * sizeof(float));
-        for (size_t i = 0; i < idx_pool.size(); ++i)
-            if (idx_pool[i] && pool_n) h2d(idx_pool[i], sn_idx_pool[i].data(), pool_n * sizeof(float));
     }
     dsync();
     pos = sn_pos;
@@ -806,29 +616,12 @@ bool Q36GpuForward::Impl::state_get_(GpuForward::StateBlob& o) {
             p += ssm_elems();
         }
     }
-    // QSA indexer caches (port da qwen4): vuoti se qsa_on=false (state_put_ li verifica).
+    // qwen3.6 has no QSA indexer: the qsa_* fields stay empty (state_put_ checks they are empty too).
     o.qsa_raw.clear();
     o.qsa_pool.clear();
     o.qsa_max_ctx = 0;
     o.qsa_idx_dim = 0;
     o.qsa_kpool = 0;
-    if (qsa_on) {
-        o.qsa_max_ctx = max_ctx;
-        o.qsa_idx_dim = idx_dim;
-        o.qsa_kpool = idx_kpool;
-        o.qsa_raw.resize(qsa_raw_live_floats());
-        o.qsa_pool.resize(qsa_pool_live_floats());
-        float* rp = o.qsa_raw.data();
-        float* pp = o.qsa_pool.data();
-        const size_t raw_n = (size_t)pos * idx_dim;
-        const size_t pool_n = idx_kpool > 0 ? (size_t)pos / idx_kpool * idx_dim : 0;
-        for (float* src : idx_raw) {
-            if (src && raw_n) { d2h(rp, src, raw_n * sizeof(float)); rp += raw_n; }
-        }
-        for (float* src : idx_pool) {
-            if (src && pool_n) { d2h(pp, src, pool_n * sizeof(float)); pp += pool_n; }
-        }
-    }
 
     dsync();
     o.pos = pos;
@@ -840,20 +633,7 @@ bool Q36GpuForward::Impl::state_get_(GpuForward::StateBlob& o) {
 bool Q36GpuForward::Impl::state_put_(const GpuForward::StateBlob& in) {
     if (in.pos < 0 || in.pos > max_ctx) return false;
     if (in.data.size() != state_base_floats()) return false;
-    if (qsa_on) {
-        // Blob QSA: valida dimensioni contro la config corrente (come qwen4).
-        if (in.qsa_max_ctx != max_ctx || in.qsa_idx_dim != idx_dim || in.qsa_kpool != idx_kpool) return false;
-        const size_t raw_n = (size_t)in.pos * idx_dim;
-        const size_t pool_n = idx_kpool > 0 ? (size_t)in.pos / idx_kpool * idx_dim : 0;
-        size_t expected_raw = 0, expected_pool = 0;
-        for (float* src : idx_raw) if (src) expected_raw += raw_n;
-        for (float* src : idx_pool) if (src) expected_pool += pool_n;
-        if (in.qsa_raw.size() != expected_raw || in.qsa_pool.size() != expected_pool) return false;
-    } else {
-        if (!in.qsa_raw.empty() || !in.qsa_pool.empty() ||
-            in.qsa_max_ctx || in.qsa_idx_dim || in.qsa_kpool)
-            return false;   // blob from another arch / QSA attivo in un'altra config
-    }
+    if (!in.qsa_raw.empty() || !in.qsa_pool.empty()) return false;   // blob from another arch
 
     const float* p = in.data.data();
     for (size_t i = 0; i < st_conv.size(); ++i) {
@@ -866,18 +646,6 @@ bool Q36GpuForward::Impl::state_put_(const GpuForward::StateBlob& in) {
             p += ssm_elems();
         }
     }
-    if (qsa_on) {
-        const size_t raw_n = (size_t)in.pos * idx_dim;
-        const size_t pool_n = idx_kpool > 0 ? (size_t)in.pos / idx_kpool * idx_dim : 0;
-        const float* rp = in.qsa_raw.data();
-        const float* pp = in.qsa_pool.data();
-        for (float* dst : idx_raw) {
-            if (dst && raw_n) { h2d(dst, rp, raw_n * sizeof(float)); rp += raw_n; }
-        }
-        for (float* dst : idx_pool) {
-            if (dst && pool_n) { h2d(dst, pp, pool_n * sizeof(float)); pp += pool_n; }
-        }
-    }
     dsync();
     pos = in.pos;
     mtp_pos = in.mtp_pos;
@@ -885,8 +653,8 @@ bool Q36GpuForward::Impl::state_put_(const GpuForward::StateBlob& in) {
 }
 
 // ------------------------------------------------------------------ constructor
-Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct, const std::string& expert_list, bool kv_host, bool kv_q8, bool bulk_vram, bool kv_q4)
-    : p_(new Impl(m, max_ctx, kv_host, kv_q8, kv_q4, expert_vram_pct, bulk_vram)) {
+Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct, const std::string& expert_list, bool kv_host, bool kv_q8, bool, bool kv_q4)
+    : p_(new Impl(m, max_ctx, kv_host, kv_q8, kv_q4, expert_vram_pct)) {
     Impl& I = *p_;
     const Hparams& h = I.h;
     I.on_route = &on_route;
@@ -898,56 +666,11 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct
         const char* ef = getenv("Q4_FUSE");
         I.fuse = ef && atoi(ef) != 0;
         if (I.fuse) fprintf(stderr, "[gpu q36] Q4_FUSE=1: fused matvec (k_matvec_multi)\n");
-        const char* eq = getenv("Q4_QSA");
-        I.qsa_on = eq && atoi(eq) != 0;
-        if (I.qsa_on) fprintf(stderr, "[gpu q36] Q4_QSA=1: QSA indexer stage 1-5 (port da qwen4)\n");
     }
 #ifndef Q4_CUDA_EMU
     cudaSetDeviceFlags(cudaDeviceMapHost);   // ignorato se il contesto esiste gia': serve per hostalloc_mapped (UVA)
 #endif
     try {
-        // --- bulk-upload --mmap (port da qwen4): UN cudaMemcpyAsync dell'intero GGUF in un device buffer,
-        // poi repoint di ogni tensore quantizzato. cudaHostRegister la mmap (page-aligned) cosi' la
-        // singola H2D e' una DMA pinned veloce. token_embd / per_layer_token_embd + F32 restano host
-        // (dequant). Real CUDA only: l'emulatore non ha pinned-memory / async-copy runtime.
-#ifndef Q4_CUDA_EMU
-        if (I.bulk_vram) {
-            if (!m.src_) throw std::runtime_error("--mmap requires a GGUFFile-backed model");
-            const int nsh = m.src_->n_shards();
-            for (int s = 0; s < nsh; ++s) {
-                uint64_t sz = 0, ds = 0;
-                const uint8_t* host = m.src_->shard_mmap(s, &sz, &ds);
-                // cudaHostRegister richiede ptr E size page-aligned. La base mmap e' page-aligned ma
-                // la size no': arrotonda su. La regione mappata copre gia' quelle pagine (mmap
-                // arrotonda internamente), quindi registrare lo span padded e' safe; copiamo solo i byte reali.
-                const size_t page = 4096;
-                const size_t reg_sz = (size_t)((sz + page - 1) / page * page);
-                // Il pinning e' solo un'ottimizzazione zero-copy: su pagine file-backed MAP_PRIVATE il
-                // driver puo' rifiutare cudaHostRegister. Best-effort: se fallisce saltiamo il pin e la
-                // cudaMemcpyAsync sotto funziona comunque su memoria host pageable.
-                cudaError_t reg_err = cudaHostRegister((void*)host, reg_sz, cudaHostRegisterDefault);
-                if (reg_err == cudaSuccess) {
-                    I.bulk_host_reg.push_back(std::make_pair((void*)host, reg_sz));
-                } else {
-                    cudaGetErrorString(reg_err); // swallow: pinning optional
-                    cudaGetLastError();          // clear the sticky error
-                }
-                // UN device buffer che mirrora l'intera mmap, riempito da una singola copia async
-                void* dev = nullptr;
-                ck(cudaMalloc(&dev, (size_t)sz), "bulk cudaMalloc");
-                ck(cudaMemcpyAsync(dev, host, (size_t)sz, cudaMemcpyHostToDevice, 0), "bulk memcpyAsync");
-                I.dev_allocs.push_back(dev);
-                I.bulk_dev.push_back(std::make_pair((const uint8_t*)dev, (size_t)sz));
-                // repoint dei tensori quantizzati di questo shard al device buffer. Il GGUFFile
-                // sottostante e' non-const (owned dal caller); const_cast e' legale qui.
-                static const std::vector<std::string> kSkip = {"token_embd.weight", "per_layer_token_embd.weight"};
-                const_cast<GGUFFile*>(m.src_)->repoint_shard_to_device(s, (const uint8_t*)dev, ds, kSkip);
-                I.dense_bytes += (size_t)sz;  // lae mmap intera ora vive in VRAM
-            }
-            // aspetta le copie prima che un kernel legga i pesi device
-            ck(cudaDeviceSynchronize(), "bulk memcpy wait");
-        }
-#endif
         I.E = h.n_embd;
         I.kc = h.ssm_conv;
         I.key_dim = h.ssm_state * h.ssm_n_group;
@@ -958,16 +681,6 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct
         // Q4_KV_Q4 ha la precedence su Q4_KV_Q8: lae lae e' Q4 si both are requested (Impl ctor ya set kv_q4).
         if (kv_q4 && kv_q8) fprintf(stderr, "[gpu q36] Q4_KV_Q4=1 ha la precedence: KV e' Q4, Q8 ignored\n");
         I.kv_seg = I.kv_q4 ? h.head_dim / 2 + 4 : h.head_dim + 4;   // byte di un segment: Q4 = head_dim/2+4, Q8 = head_dim+4
-        // QSA indexer (port da qwen4): parametri dal GGUF (attention.indexer.*). Q4_QSA=1 ma il modello
-        // non ha i tensori indexer (qwen35moe standard: sparse_indexer=False) -> qsa_on=false + warning.
-        I.idx_dim = h.idx_head_size;
-        I.idx_n_head = h.idx_n_head;
-        I.idx_kpool = h.idx_kpool;
-        I.idx_top_k = h.idx_top_k;
-        if (I.qsa_on && (I.idx_dim <= 0 || I.idx_n_head <= 0 || I.idx_top_k <= 0 || I.idx_kpool <= 0)) {
-            fprintf(stderr, "[gpu q36] Q4_QSA=1 ma il modello non ha l'indexer QSA (attention.indexer.* assenti): disattivato\n");
-            I.qsa_on = false;
-        }
         if (h.ssm_dt_rank % h.ssm_n_group != 0) throw std::runtime_error("v heads non multiple of k heads");
         if (h.hc != 0) throw std::runtime_error("qwen35moe GPU forward: hyper_connection.count must be 0");
 
@@ -1020,13 +733,6 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct
                 D.attn_o = I.up(L.attn_output);
                 D.qn = I.upvec(L.attn_q_norm);
                 D.kn = I.upvec(L.attn_k_norm);
-                // QSA indexer weights (solo se qsa_on e il layer ha i tensori: il blocco MTP puo' non averli).
-                if (I.qsa_on && L.idx_q_proj && L.idx_k_proj && L.idx_q_norm && L.idx_k_norm) {
-                    D.idx_q = I.up(L.idx_q_proj);
-                    D.idx_k = I.up(L.idx_k_proj);
-                    D.iqn = I.upvec(L.idx_q_norm);
-                    D.ikn = I.upvec(L.idx_k_norm);
-                }
             }
             D.gate_inp = I.up(L.ffn_gate_inp);
             D.gate_shexp = I.up(L.ffn_gate_shexp);
@@ -1050,8 +756,6 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct
         I.vcache.assign(NLm, nullptr);
         I.kq8.assign(NLm, nullptr);
         I.vq8.assign(NLm, nullptr);
-        I.idx_raw.assign(NLm, nullptr);
-        I.idx_pool.assign(NLm, nullptr);
         for (int il = 0; il < NLm; ++il) {
             if (h.recr(il)) {
                 I.st_conv[il] = I.dalloc_f((size_t)(I.kc - 1) * I.conv_dim);
@@ -1086,13 +790,6 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct
                 I.kcache[il] = I.dalloc_f((size_t)max_ctx * I.kvd);
                 I.vcache[il] = I.dalloc_f((size_t)max_ctx * I.kvd);
             }
-            // QSA indexer caches (solo layer full-attn con pesi indexer): raw key per token + pooled key per block.
-            if (!h.recr(il) && I.qsa_on && I.ld[il].idx_k.p) {
-                const int n_pool_cap = (max_ctx + I.idx_kpool - 1) / I.idx_kpool;
-                I.idx_raw[il] = I.dalloc_f((size_t)max_ctx * I.idx_dim);
-                I.idx_pool[il] = I.dalloc_f((size_t)n_pool_cap * I.idx_dim);
-                I.idx_bytes += (size_t)(max_ctx + n_pool_cap) * I.idx_dim * sizeof(float);
-            }
         }
 
         const int E = I.E;
@@ -1112,20 +809,6 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct
         I.d_pm = I.dalloc_f((size_t)h.n_head * I.attn_ns);
         I.d_pl = I.dalloc_f((size_t)h.n_head * I.attn_ns);
         I.d_pacc = I.dalloc_f((size_t)h.n_head * I.attn_ns * h.head_dim);
-        // QSA indexer scratch (port da qwen4): raw key, query, score + selection list + sparse ns.
-        if (I.qsa_on) {
-            const int n_pool_cap = (max_ctx + I.idx_kpool - 1) / I.idx_kpool;
-            I.idx_pool_cap = n_pool_cap;   // grid fissa di k_idx_score (graph mode)
-            I.d_iqraw = I.dalloc_f((size_t)I.idx_n_head * I.idx_dim);
-            I.d_iq = I.dalloc_f((size_t)I.idx_n_head * I.idx_dim);
-            I.d_iscore = I.dalloc_f((size_t)n_pool_cap);
-            // Selection list + scratch attention sparsa: dimensionati dal CEILING costante n_sel =
-            // kSelMax (kpool*(top_k/kpool)+kpool-1), indipendente da max_ctx: il costo non cresce col ctx.
-            I.d_sel_pool = (int*)I.dalloc_f((size_t)gk::kSelMax);
-            I.d_sel_cells = (int*)I.dalloc_f((size_t)gk::kSelMax);
-            I.d_sel_n = (int*)I.dalloc_f(8);
-            I.attn_ns_sparse = (gk::kSelMax + gk::kAttnChunk - 1) / gk::kAttnChunk;
-        }
         if (I.mtp_on) {
             I.d_tres = I.dalloc_f(E); I.d_men = I.dalloc_f(E); I.d_mhn = I.dalloc_f(E);
             I.d_meh = I.dalloc_f((size_t)2 * E); I.d_mres = I.dalloc_f(E); I.d_mlogits = I.dalloc_f(h.n_vocab);
@@ -1214,67 +897,58 @@ Q36GpuForward::Q36GpuForward(const Model& m, int max_ctx, double expert_vram_pct
             int n_dev_layer = 0, n_host_layer = 0;
             for (int k = 0; k < 3; ++k) {
                 const int64_t per_expert = tt[k]->nbytes / tt[k]->ne[2];
-                std::vector<const uint8_t*> tab((size_t)NE, nullptr);
-                if (I.bulk_vram) {
-                    // bulk-upload --mmap (port da qwen4): la tensor data e' gia' in VRAM (repointed by the
-                    // single cudaMemcpyAsync del ctor). Tutti gli esperti device-resident: costruisci la
-                    // tabella dei puntatori direttamente, niente alloc/copy per esperto.
-                    for (int e = 0; e < NE; ++e) tab[e] = tt[k]->data + (size_t)e * per_expert;
-                    if (k == 0) { n_dev_layer = NE; n_host_layer = 0; }
-                    I.exp_dev_bytes += tt[k]->nbytes;
-                } else {
-                    // Decide which experts of THIS tensor fit the VRAM budget (greedy by id).
-                    std::vector<uint8_t> dev_slot((size_t)NE, 0);
-                    size_t n_dev = 0;
-                    for (int e = 0; e < NE; ++e) {
-                        if (want[e] && used + (size_t)per_expert <= budget) { dev_slot[e] = 1; ++n_dev; used += (size_t)per_expert; }
-                    }
-                    // The list is a PRIORITY, not an exclusion. On qwen3.6 the whole expert set (15.93 GB)
-                    // fits the 24 GB device, so promoting ONLY the marked experts would spill thousands of
-                    // experts that were never used but still fit: pure PCIe cost for nothing. Fill the
-                    // remaining budget with the unmarked ones (marked ones keep priority by the pass order).
-                    for (int e = 0; e < NE; ++e) {
-                        if (!want[e] && used + (size_t)per_expert <= budget) { dev_slot[e] = 1; ++n_dev; used += (size_t)per_expert; }
-                    }
-                    // Count this layer by the ACTUAL placement of the gate tensor (k==0).
-                    if (k == 0) { n_dev_layer = (int)n_dev; n_host_layer = NE - (int)n_dev; }
-                    const size_t n_host = (size_t)NE - n_dev;
-                    uint8_t* dev = nullptr;
-                    uint8_t* host_devptr = nullptr;
-                    if (n_dev) {
-                        dev = (uint8_t*)dmalloc(n_dev * (size_t)per_expert);
-                        I.dev_allocs.push_back(dev);
-                    }
-                    uint8_t* hp = nullptr;
-                    if (n_host) {
-                        void* dptr = nullptr;
-                        void* hptr = hostalloc_mapped(n_host * (size_t)per_expert, &dptr);
-                        hp = (uint8_t*)hptr;
-                        I.host_allocs.push_back(hptr);
-                        host_devptr = (uint8_t*)dptr;
-                    }
-                    // tt[k]->data e' memoria HOST (mmap del GGUF): i slot device ricevono una copia h2d,
-                    // gli slot host una memcpy nella RAM pinned; la tabella punta a uno o all'altro (UVA).
-                    size_t di = 0, hi = 0;
-                    for (int e = 0; e < NE; ++e) {
-                        if (dev_slot[e]) {
-                            h2d(dev + di * (size_t)per_expert, tt[k]->data + (size_t)e * per_expert, (size_t)per_expert);
-                            tab[e] = dev + di * (size_t)per_expert;
-                            ++di;
-                            I.exp_dev_bytes += (size_t)per_expert;
-                        } else {
-                            memcpy(host_devptr + hi * (size_t)per_expert, tt[k]->data + (size_t)e * per_expert, (size_t)per_expert);
-                            tab[e] = host_devptr + hi * (size_t)per_expert;
-                            ++hi;
-                            I.exp_host_bytes += (size_t)per_expert;
-                        }
-                    }
-                    D.exp_src[k] = tt[k]->data;
-                    D.exp_per[k] = per_expert;
-                    D.exp_dev[k] = dev;
-                    D.exp_host[k] = hp;
-                    D.exp_slot[k] = std::move(dev_slot);
+                // Decide which experts of THIS tensor fit the VRAM budget (greedy by id).
+                std::vector<uint8_t> dev_slot((size_t)NE, 0);
+                size_t n_dev = 0;
+                for (int e = 0; e < NE; ++e) {
+                    if (want[e] && used + (size_t)per_expert <= budget) { dev_slot[e] = 1; ++n_dev; used += (size_t)per_expert; }
                 }
+                // The list is a PRIORITY, not an exclusion. On qwen3.6 the whole expert set (15.93 GB)
+                // fits the 24 GB device, so promoting ONLY the marked experts would spill thousands of
+                // experts that were never used but still fit: pure PCIe cost for nothing. Fill the
+                // remaining budget with the unmarked ones (marked ones keep priority by the pass order).
+                for (int e = 0; e < NE; ++e) {
+                    if (!want[e] && used + (size_t)per_expert <= budget) { dev_slot[e] = 1; ++n_dev; used += (size_t)per_expert; }
+                }
+                // Count this layer by the ACTUAL placement of the gate tensor (k==0).
+                if (k == 0) { n_dev_layer = (int)n_dev; n_host_layer = NE - (int)n_dev; }
+                const size_t n_host = (size_t)NE - n_dev;
+                uint8_t* dev = nullptr;
+                uint8_t* host_devptr = nullptr;
+                if (n_dev) {
+                    dev = (uint8_t*)dmalloc(n_dev * (size_t)per_expert);
+                    I.dev_allocs.push_back(dev);
+                }
+                uint8_t* hp = nullptr;
+                if (n_host) {
+                    void* dptr = nullptr;
+                    void* hptr = hostalloc_mapped(n_host * (size_t)per_expert, &dptr);
+                    hp = (uint8_t*)hptr;
+                    I.host_allocs.push_back(hptr);
+                    host_devptr = (uint8_t*)dptr;
+                }
+                // tt[k]->data e' memoria HOST (mmap del GGUF): i slot device ricevono una copia h2d,
+                // gli slot host una memcpy nella RAM pinned; la tabella punta a uno o all'altro (UVA).
+                std::vector<const uint8_t*> tab((size_t)NE, nullptr);
+                size_t di = 0, hi = 0;
+                for (int e = 0; e < NE; ++e) {
+                    if (dev_slot[e]) {
+                        h2d(dev + di * (size_t)per_expert, tt[k]->data + (size_t)e * per_expert, (size_t)per_expert);
+                        tab[e] = dev + di * (size_t)per_expert;
+                        ++di;
+                        I.exp_dev_bytes += (size_t)per_expert;
+                    } else {
+                        memcpy(host_devptr + hi * (size_t)per_expert, tt[k]->data + (size_t)e * per_expert, (size_t)per_expert);
+                        tab[e] = host_devptr + hi * (size_t)per_expert;
+                        ++hi;
+                        I.exp_host_bytes += (size_t)per_expert;
+                    }
+                }
+                D.exp_src[k] = tt[k]->data;
+                D.exp_per[k] = per_expert;
+                D.exp_dev[k] = dev;
+                D.exp_host[k] = hp;
+                D.exp_slot[k] = std::move(dev_slot);
                 const uint8_t** dt = (const uint8_t**)dmalloc(NE * sizeof(void*));
                 I.dev_allocs.push_back((void*)dt);
                 h2d((void*)dt, tab.data(), NE * sizeof(void*));
@@ -1328,17 +1002,11 @@ int Q36GpuForward::pos() const { return p_->pos; }
 // pinned RAM. Libera i blocchi vecchi, ne alloca di nuovi, copia dal sorgente GGUF originale e
 // aggiorna le tabelle di puntatori gtab/utab/dtab (i kernel MoE le leggono: nessuna modifica ai kernel).
 // Differenze da qwen4: niente staging (q36 legge i blocchi host direttamente via UVA -> dsync()),
-// niente exp_hi (serveva solo allo staging). bulk_vram (--mmap): no-op, tutti gli esperti sono
-// gia' device-resident (come qwen4).
+// niente bulk_vram (q36 non ha path mmap), niente exp_hi (serveva solo allo staging).
 // La formula del budget e' IDENTICA a quella del ctor, altrimenti il primo rebalance muoverebbe
 // esperti che il ctor non avrebbe mai promosso (e retrocederebbe quelli che ha promosso).
 void Q36GpuForward::rebalance_experts(const ExpertList& elist, const std::vector<std::vector<int>>& priority) {
     Impl& I = *p_;
-    if (I.bulk_vram) return;  // tutto in VRAM, niente da ribilanciare
-    // Il ring prefill referencea i puntatori originali delle tabelle gtab/utab/dtab (d2h'di in init):
-    // il rebalance libera/rialloca i blocchi expert, quindi le tabelle ring diventerebbero stale.
-    // Disattivalo (i buffer ring restano in dev_allocs, liberati al dtor); il prefill torna dense.
-    if (I.exp_ring_on) { I.exp_ring_on = false; fprintf(stderr, "[q36] rebalance: expert ring disattivato (tabelle stale)\n"); }
     dsync();   // lavoro pendente deve finire prima di liberare/riallocare i blocchi
     // Diagnostica: GB di esperti in VRAM/host e tipo dei puntatori nelle tabelle gtab/utab/dtab.
     auto rebalance_report_ = [&](const char* when) {
@@ -1522,19 +1190,6 @@ void Q36GpuForward::rebalance_experts(const ExpertList& elist, const std::vector
     rebalance_report_("dopo");
 }
 
-// Solo per test/QSA (port da qwen4): copia su host lo score dei pool dell'ULTIMO layer full eseguito
-// (d_iscore e' scratch condiviso, il parametro il non seleziona il layer). n = ceil(pos()/kp), con
-// pos() gia' incrementato dallo step. Validi solo dopo uno step() con Q4_QSA=1 e graph_on=false.
-void Q36GpuForward::qsa_get_score(int il, float* out, int* n) const {
-    (void)il;
-    const Impl& I = *p_;
-    if (!I.qsa_on || I.pos <= 0) { *n = 0; return; }
-    const int kp = I.idx_kpool;
-    const int np = (I.pos - 1 + kp) / kp;   // step() ha gia' incrementato pos: il kernel ha usato pos-1
-    *n = np;
-    d2h(out, I.d_iscore, (size_t)np * sizeof(float));
-}
-
 const float* Q36GpuForward::step(int token, bool want_logits) {
     Impl& I = *p_;
     if (token < 0 || token >= I.h.n_vocab) throw std::runtime_error("token out of vocabulary");
@@ -1613,107 +1268,11 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
     const int qh = I.qh, kvd = I.kvd;
     const int nh = h.n_head, nkv = h.n_head_kv, Dh = h.head_dim;
 
-    // --- expert ring prefill (port da qwen4, implementazione corretta): init lazy al primo prefill ---
-    // Q4_PF_RING = numero di slot VRAM per expert non resident (0 = disattiva, default). Q4_PF_RING_BUDGET
-    // (MB) override del budget. Gli expert spill (host pinned) di OGNI layer vengono streammati una volta
-    // in slot VRAM a 3 regioni (gate|up|down) e le tabelle ring-aware uploadate su device. Se gli expert
-    // spill di un layer superano il budget, o in bulk_vram (tutti resident), il ring resta disattivato.
-    static const int ring_env = [] { const char* e = getenv("Q4_PF_RING"); return e ? atoi(e) : 0; }();
-    static const int ring_budget_ovr = [] { const char* e = getenv("Q4_PF_RING_BUDGET"); return e ? atoi(e) : 0; }();
-    if (!I.exp_ring_on && !I.ring_init_done && ring_env > 0 && !I.bulk_vram) {
-        I.ring_init_done = true;   // tenta una sola volta: niente retry a ogni prefill su OOM
-        const Impl::LayerDev& L0 = I.ld[0];
-        const int64_t per_g = L0.exp_per[0], per_u = L0.exp_per[1], per_d = L0.exp_per[2];
-        const size_t slot_bytes = (size_t)(per_g + per_u + per_d);
-        if (slot_bytes == 0) {
-            fprintf(stderr, "[q36-prefill] expert ring: slot_bytes=0, ring disattivato\n");
-        } else {
-            // quanti expert sono spill (host) per layer? il ring li contiene tutti o resta spento.
-            int max_spill = 0;
-            for (int il = 0; il < NL; ++il) {
-                const Impl::LayerDev& D = I.ld[il];
-                int spill = 0;
-                for (int e = 0; e < NE; ++e) if (D.exp_slot[0][e] == 0) ++spill;
-                if (spill > max_spill) max_spill = spill;
-            }
-            uint64_t budget = (uint64_t)ring_env * (uint64_t)slot_bytes;
-            if (ring_budget_ovr > 0 && ((uint64_t)ring_budget_ovr << 20) < budget) budget = (uint64_t)ring_budget_ovr << 20;
-            int slots = (int)(budget / slot_bytes);
-            if (slots > ring_env) slots = ring_env;
-            // clamp sul VRAM realmente libero (headroom 256 MB per KV/graph/scratch).
-            size_t vfree = 0, vtot = 0;
-            dfree_info(&vfree, &vtot);
-            const size_t headroom = (size_t)256 << 20;
-            if (vfree > headroom && (uint64_t)(vfree - headroom) < budget) {
-                budget = vfree - headroom;
-                slots = (int)(budget / slot_bytes);
-            }
-            if (max_spill == 0) {
-                fprintf(stderr, "[q36-prefill] expert ring: nessun expert spill, ring disattivato\n");
-            } else if (slots < max_spill) {
-                fprintf(stderr, "[q36-prefill] expert ring: %d slot < %d expert spill (slot_bytes=%zu), ring disattivato\n",
-                        slots, max_spill, slot_bytes);
-            } else {
-                I.ring_slot_bytes = slot_bytes;
-                I.ring_slots = slots;
-                I.ring_dev.assign((size_t)slots, nullptr);
-                I.ring_gtab.assign((size_t)NL, nullptr);
-                I.ring_utab.assign((size_t)NL, nullptr);
-                I.ring_dtab.assign((size_t)NL, nullptr);
-                try {
-                    for (int s = 0; s < slots; ++s) {
-                        void* p = dmalloc(slot_bytes);
-                        I.dev_allocs.push_back(p);
-                        I.ring_dev[s] = p;
-                    }
-                    std::vector<const uint8_t*> og((size_t)NE), ou((size_t)NE), od((size_t)NE);
-                    std::vector<const uint8_t*> rg((size_t)NE), ru((size_t)NE), rd((size_t)NE);
-                    for (int il = 0; il < NL; ++il) {
-                        Impl::LayerDev& D = I.ld[il];
-                        d2h(og.data(), (const void*)D.gtab, (size_t)NE * sizeof(void*));
-                        d2h(ou.data(), (const void*)D.utab, (size_t)NE * sizeof(void*));
-                        d2h(od.data(), (const void*)D.dtab, (size_t)NE * sizeof(void*));
-                        int slot_i = 0;
-                        for (int e = 0; e < NE; ++e) {
-                            if (D.exp_slot[0][e] == 1) {   // resident: puntatore originale (VRAM o host UVA)
-                                rg[e] = og[e]; ru[e] = ou[e]; rd[e] = od[e];
-                            } else {                       // spill: slot VRAM a 3 regioni
-                                uint8_t* base = (uint8_t*)I.ring_dev[slot_i];
-                                rg[e] = base;
-                                ru[e] = base + per_g;
-                                rd[e] = base + (size_t)per_g + per_u;
-                                h2d(base,                          D.exp_src[0] + (size_t)e * per_g, (size_t)per_g);
-                                h2d(base + per_g,                 D.exp_src[1] + (size_t)e * per_u, (size_t)per_u);
-                                h2d(base + (size_t)per_g + per_u, D.exp_src[2] + (size_t)e * per_d, (size_t)per_d);
-                                ++slot_i;
-                            }
-                        }
-                        void* pg = dmalloc((size_t)NE * sizeof(void*)); I.dev_allocs.push_back(pg);
-                        void* pu = dmalloc((size_t)NE * sizeof(void*)); I.dev_allocs.push_back(pu);
-                        void* pd = dmalloc((size_t)NE * sizeof(void*)); I.dev_allocs.push_back(pd);
-                        h2d(pg, rg.data(), (size_t)NE * sizeof(void*));
-                        h2d(pu, ru.data(), (size_t)NE * sizeof(void*));
-                        h2d(pd, rd.data(), (size_t)NE * sizeof(void*));
-                        I.ring_gtab[il] = (const uint8_t**)pg;
-                        I.ring_utab[il] = (const uint8_t**)pu;
-                        I.ring_dtab[il] = (const uint8_t**)pd;
-                    }
-                    I.exp_ring_on = true;
-                    fprintf(stderr, "[q36-prefill] expert ring: %d slot, %d MB budget, %d expert spill max, slot_bytes=%zu\n",
-                            slots, (int)(budget >> 20), max_spill, slot_bytes);
-                } catch (...) {
-                    I.exp_ring_on = false;
-                    fprintf(stderr, "[q36-prefill] expert ring: init fallito (OOM?), ring disattivato\n");
-                }
-            }
-        }
-    }
-
     // batched scratch: allocate once, reuse across chunks
     if (I.pb_alloc && I.pb_cs < CS) {
         float* pp_list[] = {I.pb_res,I.pb_cur,I.pb_blk,I.pb_qkv,I.pb_z,I.pb_ba,I.pb_beta,I.pb_g,I.pb_conv,I.pb_o,
                             I.pb_fin,I.pb_qf,I.pb_q,I.pb_gattn,I.pb_kraw,I.pb_vraw,I.pb_att,I.pb_rl,I.pb_hgu,
-                            I.pb_oexp,I.pb_gs,I.pb_us,I.pb_osh,I.pb_sg,I.pb_wts,I.pb_pm,I.pb_pl,I.pb_pacc};
+                            I.pb_oexp,I.pb_gs,I.pb_us,I.pb_osh,I.pb_sg,I.pb_wts};
         for (size_t i = 0; i < sizeof(pp_list) / sizeof(pp_list[0]); ++i) I.release(pp_list[i]);
         I.release(I.pb_ids);
         I.pb_ids = nullptr;
@@ -1759,12 +1318,6 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
         I.pb_ids   = palloc_i((size_t)CS * NL * K);
         I.pb_oexp  = palloc((size_t)CS * K * E);
         I.pb_moe   = palloc_i((size_t)2 * NE + 8 + 2 * (size_t)CS * K);
-        // QSA sparse prefill: partial softmax state per token per head (split-K)
-        // ns_sparse = ceil(kSelMax / kAttnChunk) = ceil(2052 / 512) = 5
-        const int ns_sparse = (gk::kSelMax + gk::kAttnChunk - 1) / gk::kAttnChunk;
-        I.pb_pm    = palloc((size_t)CS * nh * ns_sparse);
-        I.pb_pl    = palloc((size_t)CS * nh * ns_sparse);
-        I.pb_pacc  = palloc((size_t)CS * nh * ns_sparse * Dh);
         I.pb_cs    = CS;
         I.pb_alloc = true;
     }
@@ -1885,27 +1438,6 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
                 mvb(L.attn_q, I.pb_cur, I.pb_qf, E, 2 * qh, T);
                 mvb(L.attn_k, I.pb_cur, I.pb_kraw, E, kvd, T);
                 mvb(L.attn_v, I.pb_cur, I.pb_vraw, E, kvd, T);
-                // QSA prefill (port da qwen4): riempie idx_raw e idx_pool per le posizioni [pos, pos+T)
-                // come fa qsa_indexer() nel decode. k_matvec_batch scrive y[t*rows + r]: stesso layout
-                // di idx_raw (D float per token, contiguo).
-                if (I.qsa_on && I.idx_raw[il]) {
-                    const int D = I.idx_dim, kp = I.idx_kpool;
-                    mvb(L.idx_k, I.pb_cur, I.idx_raw[il] + (size_t)I.pos * D, E, D, T);
-                    // pool completate in questo chunk: p in [pos/kp, (pos+T)/kp - 1]
-                    const int p0 = I.pos / kp, p1 = (I.pos + T) / kp - 1;
-                    if (p1 >= p0)
-                        Q4_LAUNCH(gk::k_idx_pool, p1 - p0 + 1, kSmBlock, (size_t)(2 * D + 32) * sizeof(float),
-                                  I.idx_raw[il], L.ikn, I.idx_pool[il], p0, h.rope_base, h.rms_eps, D, h.rope_dim, kp, nullptr);
-                }
-                // Sparse attention prefill DISATTIVATO (fix loop): il path batched qui sotto usa UNA sola
-                // selection (query dell'ultimo token, pos+T-1) per tutti i T token del chunk. I token
-                // non-ultimi attendono quindi alle celle rilevanti per l'ultimo token e spesso a nessuna
-                // delle proprie -> hidden state e KV cache corrotti -> generazione degenere/ripetitiva (loop).
-                // La selection corretta e' per-token (vedi ref/qwen4exp.cpp: pool_mask[n_pool, n_tokens]);
-                // finche' non e' implementata si usa il dense scan (bit-identico all'oracle). La cache
-                // indexer (idx_raw/idx_pool) viene comunque popolata sopra, cosi' la QSA per-token del
-                // decode resta corretta.
-                const bool sparse_on = false;
                 if (I.kv_q8) {
                     // KV quantizzato Q8 per segment: k_attn_prep_q8_b quantizza e scrive kq8/vq8; attention letta by
                     // flash (tile, tensor-core optional) o k_attn_pf_q8 (online softmax).
@@ -1913,35 +1445,7 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
                               I.pb_qf, I.pb_kraw, I.pb_vraw, L.qn, L.kn,
                               I.pb_q, I.pb_gattn, I.kq8[il], I.vq8[il],
                               nh, Dh, kvd, h.rope_dim, I.pos, h.rope_base, h.rms_eps, nkv, I.kv_seg);
-                    if (sparse_on) {
-                        // QSA stage 4/5: selection + sparse attention (prefill batched).
-                        const int n_pool = (I.pos + T + I.idx_kpool - 1) / I.idx_kpool;
-                        const int n_top = std::min(n_pool, I.idx_top_k / I.idx_kpool);
-                        const int ns_sparse = (gk::kSelMax + gk::kAttnChunk - 1) / gk::kAttnChunk;
-                        // Project last token's query for pool selection (d_iqraw was NOT populated by mvb(L.idx_k,...) above).
-                        mvb(L.idx_q, I.pb_cur + (size_t)(T - 1) * E, I.d_iqraw, E, I.idx_n_head * I.idx_dim, 1);
-                        Q4_LAUNCH(gk::k_idx_q, I.idx_n_head, kSmBlock, (size_t)(I.idx_dim + 32) * sizeof(float),
-                                  I.d_iqraw, L.iqn, I.d_iq, I.pos + T - 1, nullptr, h.rope_base, h.rms_eps, I.idx_dim, h.rope_dim);
-                        Q4_LAUNCH(gk::k_idx_score, n_pool, kSmBlock, (size_t)(I.idx_dim + 32) * sizeof(float),
-                                  I.d_iq, I.idx_pool[il], I.d_iscore, I.pos + T - 1, nullptr, I.idx_n_head, I.idx_dim, I.idx_kpool, 1.0f / sqrtf((float)I.idx_dim));
-                        Q4_LAUNCH(gk::k_idx_topk, 1, kSmBlock, gk::kIdxTopkSmem,
-                                  I.d_iscore, n_pool, n_top,
-                                  I.d_sel_pool, I.d_sel_n + 1, nullptr, I.idx_kpool, n_pool);
-                        Q4_LAUNCH(gk::k_sel_expand, 1, kSmBlock, 0,
-                                  I.d_sel_pool, I.d_sel_n + 1, I.idx_kpool, I.pos + T - 1,
-                                  nullptr, I.d_sel_cells, I.d_sel_n + 2);
-                        Q4_LAUNCH(gk::k_attn_sparse_batch_q8,
-                                  dim3(nh, ns_sparse, T), kSmBlock,
-                                  (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float),
-                                  I.pb_q, I.kq8[il], I.vq8[il],
-                                  I.d_sel_cells, I.d_sel_n + 2,
-                                  I.pb_pm, I.pb_pl, I.pb_pacc,
-                                  nh, nkv, Dh, I.kv_seg, T, ns_sparse, I.pos, 1.0f / sqrtf((float)Dh));
-                        Q4_LAUNCH(gk::k_attn_comb_batch, dim3(nh, 1, T), kSmBlock,
-                                  (size_t)(ns_sparse + 32) * sizeof(float),
-                                  I.pb_pm, I.pb_pl, I.pb_pacc, I.pb_gattn, I.pb_att,
-                                  Dh, ns_sparse);
-                    } else if (pf_flash) {
+                    if (pf_flash) {
                         const dim3 fg(nkv, cdiv(T, gk::kFlBR / G));
                         const float att_scale = 1.0f / sqrtf((float)Dh);
                         if (Dh == 256)
@@ -1968,35 +1472,7 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
                               I.pb_qf, I.pb_kraw, I.pb_vraw, L.qn, L.kn,
                               I.pb_q, I.pb_gattn, I.kcache[il], I.vcache[il],
                               nh, Dh, kvd, h.rope_dim, I.pos, h.rope_base, h.rms_eps);
-                    if (sparse_on) {
-                        // QSA stage 4/5: selection + sparse attention (prefill batched).
-                        const int n_pool = (I.pos + T + I.idx_kpool - 1) / I.idx_kpool;
-                        const int n_top = std::min(n_pool, I.idx_top_k / I.idx_kpool);
-                        const int ns_sparse = (gk::kSelMax + gk::kAttnChunk - 1) / gk::kAttnChunk;
-                        // Project last token's query for pool selection.
-                        mvb(L.idx_q, I.pb_cur + (size_t)(T - 1) * E, I.d_iqraw, E, I.idx_n_head * I.idx_dim, 1);
-                        Q4_LAUNCH(gk::k_idx_q, I.idx_n_head, kSmBlock, (size_t)(I.idx_dim + 32) * sizeof(float),
-                                  I.d_iqraw, L.iqn, I.d_iq, I.pos + T - 1, nullptr, h.rope_base, h.rms_eps, I.idx_dim, h.rope_dim);
-                        Q4_LAUNCH(gk::k_idx_score, n_pool, kSmBlock, (size_t)(I.idx_dim + 32) * sizeof(float),
-                                  I.d_iq, I.idx_pool[il], I.d_iscore, I.pos + T - 1, nullptr, I.idx_n_head, I.idx_dim, I.idx_kpool, 1.0f / sqrtf((float)I.idx_dim));
-                        Q4_LAUNCH(gk::k_idx_topk, 1, kSmBlock, gk::kIdxTopkSmem,
-                                  I.d_iscore, n_pool, n_top,
-                                  I.d_sel_pool, I.d_sel_n + 1, nullptr, I.idx_kpool, n_pool);
-                        Q4_LAUNCH(gk::k_sel_expand, 1, kSmBlock, 0,
-                                  I.d_sel_pool, I.d_sel_n + 1, I.idx_kpool, I.pos + T - 1,
-                                  nullptr, I.d_sel_cells, I.d_sel_n + 2);
-                        Q4_LAUNCH(gk::k_attn_sparse_batch,
-                                  dim3(nh, ns_sparse, T), kSmBlock,
-                                  (size_t)(gk::kAttnChunk + Dh + 32) * sizeof(float),
-                                  I.pb_q, I.kcache[il], I.vcache[il],
-                                  I.d_sel_cells, I.d_sel_n + 2,
-                                  I.pb_pm, I.pb_pl, I.pb_pacc,
-                                  nh, nkv, Dh, kvd, T, ns_sparse, I.pos, 1.0f / sqrtf((float)Dh));
-                        Q4_LAUNCH(gk::k_attn_comb_batch, dim3(nh, 1, T), kSmBlock,
-                                  (size_t)(ns_sparse + 32) * sizeof(float),
-                                  I.pb_pm, I.pb_pl, I.pb_pacc, I.pb_gattn, I.pb_att,
-                                  Dh, ns_sparse);
-                    } else if (pf_flash) {
+                    if (pf_flash) {
                         const dim3 fg(nkv, cdiv(T, gk::kFlBR / G));
                         const float att_scale = 1.0f / sqrtf((float)Dh);
                         if (Dh == 256)
@@ -2026,7 +1502,7 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
 
             Q4_LAUNCH(gk::k_rmsnorm_gb, dim3(1, T), kSmBlock, gk::kRed, I.pb_res, L.post_attn_norm, I.pb_cur, E, 0, h.rms_eps);
 
-            // --- MoE: batched router + shared + experts ---
+            // --- MoE: batched router + shared + experts (all in VRAM, no ring) ---
             mvb(L.gate_inp, I.pb_cur, I.pb_rl, E, NE, T);
             mvb(L.gate_shexp, I.pb_cur, I.pb_gs, E, FS, T);
             mvb(L.up_shexp, I.pb_cur, I.pb_us, E, FS, T);
@@ -2034,12 +1510,6 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
             int* ids_base = I.pb_ids + (size_t)il * K;
             float* wts_base = I.pb_wts + (size_t)il * K;
             const int ids_stride = NL * K;
-            // Expert ring prefill: se attivo, le tabelle puntano agli slot VRAM (3 regioni gate|up|down)
-            // invece dei puntatori originali (gli expert spill sono host pinned via UVA). Ring off =>
-            // gtab==L.gtab (path dense bit-identico). Le tabelle ring sono device buffer h2d'di in init.
-            const uint8_t** gtab = I.exp_ring_on ? I.ring_gtab[il] : L.gtab;
-            const uint8_t** utab = I.exp_ring_on ? I.ring_utab[il] : L.utab;
-            const uint8_t** dtab = I.exp_ring_on ? I.ring_dtab[il] : L.dtab;
             Q4_LAUNCH(gk::k_router_topk_batch, T, kSmBlock, (size_t)(NE + 96) * sizeof(float),
                       I.pb_rl, NE, K, ids_base, wts_base, ids_stride, T);
             const int nlg = std::min(pick_nl(L.tg, E), pick_nl(L.tu, E)), nld = pick_nl(L.td, FF);
@@ -2063,11 +1533,11 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
                           ids_base, ids_stride, T, K, NE, btm, moe_eoff, moe_list, moe_tiles, moe_nt);
                 Q4_LAUNCH(gk::k_moe_gate_up_grp, dim3(cdiv(FF, gk::kGemmBR), moe_max_tiles), gk::kGemmThreads,
                           (size_t)(2 * gk::kGemmBR + btm) * gk::kGemmLD * sizeof(float) + (size_t)btm * sizeof(int),
-                          L.tg, L.tu, gtab, utab, moe_eoff, moe_list, moe_tiles, moe_nt,
+                          L.tg, L.tu, L.gtab, L.utab, moe_eoff, moe_list, moe_tiles, moe_nt,
                           K, E, FF, L.rbg, L.rbu, btm, I.pb_cur, I.pb_hgu);
             } else {
                 Q4_LAUNCH(gk::k_moe_gate_up_batch, dim3(cdiv(FF, rpbg), K, T), kMvBlock, xs_bytes(E),
-                          L.tg, L.tu, gtab, utab, ids_base, ids_stride, E, FF, L.rbg, L.rbu,
+                          L.tg, L.tu, L.gtab, L.utab, ids_base, ids_stride, E, FF, L.rbg, L.rbu,
                           I.pb_cur, I.pb_hgu, nlg);
             }
             Q4_LAUNCH(gk::k_silu_mul_batch, dim3(cdiv(FS, kSmBlock), 1, T), kSmBlock, 0, I.pb_gs, I.pb_us, FS);
@@ -2075,13 +1545,13 @@ const float* Q36GpuForward::prefill(const int* tokens, int n, bool want_logits, 
             if (grp) {
                 Q4_LAUNCH(gk::k_moe_down_grp, dim3(cdiv(E, gk::kGemmBR), moe_max_tiles), gk::kGemmThreads,
                           (size_t)(gk::kGemmBR + btm) * gk::kGemmLD * sizeof(float) + (size_t)btm * sizeof(int),
-                          L.td, dtab, moe_eoff, moe_list, moe_tiles, moe_nt, FF, E, L.rbd, btm,
+                          L.td, L.dtab, moe_eoff, moe_list, moe_tiles, moe_nt, FF, E, L.rbd, btm,
                           I.pb_hgu, I.pb_oexp);
                 Q4_LAUNCH(gk::k_moe_combine_batch, dim3(cdiv(E, kSmBlock), 1, T), kSmBlock, 0,
                           I.pb_oexp, wts_base, ids_stride, I.pb_osh, I.pb_sg, I.pb_blk, E, K);
             } else {
                 Q4_LAUNCH(gk::k_moe_down_combine_batch, dim3(cdiv(E, rpbd), 1, T), kMvBlock, xs_bytes(FF),
-                          L.td, dtab, ids_base, ids_stride, wts_base, ids_stride,
+                          L.td, L.dtab, ids_base, ids_stride, wts_base, ids_stride,
                           FF, E, K, L.rbd, I.pb_hgu, I.pb_osh, I.pb_sg, I.pb_blk, nld);
             }
 
@@ -2146,10 +1616,7 @@ int Q36GpuForward::mtp_pos() const { return p_->mtp_pos; }
 // ------------------------------------------------------------------ state snapshot (prefix reuse)
 bool Q36GpuForward::save_state() { return p_->save_state_(); }
 bool Q36GpuForward::restore_state(int n) { return p_->restore_state_(n); }
-size_t Q36GpuForward::state_bytes() const {
-    // Include le cache QSA (idx_raw/idx_pool live) quando Q4_QSA=1 (come qwen4).
-    return (p_->state_base_floats() + p_->qsa_raw_live_floats() + p_->qsa_pool_live_floats()) * sizeof(float);
-}
+size_t Q36GpuForward::state_bytes() const { return p_->state_base_floats() * sizeof(float); }
 bool Q36GpuForward::state_get(GpuForward::StateBlob& out) { return p_->state_get_(out); }
 bool Q36GpuForward::state_put(const GpuForward::StateBlob& in) { return p_->state_put_(in); }
 

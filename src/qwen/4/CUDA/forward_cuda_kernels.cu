@@ -1783,36 +1783,6 @@ __global__ void k_attn_comb(const float* pm, const float* pl, const float* pacc,
     }
 }
 
-// Batched variant of k_attn_comb for prefill sparse attention (T tokens per head).
-// grid = (nh, 1, T). blockIdx.x = head, blockIdx.z = token.
-// pm/pl/pacc: [T][nh][ns], gate/out: [T][nh][Dh]
-__global__ void k_attn_comb_batch(const float* pm, const float* pl, const float* pacc, const float* gate, float* out, int Dh, int ns) {
-    Q4_DYN_SMEM(float, sm);
-    float* w = sm;
-    float* red = sm + ns;
-    const int h = blockIdx.x;
-    const int t = blockIdx.z;
-    const size_t tnh = (size_t)t * gridDim.x;  // t * nh
-    float mx = -1e30f;
-    for (int s = threadIdx.x; s < ns; s += blockDim.x) mx = fmaxf(mx, pm[(tnh + h) * ns + s]);
-    mx = block_max(mx, red);
-    float l = 0.0f;
-    for (int s = threadIdx.x; s < ns; s += blockDim.x) {
-        const size_t o = (tnh + h) * ns + s;
-        const float e = expf(pm[o] - mx);
-        w[s] = e;
-        l += pl[o] * e;
-    }
-    l = block_sum(l, red);
-    __syncthreads();
-    const float inv_l = (l != 0.0f) ? (1.0f / l) : 0.0f;   // l==0: tutte le celle maskate per questo token -> out=0
-    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
-        float a = 0.0f;
-        for (int s = 0; s < ns; ++s) a += pacc[((tnh + h) * ns + s) * Dh + d] * w[s];
-        out[(tnh + h) * Dh + d] = a * inv_l * sigm(gate[(tnh + h) * Dh + d]);
-    }
-}
-
 // grid = nh. smem: tile + 2*Dh + 32 float. Softmax online (running max/sum), nessun limite su pos.
 __global__ void k_attn_decode(const float* q, const float* kcache, const float* vcache, const float* gate, float* out,
                               int nh, int nkv, int Dh, int kvd, int pos_arg, const int* dpos, int tile, float scale) {
@@ -2158,67 +2128,6 @@ __global__ void k_idx_score(const float* q, const float* pooled, float* score, i
         acc += fmaxf(dot, 0.0f);
     }
     if (threadIdx.x == 0) score[p] = acc * scale;
-}
-
-// Batched variant of k_idx_q (QSA per-token prefill): grid = (n_idx_h, T). Token t = blockIdx.y,
-// head h = blockIdx.x. qraw: [T][nh_i*D] (raw projection of the chunk), q: [T][nh_i*D].
-// Token t sta in pos0+t: RMS-norm per head + rope a pos0+t (come k_idx_q, ma per-token).
-// smem: D + 32 float.
-__global__ void k_idx_q_b(const float* qraw, const float* qn, float* q, int pos0,
-                          float base, float eps, int D, int rd) {
-    Q4_DYN_SMEM(float, sm);
-    float* vec = sm;
-    float* red = sm + D;
-    const int h = blockIdx.x, t = blockIdx.y;
-    const int pos = pos0 + t;
-    const float* src = qraw + (size_t)t * (size_t)gridDim.x * D + (size_t)h * D;
-    float* dst = q + (size_t)t * (size_t)gridDim.x * D + (size_t)h * D;
-    float ss = 0.0f;
-    for (int d = threadIdx.x; d < D; d += blockDim.x) ss += src[d] * src[d];
-    ss = block_sum(ss, red);
-    const float inv = 1.0f / sqrtf(ss / (float)D + eps);
-    for (int d = threadIdx.x; d < D; d += blockDim.x) vec[d] = src[d] * inv * qn[d];
-    __syncthreads();
-    {
-        const int half = rd / 2;
-        for (int d = threadIdx.x; d < D; d += blockDim.x) {
-            float v = vec[d];
-            if (d < half) {
-                const float th = (float)pos * powf(base, -2.0f * (float)d / (float)rd);
-                v = vec[d] * cosf(th) - vec[d + half] * sinf(th);
-            } else if (d < rd) {
-                const int i = d - half;
-                const float th = (float)pos * powf(base, -2.0f * (float)i / (float)rd);
-                v = vec[i] * sinf(th) + vec[d] * cosf(th);
-            }
-            dst[d] = v;
-        }
-    }
-}
-
-// Batched score (QSA per-token prefill): grid = (n_pool, B). score[t][p] = sum_h relu(q[t][h] . pooled[p]) * scale.
-// q: [B][nh_i*D] (sub-batch di k_idx_q_b), pooled: [n_pool][D], score: [B][n_pool].
-// Causal mask PER-TOKEN: il pool p e' visibile al token t (posizione pos0+t) solo se p*kpool <= pos0+t,
-// altrimenti -inf (stessa semantica di k_idx_score: score visibile >= 0, invisibile -inf).
-// smem: D + 32 float.
-__global__ void k_idx_score_b(const float* q, const float* pooled, float* score, int pos0,
-                              int n_idx_h, int D, int kpool, float scale) {
-    Q4_DYN_SMEM(float, sm);
-    float* red = sm;
-    const int p = blockIdx.x, t = blockIdx.y;
-    const int pos = pos0 + t;
-    if ((p + 1) * kpool > pos + 1) { if (threadIdx.x == 0) score[(size_t)t * gridDim.x + p] = -INFINITY; return; }
-    const float* pp = pooled + (size_t)p * D;
-    const float* qt = q + (size_t)t * (size_t)n_idx_h * D;
-    float acc = 0.0f;
-    for (int h = 0; h < n_idx_h; ++h) {
-        const float* qh = qt + (size_t)h * D;
-        float dot = 0.0f;
-        for (int d = threadIdx.x; d < D; d += blockDim.x) dot += qh[d] * pp[d];
-        dot = block_sum(dot, red);
-        acc += fmaxf(dot, 0.0f);
-    }
-    if (threadIdx.x == 0) score[(size_t)t * gridDim.x + p] = acc * scale;
 }
 
 // ------------------------------------------------------------------ PLE
@@ -3417,68 +3326,6 @@ __global__ void k_idx_topk(const float* score, int n_pool, int n_top, int* sel, 
     if (tid == 0) *sel_n = n_top;
 }
 
-// Batched top-k (QSA per-token prefill): grid = B, un blocco per token del sub-batch.
-// score: [B][n_pool] (riga t = score + t*n_pool), sel: [B][n_top], sel_n: [B].
-// Stessa binary search di k_idx_topk (niente atomics: solo block reductions), ma per riga.
-// smem: kIdxTopkSmem (red[32] + bcast + cnts[bd]).
-__global__ void k_idx_topk_b(const float* score, int n_pool, int n_top, int* sel, int* sel_n, int kpool) {
-    Q4_DYN_SMEM(float, sm);
-    float* red = sm;              // 32 float: block reductions
-    float* bcast = sm + 32;       // [1]: lo threshold, broadcast
-    const int tid = threadIdx.x, bd = blockDim.x;
-    const int t = blockIdx.y;
-    const float* row = score + (size_t)t * n_pool;
-    int* out_sel = sel + (size_t)t * n_top;
-    if (n_pool <= n_top) {   // tutto selezionato: il dense sarebbe gia' ottimale
-        if (tid == 0) {
-            for (int i = 0; i < n_pool; ++i) out_sel[i] = i;
-            sel_n[t] = n_pool;
-        }
-        return;
-    }
-    float mx = -1e30f, mn = 1e30f;
-    for (int i = tid; i < n_pool; i += bd) { const float v = row[i]; mx = fmaxf(mx, v); mn = fminf(mn, v); }
-    mx = block_max(mx, red);
-    mn = -block_max(-mn, red);
-    mn = fmaxf(mn, -1e30f);
-    mx = fminf(mx, 1e30f);
-    float lo = mn, hi = mx;
-    for (int it = 0; it < 40; ++it) {
-        const float mid = lo + 0.5f * (hi - lo);
-        int cnt = 0;
-        for (int i = tid; i < n_pool; i += bd) if (row[i] >= mid) ++cnt;
-        float cf = (float)cnt;
-        cf = block_sum(cf, red);
-        if (cf >= (float)n_top) lo = mid; else hi = mid;
-    }
-    if (tid == 0) bcast[0] = lo;
-    __syncthreads();
-    const float thr = bcast[0];
-    int mine = 0;
-    for (int i = tid; i < n_pool; i += bd) if (row[i] >= thr) ++mine;
-    // count REALE: con grid fissa (n_pool_cap) i token iniziali del chunk hanno meno pool
-    // visibili di n_top (i pool invisibili sono -inf e non passano la soglia): sel_n deve
-    // essere il numero di slot scritti, altrimenti k_sel_expand_b legge memoria sp spazzatura.
-    const float tot = block_sum((float)mine, red);
-    int* cnts = (int*)(sm + 64);   // [bd] per-thread counters
-    cnts[tid] = mine;
-    __syncthreads();
-    if (tid == 0) {
-        int run = 0;
-        for (int i = 0; i < bd; ++i) { const int c = cnts[i]; cnts[i] = run; run += c; }
-    }
-    __syncthreads();
-    int out = cnts[tid];
-    for (int i = tid; i < n_pool; i += bd) {
-        if (row[i] >= thr) {
-            if (out < n_top) out_sel[out] = i;
-            ++out;
-        }
-    }
-    __syncthreads();
-    if (tid == 0) sel_n[t] = tot < (float)n_top ? (int)tot : n_top;
-}
-
 // Attention over the selected CELLS only (two-pass split-K, no O(pos) shared).
 // sel_cell[] = the cell indices (already expanded from pools by the host orchestration), n_sel.
 // grid = (nh, ns). smem: kAttnChunk + Dh + 32 float, same as k_attn_part.
@@ -3575,115 +3422,6 @@ __global__ void k_attn_sparse_q8(const float* q, const uint8_t* kq, const uint8_
     if (threadIdx.x == 0) { pm[o] = mx; pl[o] = sum; }
 }
 
-// ------------------------------------------------------------------ batched sparse attention (prefill)
-// Same split-K, fixed smem as k_attn_sparse, but T query vectors per head.
-// q: [T][nh][Dh], kcache/vcache: [max_ctx][kvd]
-// pm/pl/pacc: [T][nh][ns] — one softmax state per token per head
-// sel_cell: [T][kSelMax] (stride kSelMax), sel_n: [T] — selection PER-TOKEN (ogni token vede le
-// proprie celle: top-k proprio + la propria coda). La mask causale per-token (c > pos0+t) e' una
-// rete di sicurezza: la selection per-token esclude gia' il futuro.
-// grid = (nh, ns, T) — each thread block handles one (head, slice, token)
-__global__ void k_attn_sparse_batch(const float* q, const float* kcache, const float* vcache,
-                                    const int* sel_cell, const int* sel_n, float* pm, float* pl, float* pacc,
-                                    int nh, int nkv, int Dh, int kvd, int T, int ns, int pos0, float scale) {
-    Q4_DYN_SMEM(float, sm);
-    float* sc = sm;
-    float* qs = sm + kAttnChunk;
-    float* red = qs + Dh;
-    const int h = blockIdx.x, kh = h / (nh / nkv);
-    const int s = blockIdx.y, t = blockIdx.z;
-    const int n_sel = sel_n[t];
-    const int* sel = sel_cell + (size_t)t * gk::kSelMax;
-    const size_t o = (size_t)t * (size_t)nh * (size_t)ns + (size_t)h * (size_t)ns + (size_t)s;
-    const int t0 = s * kAttnChunk;
-    if (t0 > n_sel) {
-        if (threadIdx.x == 0) { pm[o] = -1e30f; pl[o] = 0.0f; }
-        for (int d = threadIdx.x; d < Dh; d += blockDim.x) pacc[o * Dh + d] = 0.0f;
-        return;
-    }
-    const int n = (n_sel - t0 < kAttnChunk) ? (n_sel - t0) : kAttnChunk;
-    for (int d = threadIdx.x; d < Dh; d += blockDim.x) qs[d] = q[((size_t)t * nh + h) * Dh + d];
-    __syncthreads();
-    const int pos = pos0 + t;   // token t sta in pos0+t: vede solo celle c <= pos (mask causale per-token)
-    float mx = -1e30f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const int c = sel[t0 + i];
-        if (c > pos) { sc[i] = -INFINITY; continue; }   // mask causale: salta celle nel futuro del token t
-        const float* kt = kcache + (size_t)c * kvd + (size_t)kh * Dh;
-        float a = 0.0f;
-        for (int d = 0; d < Dh; ++d) a += qs[d] * kt[d];
-        sc[i] = a * scale;
-        mx = fmaxf(mx, sc[i]);
-    }
-    mx = block_max(mx, red);
-    float sum = 0.0f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) { sc[i] = expf(sc[i] - mx); sum += sc[i]; }
-    sum = block_sum(sum, red);
-    __syncthreads();
-    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
-        float a = 0.0f;
-        for (int tt = 0; tt < n; ++tt) a += sc[tt] * vcache[(size_t)sel[t0 + tt] * kvd + (size_t)kh * Dh + d];
-        pacc[o * Dh + d] = a;
-    }
-    if (threadIdx.x == 0) { pm[o] = mx; pl[o] = sum; }
-}
-
-// Q8 variant of batched sparse attention.
-__global__ void k_attn_sparse_batch_q8(const float* q, const uint8_t* kq, const uint8_t* vq,
-                                       const int* sel_cell, const int* sel_n, float* pm, float* pl, float* pacc,
-                                       int nh, int nkv, int Dh, int seg, int T, int ns, int pos0, float scale) {
-    const bool q4 = seg < Dh;
-    Q4_DYN_SMEM(float, sm);
-    float* sc = sm;
-    float* qs = sm + kAttnChunk;
-    float* red = qs + Dh;
-    const int h = blockIdx.x, kh = h / (nh / nkv);
-    const int s = blockIdx.y, t = blockIdx.z;
-    const int n_sel = sel_n[t];
-    const int* sel = sel_cell + (size_t)t * gk::kSelMax;
-    const size_t o = (size_t)t * (size_t)nh * (size_t)ns + (size_t)h * (size_t)ns + (size_t)s;
-    const int t0 = s * kAttnChunk;
-    if (t0 > n_sel) {
-        if (threadIdx.x == 0) { pm[o] = -1e30f; pl[o] = 0.0f; }
-        for (int d = threadIdx.x; d < Dh; d += blockDim.x) pacc[o * Dh + d] = 0.0f;
-        return;
-    }
-    const int n = (n_sel - t0 < kAttnChunk) ? (n_sel - t0) : kAttnChunk;
-    for (int d = threadIdx.x; d < Dh; d += blockDim.x) qs[d] = q[((size_t)t * nh + h) * Dh + d];
-    __syncthreads();
-    const int pos = pos0 + t;   // token t sta in pos0+t: vede solo celle c <= pos (mask causale per-token)
-    float mx = -1e30f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const int c = sel[t0 + i];
-        if (c > pos) { sc[i] = -INFINITY; continue; }   // mask causale: salta celle nel futuro del token t
-        const uint8_t* kseg = kq + ((size_t)c * nkv + kh) * seg;
-        const float ks = *(const float*)kseg;
-        const int8_t* k8 = (const int8_t*)(kseg + 4);
-        float a = 0.0f;
-        if (q4) { for (int d = 0; d < Dh; ++d) a += qs[d] * ((float)(q4_nib(kseg + 4, d) - 8) * ks); }
-        else { for (int d = 0; d < Dh; ++d) a += qs[d] * ((float)k8[d] * ks); }
-        sc[i] = a * scale;
-        mx = fmaxf(mx, sc[i]);
-    }
-    mx = block_max(mx, red);
-    float sum = 0.0f;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) { sc[i] = expf(sc[i] - mx); sum += sc[i]; }
-    sum = block_sum(sum, red);
-    __syncthreads();
-    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
-        float a = 0.0f;
-        for (int tt = 0; tt < n; ++tt) {
-            const int c = sel[t0 + tt];
-            const uint8_t* vseg = vq + ((size_t)c * nkv + kh) * seg;
-            const float vs = *(const float*)vseg;
-            const int8_t* v8 = (const int8_t*)(vseg + 4);
-            a += sc[tt] * (q4 ? ((float)(q4_nib(vseg + 4, d) - 8) * vs) : ((float)v8[d] * vs));
-        }
-        pacc[o * Dh + d] = a;
-    }
-    if (threadIdx.x == 0) { pm[o] = mx; pl[o] = sum; }
-}
-
 // Expand the selected POOLS into the CELLS the attention reads (single block, n_sel <= kSelMax).
 // Cells of distinct pools are disjoint by construction; the INCOMPLETE tail block is always kept
 // (ref/qwen4exp.cpp indexer_kpool_select_tail = true), skipped if its pool was already picked.
@@ -3712,38 +3450,6 @@ __global__ void k_sel_expand(const int* sel_pool, const int* n_top_i, int kpool,
         }
     }
     *n_cells = cnt;
-}
-
-// Batched expand (QSA per-token prefill): grid = B, un blocco per token del sub-batch.
-// sel_pool: [B][n_top], cells: [B][kSelMax], n_cells: [B]. Il token t (posizione pos0+t) espande
-// le proprie pool (c <= pos0+t) + la propria coda incompleta (ref indexer_kpool_select_tail),
-// saltando la coda se la sua pool e' gia' stata pickata. Stessa semantica di k_sel_expand.
-__global__ void k_sel_expand_b(const int* sel_pool, const int* n_top_i, int kpool, int pos0,
-                               int* cells, int* n_cells, int stride) {
-    if (threadIdx.x != 0) return;
-    const int t = blockIdx.y;
-    const int pos = pos0 + t;
-    const int n_top = n_top_i[t];
-    const int* sp = sel_pool + (size_t)t * stride;
-    int* out = cells + (size_t)t * gk::kSelMax;
-    int cnt = 0;
-    for (int i = 0; i < n_top; ++i) {
-        const int p = sp[i];
-        for (int j = 0; j < kpool; ++j) {
-            const int c = p * kpool + j;
-            if (c <= pos && cnt < gk::kSelMax) out[cnt++] = c;
-        }
-    }
-    // incomplete tail: il blocco che contiene pos, se non completo
-    const int last = pos / kpool;
-    if ((pos + 1) % kpool != 0) {
-        for (int c = last * kpool; c <= pos && cnt < gk::kSelMax; ++c) {
-            bool dup = false;
-            for (int i = 0; i < n_top; ++i) if (sp[i] == c / kpool) { dup = true; break; }
-            if (!dup) out[cnt++] = c;
-        }
-    }
-    n_cells[t] = cnt;
 }
 
 }  // namespace gk

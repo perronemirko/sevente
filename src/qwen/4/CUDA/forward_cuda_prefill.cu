@@ -217,19 +217,11 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
     // batched scratch: allocate once, reuse across chunks
     // layout: [CS * size] for each buffer
     if (I.pb_alloc && I.pb_cs < CS) {
-        float* pp_list[] = {I.pb_emb,I.pb_res,I.pb_xn,I.pb_cur,I.pb_blk,I.pb_li,I.pb_lo,I.pb_inj,I.pb_gate,I.pb_qkvz,I.pb_ba,I.pb_beta,I.pb_g,I.pb_conv,I.pb_o,I.pb_fin,I.pb_qf,I.pb_q,I.pb_gattn,I.pb_kraw,I.pb_vraw,I.pb_att,I.pb_rl,I.pb_hgu,I.pb_oexp,I.pb_gs,I.pb_us,I.pb_osh,I.pb_sg,I.pb_wts,I.pb_ple,I.pb_pm,I.pb_pl,I.pb_pacc};
-        for (int i = 0; i < 34; ++i) I.release(pp_list[i]);
+        float* pp_list[] = {I.pb_emb,I.pb_res,I.pb_xn,I.pb_cur,I.pb_blk,I.pb_li,I.pb_lo,I.pb_inj,I.pb_gate,I.pb_qkvz,I.pb_ba,I.pb_beta,I.pb_g,I.pb_conv,I.pb_o,I.pb_fin,I.pb_qf,I.pb_q,I.pb_gattn,I.pb_kraw,I.pb_vraw,I.pb_att,I.pb_rl,I.pb_hgu,I.pb_oexp,I.pb_gs,I.pb_us,I.pb_osh,I.pb_sg,I.pb_wts,I.pb_ple};
+        for (int i = 0; i < 31; ++i) I.release(pp_list[i]);
         I.release(I.pb_ids);
         I.release(I.pb_moe);
         I.pb_moe = nullptr;
-        // QSA per-token: i buffer dipendono da CS (n_pool_cap/B) -> reallocated al prossimo prefill.
-        I.release(I.pb_iqraw); I.pb_iqraw = nullptr;
-        I.release(I.pb_iq);    I.pb_iq = nullptr;
-        I.release(I.pb_iscore); I.pb_iscore = nullptr;
-        I.release(I.pb_sel_pool); I.pb_sel_pool = nullptr;
-        I.release(I.pb_sel_cells); I.pb_sel_cells = nullptr;
-        I.release(I.pb_sel_n); I.pb_sel_n = nullptr;
-        I.qsa_b = 0;
         I.pb_alloc = false; I.pb_cs = 0;
     }
     if (!I.pb_alloc || I.pb_cs < CS) {
@@ -276,29 +268,6 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
         I.pb_wts   = palloc((size_t)CS * NL * K);
         I.pb_moe   = palloc_i((size_t)2 * NE + 8 + 2 * (size_t)CS * K);
         I.pb_ple   = palloc((size_t)CS * std::max<size_t>(1, (size_t)h.ple_n_heads * h.ple_head_dim));
-        // QSA sparse prefill: partial softmax state per token per head (split-K)
-        // ns_sparse = ceil(kSelMax / kAttnChunk) = ceil(2052 / 512) = 5
-        const int ns_sparse = (gk::kSelMax + gk::kAttnChunk - 1) / gk::kAttnChunk;
-        I.pb_pm    = palloc((size_t)CS * h.n_head * ns_sparse);
-        I.pb_pl    = palloc((size_t)CS * h.n_head * ns_sparse);
-        I.pb_pacc  = palloc((size_t)CS * h.n_head * ns_sparse * h.head_dim);
-        // QSA selection per-token (plans/qsa-prefill-per-token-plan.md): query indexer batched,
-        // score sub-batchata (B token alla volta, budget ~64 MB), selection per-token.
-        // n_pool_cap = ceil(max_ctx/kpool) (stessa grid fissa di k_idx_score_b nel layer loop).
-        if (I.qsa_on && I.idx_dim > 0) {
-            I.pb_iqraw = palloc((size_t)CS * I.idx_n_head * I.idx_dim);
-            I.pb_iq    = palloc((size_t)CS * I.idx_n_head * I.idx_dim);
-            const int n_pool_cap = (I.max_ctx + I.idx_kpool - 1) / I.idx_kpool;
-            static const int64_t qsa_budget = [] { const char* e = getenv("Q4_QSA_BUDGET_MB"); return e ? atoll(e) : 64; }();
-            int B = (int)((qsa_budget * 1048576) / ((int64_t)n_pool_cap * 4));
-            if (B < 1) B = 1;
-            if (B > CS) B = CS;
-            I.qsa_b = B;
-            I.pb_iscore   = palloc((size_t)B * n_pool_cap);
-            I.pb_sel_pool = palloc_i((size_t)CS * (I.idx_top_k / I.idx_kpool));
-            I.pb_sel_cells = palloc_i((size_t)CS * gk::kSelMax);
-            I.pb_sel_n     = palloc_i((size_t)CS);
-        }
         I.pb_cs    = CS;
         I.pb_alloc = true;
     }
@@ -494,27 +463,12 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                         Q4_LAUNCH(gk::k_idx_pool, p1 - p0 + 1, kSmBlock, (size_t)(2 * D + 32) * sizeof(float),
                                   I.idx_raw[il], L.ikn, I.idx_pool[il], p0, h.rope_base, h.rms_eps, D, h.rope_dim, kp, nullptr);
                 }
-                // Sparse attention prefill PER-TOKEN (plans/qsa-prefill-per-token-plan.md): ogni token
-                // del chunk ha la PROPRIA selection (query propria -> score per-token -> top-k ->
-                // expand + coda propria), come la reference (ref/qwen4exp.cpp: pool_mask[n_pool, n_tokens]).
-                // Il vecchio path (UNA selection = ultimo token per tutti i T) causava il loop ed e'
-                // stato sostituito. Gate: sparse solo se il ceiling kSelMax < contesto (sotto, il dense
-                // e' gia' ottimale e bit-identico all'oracle) e i buffer per-token sono allocati.
-                // Q4_QSA_FORCE=1 forza il path sparse a QUALSIASI contesto: serve ai test di parita'
-                // (il mini-modello ha ctx < kSelMax, senza force il path non si attiverebbe mai).
-                static const int qsa_force = [] { const char* e = getenv("Q4_QSA_FORCE"); return e ? atoi(e) : 0; }();
-                const bool sparse_on = I.qsa_on && I.idx_kpool > 0 && I.idx_top_k > 0 &&
-                                       I.pb_sel_cells != nullptr &&
-                                       (qsa_force != 0 || I.pos + T > gk::kSelMax);
                 // Attention parallela sui token: 1) K/V (e query/gate) di tutti i T token in cache con un lancio, 2) attention
                 // causale di tutti i token con un lancio (token t -> posizione I.pos + t, vede le chiavi [0..I.pos+t]).
                 // Un blocco = (kv-head, token): le G teste GQA condividono la lettura della cache. Niente split-K/scratch per token.
-                // Con sparse: dopo k_attn_prep_b, usa k_attn_sparse_batch (split-K, fixed smem) invece di k_attn_pf/flash.
                 if (pf_att) {
                     const float att_scale = 1.0f / sqrtf((float)h.head_dim);
                     const size_t pf_smem = (size_t)(pf_G * (gk::kAttnChunk + 2 * h.head_dim) + 32) * sizeof(float);
-                    // ns per sparse: n_sel ceiling = kSelMax (CONSTANT in ctx)
-                    const int ns_sparse = (gk::kSelMax + gk::kAttnChunk - 1) / gk::kAttnChunk;
                     if (I.kv_q8) {
                         Q4_LAUNCH(gk::k_attn_prep_q8_b, dim3(h.n_head + h.n_head_kv, T), kSmBlock,
                                   (size_t)(2 * h.head_dim + 32) * sizeof(float),
@@ -522,44 +476,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                                   I.pb_q, I.pb_gattn, I.kq8[il], I.vq8[il],
                                   h.n_head, h.head_dim, kvd, h.rope_dim, I.pos,
                                   h.rope_base, h.rms_eps, h.n_head_kv, I.kv_seg);
-                        if (sparse_on) {
-                            // QSA stage 4/5 per-token: selection (passi 2-6 del piano) + sparse attention.
-                            // 2) query projection batched su tutti i T token: pb_iqraw[T][nh_i*D].
-                            mvb(L.idx_q, I.pb_cur, I.pb_iqraw, E, I.idx_n_head * I.idx_dim, T);
-                            // 3) norm+rope per-token a pos+t: pb_iq[T][nh_i*D].
-                            Q4_LAUNCH(gk::k_idx_q_b, dim3(I.idx_n_head, T), kSmBlock, (size_t)(I.idx_dim + 32) * sizeof(float),
-                                      I.pb_iqraw, L.iqn, I.pb_iq, I.pos, h.rope_base, h.rms_eps, I.idx_dim, h.rope_dim);
-                            // 4-6) score/topk/expand in sub-batch di B token (score matrix [B][n_pool] <= ~64 MB).
-                            // n_pool_cap = ceil(max_ctx/kpool): grid fissa, i pool oltre (pos+t) scrivono -inf
-                            // (mask causale per-token dentro k_idx_score_b) -> niente OOB su pb_iscore.
-                            const int n_pool_cap = I.idx_pool_cap;
-                            const int n_top = std::min(I.idx_top_k / I.idx_kpool, n_pool_cap);
-                            const int B = I.qsa_b;
-                            for (int b0 = 0; b0 < T; b0 += B) {
-                                const int Bs = std::min(B, T - b0);
-                                Q4_LAUNCH(gk::k_idx_score_b, dim3(n_pool_cap, Bs), kSmBlock, (size_t)(I.idx_dim + 32) * sizeof(float),
-                                          I.pb_iq + (size_t)b0 * I.idx_n_head * I.idx_dim, I.idx_pool[il],
-                                          I.pb_iscore, I.pos + b0, I.idx_n_head, I.idx_dim, I.idx_kpool, 1.0f / sqrtf((float)I.idx_dim));
-                                Q4_LAUNCH(gk::k_idx_topk_b, dim3(1, Bs), kSmBlock, gk::kIdxTopkSmem,
-                                          I.pb_iscore, n_pool_cap, n_top,
-                                          I.pb_sel_pool + (size_t)b0 * n_top, I.pb_sel_n + b0, I.idx_kpool);
-                                Q4_LAUNCH(gk::k_sel_expand_b, dim3(1, Bs), kSmBlock, 0,
-                                          I.pb_sel_pool + (size_t)b0 * n_top, I.pb_sel_n + b0, I.idx_kpool, I.pos + b0,
-                                          I.pb_sel_cells + (size_t)b0 * gk::kSelMax, I.pb_sel_n + b0, n_top);
-                            }
-                            // 7) sparse attention per-token: grid = (nh, ns_sparse, T), sel_cell/sel_n [T].
-                            Q4_LAUNCH(gk::k_attn_sparse_batch_q8,
-                                      dim3(h.n_head, ns_sparse, T), kSmBlock,
-                                      (size_t)(gk::kAttnChunk + h.head_dim + 32) * sizeof(float),
-                                      I.pb_q, I.kq8[il], I.vq8[il],
-                                      I.pb_sel_cells, I.pb_sel_n,
-                                      I.pb_pm, I.pb_pl, I.pb_pacc,
-                                      h.n_head, h.n_head_kv, h.head_dim, I.kv_seg, T, ns_sparse, I.pos, att_scale);
-                            Q4_LAUNCH(gk::k_attn_comb_batch, dim3(h.n_head, 1, T), kSmBlock,
-                                      (size_t)(ns_sparse + 32) * sizeof(float),
-                                      I.pb_pm, I.pb_pl, I.pb_pacc, I.pb_gattn, I.pb_att,
-                                      h.head_dim, ns_sparse);
-                        } else if (pf_flash) {
+                        if (pf_flash) {
                             const dim3 fg(h.n_head_kv, cdiv(T, gk::kFlBR / pf_G));
                             if (h.head_dim == 256)
                                 { if (pf_tc) Q4_TC_LAUNCH(gk::k_attn_flash_tc_q8_256, fg, gk::kGemmThreads, gk::tc_smem(256),
@@ -584,41 +501,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                                   I.pb_q, I.pb_gattn, I.kcache[il], I.vcache[il],
                                   h.n_head, h.head_dim, kvd, h.rope_dim, I.pos,
                                   h.rope_base, h.rms_eps);
-                        if (sparse_on) {
-                            // QSA stage 4/5 per-token: selection (passi 2-6 del piano) + sparse attention.
-                            mvb(L.idx_q, I.pb_cur, I.pb_iqraw, E, I.idx_n_head * I.idx_dim, T);
-                            Q4_LAUNCH(gk::k_idx_q_b, dim3(I.idx_n_head, T), kSmBlock, (size_t)(I.idx_dim + 32) * sizeof(float),
-                                      I.pb_iqraw, L.iqn, I.pb_iq, I.pos, h.rope_base, h.rms_eps, I.idx_dim, h.rope_dim);
-                            // n_pool_cap = ceil(max_ctx/kpool): grid fissa, i pool oltre (pos+t) scrivono -inf
-                            // (mask causale per-token dentro k_idx_score_b) -> niente OOB su pb_iscore.
-                            const int n_pool_cap = I.idx_pool_cap;
-                            const int n_top = std::min(I.idx_top_k / I.idx_kpool, n_pool_cap);
-                            const int B = I.qsa_b;
-                            for (int b0 = 0; b0 < T; b0 += B) {
-                                const int Bs = std::min(B, T - b0);
-                                Q4_LAUNCH(gk::k_idx_score_b, dim3(n_pool_cap, Bs), kSmBlock, (size_t)(I.idx_dim + 32) * sizeof(float),
-                                          I.pb_iq + (size_t)b0 * I.idx_n_head * I.idx_dim, I.idx_pool[il],
-                                          I.pb_iscore, I.pos + b0, I.idx_n_head, I.idx_dim, I.idx_kpool, 1.0f / sqrtf((float)I.idx_dim));
-                                Q4_LAUNCH(gk::k_idx_topk_b, dim3(1, Bs), kSmBlock, gk::kIdxTopkSmem,
-                                          I.pb_iscore, n_pool_cap, n_top,
-                                          I.pb_sel_pool + (size_t)b0 * n_top, I.pb_sel_n + b0, I.idx_kpool);
-                                Q4_LAUNCH(gk::k_sel_expand_b, dim3(1, Bs), kSmBlock, 0,
-                                          I.pb_sel_pool + (size_t)b0 * n_top, I.pb_sel_n + b0, I.idx_kpool, I.pos + b0,
-                                          I.pb_sel_cells + (size_t)b0 * gk::kSelMax, I.pb_sel_n + b0, n_top);
-                            }
-                            // Sparse attention per-token: grid = (nh, ns_sparse, T), sel_cell/sel_n [T].
-                            Q4_LAUNCH(gk::k_attn_sparse_batch,
-                                      dim3(h.n_head, ns_sparse, T), kSmBlock,
-                                      (size_t)(gk::kAttnChunk + h.head_dim + 32) * sizeof(float),
-                                      I.pb_q, I.kcache[il], I.vcache[il],
-                                      I.pb_sel_cells, I.pb_sel_n,
-                                      I.pb_pm, I.pb_pl, I.pb_pacc,
-                                      h.n_head, h.n_head_kv, h.head_dim, kvd, T, ns_sparse, I.pos, att_scale);
-                            Q4_LAUNCH(gk::k_attn_comb_batch, dim3(h.n_head, 1, T), kSmBlock,
-                                      (size_t)(ns_sparse + 32) * sizeof(float),
-                                      I.pb_pm, I.pb_pl, I.pb_pacc, I.pb_gattn, I.pb_att,
-                                      h.head_dim, ns_sparse);
-                        } else if (pf_flash) {
+                        if (pf_flash) {
                             const dim3 fg(h.n_head_kv, cdiv(T, gk::kFlBR / pf_G));
                             if (h.head_dim == 256)
                                 { if (pf_tc) Q4_TC_LAUNCH(gk::k_attn_flash_tc_f32_256, fg, gk::kGemmThreads, gk::tc_smem(256),

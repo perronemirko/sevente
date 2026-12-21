@@ -120,8 +120,6 @@ __global__ void k_attn_part(const float* q, const float* kcache, const float* vc
 __global__ void k_attn_part_q8(const float* q, const uint8_t* kq, const uint8_t* vq, float* pm, float* pl, float* pacc,
                                int nh, int nkv, int Dh, int pos_arg, const int* dpos, int ns, float scale, int seg);
 __global__ void k_attn_comb(const float* pm, const float* pl, const float* pacc, const float* gate, float* out, int Dh, int ns);
-// Batched variant: grid = (nh, 1, T), blockIdx.z = token. pm/pl/pacc: [T][nh][ns], gate/out: [T][nh][Dh].
-__global__ void k_attn_comb_batch(const float* pm, const float* pl, const float* pacc, const float* gate, float* out, int Dh, int ns);
 __global__ void k_attn_decode(const float* q, const float* kcache, const float* vcache, const float* gate, float* out,
                               int nh, int nkv, int Dh, int kvd, int pos_arg, const int* dpos, int tile, float scale);
 __global__ void k_attn_prep_q8(const float* qf, const float* kraw, const float* vraw, const float* qnw, const float* knw,
@@ -132,50 +130,20 @@ __global__ void k_attn_decode_q8(const float* q, const uint8_t* kq, const uint8_
                                  int seg);
 __global__ void k_idx_q(const float* qraw, const float* qn, float* q, int pos_arg, const int* dpos,
                         float base, float eps, int D, int rd);
-// Batched variant (QSA per-token prefill): grid = (n_idx_h, T), token t = blockIdx.y a pos0+t.
-// qraw/q: [T][n_idx_h*D].
-__global__ void k_idx_q_b(const float* qraw, const float* qn, float* q, int pos0,
-                          float base, float eps, int D, int rd);
 __global__ void k_idx_pool(const float* raw_cache, const float* kn, float* pooled, int p0,
                            float base, float eps, int D, int rd, int kpool, const int* dpos);
 __global__ void k_idx_topk(const float* score, int n_pool, int n_top, int* sel, int* sel_n,
                            const int* dpos, int kpool, int n_pool_cap);
-// Batched top-k (QSA per-token prefill): grid = (1, B), un blocco per token.
-// score: [B][n_pool], sel: [B][n_top], sel_n: [B].
-__global__ void k_idx_topk_b(const float* score, int n_pool, int n_top, int* sel, int* sel_n, int kpool);
 __global__ void k_attn_sparse(const float* q, const float* kcache, const float* vcache,
                               const int* sel_cell, const int* sel_n, float* pm, float* pl, float* pacc,
                               int nh, int nkv, int Dh, int kvd, int ns, float scale);
 __global__ void k_attn_sparse_q8(const float* q, const uint8_t* kq, const uint8_t* vq,
                                  const int* sel_cell, const int* sel_n, float* pm, float* pl, float* pacc,
                                  int nh, int nkv, int Dh, int seg, int ns, float scale);
-
-// Batched sparse attention: T query per head (prefill sparse path).
-// q: [T][nh][Dh], kcache/vcache: [max_ctx][kvd], sel_cell: [T][kSelMax] (stride kSelMax), sel_n: [T]
-// — selection PER-TOKEN (top-k proprio + coda propria, come la reference pool_mask[n_pool, n_tokens]).
-// pm/pl/pacc: [T][nh][ns] — one softmax state per token per head
-// pos0: posizione del PRIMO token del chunk; il token t (blockIdx.z) sta in pos0+t e vede solo
-// celle c <= pos0+t (mask causale per-token: rete di sicurezza, la selection gia' esclude il futuro).
-// Same split-K, fixed smem as k_attn_sparse (kAttnChunk + Dh + 32 float).
-__global__ void k_attn_sparse_batch(const float* q, const float* kcache, const float* vcache,
-                                    const int* sel_cell, const int* sel_n, float* pm, float* pl, float* pacc,
-                                    int nh, int nkv, int Dh, int kvd, int T, int ns, int pos0, float scale);
-__global__ void k_attn_sparse_batch_q8(const float* q, const uint8_t* kq, const uint8_t* vq,
-                                       const int* sel_cell, const int* sel_n, float* pm, float* pl, float* pacc,
-                                       int nh, int nkv, int Dh, int seg, int T, int ns, int pos0, float scale);
-
 __global__ void k_sel_expand(const int* sel_pool, const int* n_top_i, int kpool, int pos_arg,
                              const int* dpos, int* cells, int* n_cells);
-// Batched expand (QSA per-token prefill): grid = (1, B), un blocco per token.
-// sel_pool: [B][n_top], cells: [B][kSelMax], n_cells: [B].
-__global__ void k_sel_expand_b(const int* sel_pool, const int* n_top_i, int kpool, int pos0,
-                               int* cells, int* n_cells, int stride);
 __global__ void k_idx_score(const float* q, const float* pooled, float* score, int pos_arg, const int* dpos,
                             int n_idx_h, int D, int kpool, float scale);
-// Batched score (QSA per-token prefill): grid = (n_pool, B), causal mask per-token.
-// q: [B][n_idx_h*D], pooled: [n_pool][D], score: [B][n_pool].
-__global__ void k_idx_score_b(const float* q, const float* pooled, float* score, int pos0,
-                              int n_idx_h, int D, int kpool, float scale);
 __global__ void k_ple_gate(const float* key, const float* value, const float* res, const float* nk, const float* nq,
                            float* gated, int E, float eps);
 __global__ void k_ple_conv(const float* norm, const float* cw, float* ring, float* out, int HC, int kern, int dil, int L, int t_arg,

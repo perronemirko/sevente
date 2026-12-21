@@ -8,8 +8,7 @@
 // token is the logits copy. All weights are uploaded to VRAM (the model fits a 24 GB RTX 4090).
 // Reuses the arch-agnostic kernels in namespace gk (src/qwen/4/CUDA/forward_cuda_kernels.cu).
 // Same public interface as GpuForward (engine.h dispatches by arch). Contexto <= 2048 (attention densa).
-// NO hyper-connections, NO PLE. QSA indexer (stage 1-5) port da qwen4: attivo solo con Q4_QSA=1 e se
-// il GGUF ha i tensori attention.indexer.* (idx_q_proj/idx_k_proj/idx_q_norm/idx_k_norm per layer full).
+// NO hyper-connections, NO PLE, NO QSA indexer.
 #pragma once
 #include <cstdint>
 #include <functional>
@@ -35,10 +34,7 @@ public:
     // kv_q8: KV cache quantized Q8 per segment (head_dim+4 bytes vs 4*head_dim): ~3.7x less VRAM/RAM.
     // kv_q4 (Q4_KV_Q4): KV cache quantized Q4 per segment (head_dim/2+4 bytes vs 4*head_dim): ~6.5x less
     // VRAM/RAM. HA LA PRECEDENCE su kv_q8: si kv_q4 e' true la cache e' Q4 anche si kv_q8 e' true.
-    // bulk_vram (--mmap, port da qwen4): push the WHOLE model in VRAM with ONE bulk transfer. cudaHostRegister
-    // the mmap'd GGUF data region, cudaMemcpyAsync the entire block into a single device buffer, then repoint
-    // every quantized tensor to it. Expert budget/list/spill logic is bypassed: all experts are device-resident
-    // and rebalance_experts() becomes a no-op. Requires a GGUFFile-backed model (m.src_ != nullptr).
+    // bulk_vram: accepted for interface compatibility, IGNORED (qwen3.6 has no bulk mmap path).
     Q36GpuForward(const Model& m, int max_ctx = 2048, double expert_vram_pct = -1.0, const std::string& expert_list = std::string(), bool kv_host = false, bool kv_q8 = false, bool bulk_vram = false, bool kv_q4 = false);
     ~Q36GpuForward();
     Q36GpuForward(const Q36GpuForward&) = delete;
@@ -69,12 +65,6 @@ public:
 
     std::function<void(int il, const int32_t* ids, const float* w, int k)> on_route;
     std::function<void(int il, const float* res)> on_layer;
-
-    // Solo per test/QSA (port da qwen4): copia su host lo score dei pool dell'ULTIMO layer full eseguito
-    // (d_iscore e' scratch condiviso, il parametro il non seleziona il layer). n = ceil(pos()/kp), con
-    // pos() gia' incrementato dallo step. Validi solo dopo uno step() con Q4_QSA=1 e graph_on=false.
-    // out deve contenere >= n float.
-    void qsa_get_score(int il, float* out, int* n) const;
 
     // Runtime expert promotion (port da qwen4 GpuForward::rebalance_experts): sposta gli esperti tra
     // VRAM e host pinned RAM secondo una nuova lista di calibrazione + priorita' d'uso per layer
