@@ -455,16 +455,20 @@ _LLAMA_END_RE = re.compile(r"<%seom%s>|<%seot%s>" % (_LLAMA_SP, _LLAMA_SP, _LLAM
 _LLAMA_START_RE = re.compile(r"<%sstart%s>" % (_LLAMA_SP, _LLAMA_SP))
 _LLAMA_PATCH_RE = re.compile(r"<%spatch%s>|<%svideo%s>" % (_LLAMA_SP, _LLAMA_SP, _LLAMA_SP, _LLAMA_SP))
 _LLAMA_ATEM_RE = re.compile(r"<atem:function_calls>(.*?)</atem:function_calls>", re.DOTALL)
-_LLAMA_INVOKE_RE = re.compile(r'<atem:invoke\s+name="([^"]+)"\s*>(.*?)</atem:invoke>', re.DOTALL)
+_LLAMA_INVOKE_RE = re.compile(r'<atem:invoke(?:\s+name)?="([^"]+)"\s*>(.*?)</atem:invoke>', re.DOTALL)
 _LLAMA_PARAM_RE = re.compile(r'<atem:parameter\s+name="([^"]+)"\s*>(.*?)</atem:parameter', re.DOTALL)
 
 
 def _is_llama_prompt(prompt):
-    return bool(_LLAMA_START_RE.search(prompt or "")) or (prompt or "").rstrip().endswith("< |start|>assistant")
+    return _CHAT_TEMPLATE == "llama"
+    # return bool(_LLAMA_START_RE.search(prompt or "")) or (prompt or "").rstrip().endswith("< |start|>assistant")
 
 
 def _is_llama_raw(raw):
+    if _CHAT_TEMPLATE != "llama":
+        return False
     return bool(_LLAMA_START_RE.search(raw)) or "<atem:function_calls>" in raw or bool(_LLAMA_HDR_RE.search(raw))
+    # return bool(_LLAMA_START_RE.search(raw)) or "<atem:function_calls>" in raw or bool(_LLAMA_HDR_RE.search(raw))
 
 
 def _llama_segments(raw):
@@ -652,7 +656,7 @@ def _render_calls_llama(calls):
     out = ""
     for tc in calls or []:
         f = _fn(tc)
-        out += '<atem:function_calls>\n<atem:invoke name="%s">\n' % html.escape(str(f.get("name", "")), quote=True)
+        out += '<atem:function_calls>\n<atem:invoke="%s">\n' % html.escape(str(f.get("name", "")), quote=True)
         for k, v in _json_args(f.get("arguments", "{}")).items():
             if isinstance(v, bool):
                 s = "true" if v else "false"

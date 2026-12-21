@@ -3,26 +3,19 @@
 // Full text + terms: see LICENSE (aatel.org mirko perrone)
 // NO AI/ML TRAINING (sec.2) - NO MILITARY USE (sec.3) - see LICENSE.
 //
-// loop_detect.h - rilevatore di loop di ripetizione nel token stream generato.
-//
-// Un "accumulatore" (LoopDetector) conta quante volte l'n-gram finale (gli ultimi
-// `ngram` token generati) e' gia' comparso nella generazione corrente. Se lo stesso
-// n-gram supera `threshold` volte, la generazione e' un loop (il modello ripete lo
-// stesso ragionamento in tondo, es. "Let me read X... Actually I already read X...")
-// e il chiamante puo' interromperla con finish_reason "loop".
-//
-// Header-only, C++14, nessuna dipendenza oltre a <cstdint>/<unordered_map>/<vector>.
-// Usato dal daemon q4_serve (loop di decode). La detection e' per-token e O(1) ammortizzato.
+// loop_detect.h - ferma la generazione quando la coda e' lo stesso blocco
+// ripetuto di seguito almeno `threshold` volte.
 #pragma once
-#include <cstdint>
-#include <unordered_map>
+#include <cstddef>
 #include <vector>
 
 namespace q4 {
 
 struct LoopDetector {
-    int ngram = 8;        // lunghezza n-gram (token): piu' e' alto, meno falsi positivi
-    int threshold = 3;    // volte che lo stesso n-gram deve comparire per dichiarare un loop
+    int ngram = 8;          // tenuto per compatibilita' (compare nel log), non usato
+    int threshold = 3;      // copie consecutive del blocco
+    int min_span = 96;      // lunghezza minima (token) della zona ripetuta
+    int max_period = 512;   // lunghezza massima del blocco
     bool enabled = true;
 
     void configure(int ng, int th, bool en) {
@@ -31,22 +24,25 @@ struct LoopDetector {
         enabled = en;
         reset();
     }
-    void reset() { seen.clear(); hist.clear(); }
+    void reset() { hist.clear(); run.assign((size_t)max_period + 1, 0); }
 
-    // Chiama per ogni token generato (dopo l'append in out). Ritorna true se rileva un loop.
     bool push(int tok) {
-        if (!enabled || ngram <= 0) return false;
+        if (!enabled) return false;
+        if (run.empty()) reset();
+        const int n = (int)hist.size();
+        bool loop = false;
+        for (int p = 1; p <= max_period && p <= n; ++p) {
+            // run[p] = token consecutivi uguali a quello p posizioni prima
+            run[p] = hist[n - p] == tok ? run[p] + 1 : 0;
+            if (run[p] >= (threshold - 1) * p && run[p] + p >= min_span) loop = true;
+        }
         hist.push_back(tok);
-        if ((int)hist.size() > ngram) hist.erase(hist.begin());   // tieni solo gli ultimi ngram
-        if ((int)hist.size() < ngram) return false;
-        uint64_t h = 1469598103934665603ULL;                      // FNV-1a 64
-        for (int t : hist) { h ^= (uint64_t)(uint32_t)t; h *= 1099511628211ULL; }
-        return ++seen[h] >= threshold;
+        return loop;
     }
 
 private:
-    std::unordered_map<uint64_t, int> seen;   // hash n-gram -> volte visto
-    std::vector<int> hist;                    // ultimi ngram token
+    std::vector<int> hist;  // token generati
+    std::vector<int> run;
 };
 
 }  // namespace q4
