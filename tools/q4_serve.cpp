@@ -8,7 +8,8 @@
 //   Richa riga: {"prompt":"...","max_tokens":64,"temperature":0.0}
 //        opzionali: "stream":true, "top_k":40, "top_p":0.9, "min_p":0.05, "seed":42,
 //                   "frequency_penalty":0.0, "presence_penalty":0.0, "repeat_penalty":1.1
-//   Ritorna riga: {"text":"...","tokens":N,"finish_reason":"eos|max_tokens|stop|cancelled"}
+//   Ritorna riga: {"text":"...","tokens":N,"finish_reason":"eos|max_tokens|stop|cancelled",...,"prompt_tokens":P,"cached_tokens":C}
+//        (P = token del prompt, C = quelli riusati dalla cache: servono alla dashboard per il costo dei token)
 //   Cancel: una riga {"cancel":true} interrompe la generazione in corso (o gia' accodata):
 //           il daemon chiude comunque con la riga finale (finish_reason "cancelled"), quindi il
 //           protocollo richiesta/risposta resta allineato. Annuncia cancel=1 nella riga READY.
@@ -666,8 +667,28 @@ int main(int argc, char** argv) {
         }
         std::vector<std::vector<int>> exp_counts((size_t)NL, std::vector<int>((size_t)NE, 0));
         long long routed_tokens = 0;   // token visti davvero da on_route dall'ultimo rebalance (prefill + decode)
+        // Statistiche del routing MoE in decodifica: quanti esperti per layer e per token, e quanti esperti DIVERSI
+        // sono stati toccati in ogni layer durante la risposta. Attive solo tra rs_on=true e false (il solo decode).
+        bool rs_on = false;
+        int rs_k = 0;
+        long long rs_tok = 0, rs_uniq = 0;
+        std::vector<uint8_t> rs_seen((size_t)NL * (size_t)NE, 0);
+        auto rs_rec = [&](int il, const int32_t* ids, int k) {
+            if (!rs_on || il < 0 || il >= NL) return;
+            if (il == 0) ++rs_tok;
+            rs_k = k;
+            for (int j = 0; j < k; ++j) {
+                const int e = ids[j];
+                if (e < 0 || e >= NE) continue;
+                uint8_t& sn = rs_seen[(size_t)il * (size_t)NE + (size_t)e];
+                if (!sn) { sn = 1; ++rs_uniq; }
+            }
+        };
+        if (!(promote_every > 0 && gpu_full))
+            fw.on_route = [&](int il, const int32_t* ids, const float* /*w*/, int k) { rs_rec(il, ids, k); };
         if (promote_every > 0 && gpu_full) {
             fw.on_route = [&](int il, const int32_t* ids, const float* /*w*/, int k) {
+                rs_rec(il, ids, k);
                 if (il < 0 || il >= NL) return;
                 if (il == 0) ++routed_tokens;
                 std::vector<int>& cnt = exp_counts[(size_t)il];
@@ -1031,6 +1052,9 @@ int main(int argc, char** argv) {
             const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_prefill0).count();
             // checkpoint a fine prompt (prima di generare): il turno dopo riparte da qui se il suo prompt comincia con questo
             if (ck_on && !cancelled() && fed.size() == (size_t)n_prompt) ck_save(n_prompt);
+            rs_tok = 0; rs_uniq = 0; rs_k = 0;
+            std::fill(rs_seen.begin(), rs_seen.end(), (uint8_t)0);
+            rs_on = true;
             const auto t_decode0 = std::chrono::steady_clock::now();
 
             // ---- Decode log: same format as the prefill progress, so the decode axis (tok/s in output)
@@ -1116,7 +1140,13 @@ int main(int argc, char** argv) {
                 }
             }
             if (finish == "max_tokens" && cancelled()) finish = "cancelled";
+            rs_on = false;
             const double decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_decode0).count();
+            // Campi del routing MoE per il server (assenti se il motore non chiama on_route: es. modello non MoE).
+            char ex[200] = "";
+            if (rs_k > 0 && NL > 0)
+                snprintf(ex, sizeof(ex), ",\"experts_k\":%d,\"layers\":%d,\"experts_total\":%d,\"experts_uniq\":%.1f,\"experts_tokens\":%lld",
+                         rs_k, NL, NE, (double)rs_uniq / (double)NL, rs_tok);
             // Rieme il decode: token generated, seconds, tok/s in output (same format as [prefill] done).
             if (dec_log) {
                 const double tot = decode_ms / 1000.0;
@@ -1127,18 +1157,18 @@ int main(int argc, char** argv) {
             if (stream && has_vocab) {
                 // Deltas already flushed per token; send any held-back bytes, then close with the usage line.
                 if (!pending.empty()) send_delta(pending);
-                printf("{\"done\":true,\"finish_reason\":\"%s\",\"tokens\":%d,\"prefill_ms\":%.1f,\"decode_ms\":%.1f}\n",
-                       finish.c_str(), (int)out.size(), prefill_ms, decode_ms);
+                printf("{\"done\":true,\"finish_reason\":\"%s\",\"tokens\":%d,\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"prompt_tokens\":%d,\"cached_tokens\":%d%s}\n",
+                       finish.c_str(), (int)out.size(), prefill_ms, decode_ms, n_prompt, (int)reuse, ex);
             } else {
                 std::string esc;
                 if (has_vocab) {
                     std::string text = Vocab::decode(voc, out, false);
                     json_escape(text, esc);
-                    printf("{\"text\":\"%s\",\"tokens\":%d,\"finish_reason\":\"%s\",\"prefill_ms\":%.1f,\"decode_ms\":%.1f}\n", esc.c_str(), (int)out.size(), finish.c_str(), prefill_ms, decode_ms);
+                    printf("{\"text\":\"%s\",\"tokens\":%d,\"finish_reason\":\"%s\",\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"prompt_tokens\":%d,\"cached_tokens\":%d%s}\n", esc.c_str(), (int)out.size(), finish.c_str(), prefill_ms, decode_ms, n_prompt, (int)reuse, ex);
                 } else {
                     std::string ids_s;
                     for (size_t k = 0; k < out.size(); ++k) { if (k) ids_s += ","; ids_s += std::to_string(out[k]); }
-                    printf("{\"ids\":[%s],\"tokens\":%d,\"finish_reason\":\"%s\",\"prefill_ms\":%.1f,\"decode_ms\":%.1f}\n", ids_s.c_str(), (int)out.size(), finish.c_str(), prefill_ms, decode_ms);
+                    printf("{\"ids\":[%s],\"tokens\":%d,\"finish_reason\":\"%s\",\"prefill_ms\":%.1f,\"decode_ms\":%.1f,\"prompt_tokens\":%d,\"cached_tokens\":%d%s}\n", ids_s.c_str(), (int)out.size(), finish.c_str(), prefill_ms, decode_ms, n_prompt, (int)reuse, ex);
                 }
             }
             fflush(stdout);
