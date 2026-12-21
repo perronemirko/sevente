@@ -34,7 +34,9 @@ struct LoopDetector {
         for (int p = 1; p <= max_period && p <= n; ++p) {
             // run[p] = token consecutivi uguali a quello p posizioni prima
             run[p] = hist[n - p] == tok ? run[p] + 1 : 0;
+            // if (run[p] >= threshold && run[p] + p >= min_span) loop = true;
             if (run[p] >= (threshold - 1) * p && run[p] + p >= min_span) loop = true;
+
         }
         hist.push_back(tok);
         return loop;
