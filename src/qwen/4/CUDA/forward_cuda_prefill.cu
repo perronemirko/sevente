@@ -545,7 +545,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                                           I.pb_sel_pool + (size_t)b0 * n_top, I.pb_sel_n + b0, I.idx_kpool);
                                 Q4_LAUNCH(gk::k_sel_expand_b, dim3(1, Bs), kSmBlock, 0,
                                           I.pb_sel_pool + (size_t)b0 * n_top, I.pb_sel_n + b0, I.idx_kpool, I.pos + b0,
-                                          I.pb_sel_cells + (size_t)b0 * gk::kSelMax, I.pb_sel_n + b0);
+                                          I.pb_sel_cells + (size_t)b0 * gk::kSelMax, I.pb_sel_n + b0, n_top);
                             }
                             // 7) sparse attention per-token: grid = (nh, ns_sparse, T), sel_cell/sel_n [T].
                             Q4_LAUNCH(gk::k_attn_sparse_batch_q8,
@@ -604,7 +604,7 @@ const float* GpuForward::prefill(const int* tokens, int n, bool want_logits, int
                                           I.pb_sel_pool + (size_t)b0 * n_top, I.pb_sel_n + b0, I.idx_kpool);
                                 Q4_LAUNCH(gk::k_sel_expand_b, dim3(1, Bs), kSmBlock, 0,
                                           I.pb_sel_pool + (size_t)b0 * n_top, I.pb_sel_n + b0, I.idx_kpool, I.pos + b0,
-                                          I.pb_sel_cells + (size_t)b0 * gk::kSelMax, I.pb_sel_n + b0);
+                                          I.pb_sel_cells + (size_t)b0 * gk::kSelMax, I.pb_sel_n + b0, n_top);
                             }
                             // Sparse attention per-token: grid = (nh, ns_sparse, T), sel_cell/sel_n [T].
                             Q4_LAUNCH(gk::k_attn_sparse_batch,

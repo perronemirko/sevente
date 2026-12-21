@@ -169,7 +169,7 @@ __global__ void k_sel_expand(const int* sel_pool, const int* n_top_i, int kpool,
 // Batched expand (QSA per-token prefill): grid = (1, B), un blocco per token.
 // sel_pool: [B][n_top], cells: [B][kSelMax], n_cells: [B].
 __global__ void k_sel_expand_b(const int* sel_pool, const int* n_top_i, int kpool, int pos0,
-                               int* cells, int* n_cells);
+                               int* cells, int* n_cells, int stride);
 __global__ void k_idx_score(const float* q, const float* pooled, float* score, int pos_arg, const int* dpos,
                             int n_idx_h, int D, int kpool, float scale);
 // Batched score (QSA per-token prefill): grid = (n_pool, B), causal mask per-token.

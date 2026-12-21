@@ -2147,7 +2147,7 @@ __global__ void k_idx_score(const float* q, const float* pooled, float* score, i
     const int pos = dpos ? *dpos : pos_arg;
     float* red = sm;
     const int p = blockIdx.x;
-    if (p * kpool > pos) { if (threadIdx.x == 0) score[p] = -INFINITY; return; }
+    if ((p + 1) * kpool > pos + 1) { if (threadIdx.x == 0) score[p] = -INFINITY; return; }
     const float* pp = pooled + (size_t)p * D;
     float acc = 0.0f;
     for (int h = 0; h < n_idx_h; ++h) {
@@ -2207,7 +2207,7 @@ __global__ void k_idx_score_b(const float* q, const float* pooled, float* score,
     float* red = sm;
     const int p = blockIdx.x, t = blockIdx.y;
     const int pos = pos0 + t;
-    if (p * kpool > pos) { if (threadIdx.x == 0) score[(size_t)t * gridDim.x + p] = -INFINITY; return; }
+    if ((p + 1) * kpool > pos + 1) { if (threadIdx.x == 0) score[(size_t)t * gridDim.x + p] = -INFINITY; return; }
     const float* pp = pooled + (size_t)p * D;
     const float* qt = q + (size_t)t * (size_t)n_idx_h * D;
     float acc = 0.0f;
@@ -3719,12 +3719,12 @@ __global__ void k_sel_expand(const int* sel_pool, const int* n_top_i, int kpool,
 // le proprie pool (c <= pos0+t) + la propria coda incompleta (ref indexer_kpool_select_tail),
 // saltando la coda se la sua pool e' gia' stata pickata. Stessa semantica di k_sel_expand.
 __global__ void k_sel_expand_b(const int* sel_pool, const int* n_top_i, int kpool, int pos0,
-                               int* cells, int* n_cells) {
+                               int* cells, int* n_cells, int stride) {
     if (threadIdx.x != 0) return;
     const int t = blockIdx.y;
     const int pos = pos0 + t;
     const int n_top = n_top_i[t];
-    const int* sp = sel_pool + (size_t)t * n_top;
+    const int* sp = sel_pool + (size_t)t * stride;
     int* out = cells + (size_t)t * gk::kSelMax;
     int cnt = 0;
     for (int i = 0; i < n_top; ++i) {
