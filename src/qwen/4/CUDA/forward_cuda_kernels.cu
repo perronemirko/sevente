@@ -2147,7 +2147,7 @@ __global__ void k_idx_score(const float* q, const float* pooled, float* score, i
     const int pos = dpos ? *dpos : pos_arg;
     float* red = sm;
     const int p = blockIdx.x;
-    if ((p + 1) * kpool > pos + 1) { if (threadIdx.x == 0) score[p] = -INFINITY; return; }
+    if (p * kpool > pos) { if (threadIdx.x == 0) score[p] = -INFINITY; return; }
     const float* pp = pooled + (size_t)p * D;
     float acc = 0.0f;
     for (int h = 0; h < n_idx_h; ++h) {
