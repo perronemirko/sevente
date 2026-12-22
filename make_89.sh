@@ -167,4 +167,4 @@ echo "  Q4_PF_GEMM=${Q4_PF_GEMM:-1} (GEMM batch)"
 echo "  Q4_PF_MOE=${Q4_PF_MOE:-1} (MoE grouped)"
 echo "  Q4_MODEL=${Q4_MODEL:-1} (QWEN MODEL USED"
 echo "uvicorn server.app:app --host $HOST --port $PORT"
-uvicorn server.app:app --host "$HOST" --port "$PORT"
+uvicorn server.app:app --host "$HOST" --port "$PORT" --reload 

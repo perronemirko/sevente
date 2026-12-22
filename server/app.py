@@ -682,10 +682,12 @@ def _chunk(cid, choices, **kw):
                  "model": _MODEL_ID, "choices": choices, **kw})
 
 
-async def _complete(prompt, mt, temp, stops, extra, tools=None):
+async def _complete(prompt, mt, temp, stops, extra, tools=None, chat_id=None):
     # prompt_len + prefill_ms in the log show the cache effect: with a stable prefix the
     # daemon reuses it, so prefill_ms stays small even as the context grows.
     _log("complete prompt_chars=%d tools=%d max_tokens=%d temp=%.3f" % (len(prompt), len(tools or []), mt, temp))
+    if chat_id:
+        _CHAT_CTX.set(chat_id)
     async with _alock:
         try:
             _m_begin(len(prompt))
@@ -718,9 +720,11 @@ async def _complete(prompt, mt, temp, stops, extra, tools=None):
             "usage": _usage(res.get("tokens", 0), pf, res.get("decode_ms", 0.0))}
 
 
-async def _stream(prompt, mt, temp, stops, extra, tools=None):
+async def _stream(prompt, mt, temp, stops, extra, tools=None, chat_id=None):
     cid = "chatcmpl-" + uuid.uuid4().hex[:16]
     _log("stream prompt_chars=%d tools=%d max_tokens=%d temp=%.3f" % (len(prompt), len(tools or []), mt, temp))
+    if chat_id:
+        _CHAT_CTX.set(chat_id)
     await _alock.acquire()
     it = None
     finished = False
@@ -989,7 +993,10 @@ _MET = {"live": None, "reqs": deque(maxlen=120), "prev": (0, 0),
         "tot": {"requests": 0, "tokens": 0, "decode_ms": 0.0, "prefill_ms": 0.0,
                 "in": 0, "cin": 0, "cout": 0, "inexact": 0}}
 _MLOCK = threading.Lock()
-_EST_CHARS_PER_TOK = 3.8   # il daemon non comunica i token del prompt: li stimiamo dai caratteri
+# Fallback per i daemon vecchi (che non inviano prompt_tokens): stimiamo i token dai caratteri.
+# 3.4 e' calibrato su testo italiano confrontando il log [prefix] del daemon (n_prompt reale) con questa stima;
+# sovrascrivibile con Q4_EST_CHARS_PER_TOK. I daemon nuovi inviano prompt_tokens esatti e non usano piu' questa stima.
+_EST_CHARS_PER_TOK = float(os.environ.get("Q4_EST_CHARS_PER_TOK", "3.4"))
 
 
 def _m_begin(chars):
@@ -1054,7 +1061,7 @@ def _m_end(chars, tokens, prefill_ms, decode_ms, finish, f=None):
 def _met_load():
     # al riavvio riprende i totali e le ultime richieste dal database
     try:
-        rows, tot = _store.recent_requests(120), _store.request_totals()
+        rows, tot = _store.recent_requests(10000), _store.request_totals()
     except Exception as e:
         _log("db: cannot load requests: %s" % e)
         return
@@ -1655,7 +1662,7 @@ async def _run_job(run, chat_id, opts, effort, mcp_names, system, upstream=None,
                 acc = await _gen_round(run, _remote_stream(oai, upstream, mt, temp, stops, extra, tools, eff))
             else:
                 prompt = _chat_to_prompt(msgs, tools, eff)
-                acc = await _gen_round(run, _stream(prompt, mt, temp, stops, extra, tools))
+                acc = await _gen_round(run, _stream(prompt, mt, temp, stops, extra, tools, chat_id=chat_id))
             if acc["err"]:
                 run.emit(t="error", s=acc["err"])
                 run.status = "error"
